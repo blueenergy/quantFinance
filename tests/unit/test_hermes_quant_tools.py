@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta
+
 import pytest
 
 from routers.hermes_quant_tools import (
@@ -6,6 +8,16 @@ from routers.hermes_quant_tools import (
     _stock_industry_comparison_payload,
     _stock_valuation_metrics_payload,
 )
+
+
+def _days_ago(days: int) -> str:
+    """相对日期，供 earnings_report_rc fixture 使用。
+
+    研报日期不能写死：查询按 ``now - lookback_days``（默认 180 天）滚动过滤，
+    写死 ``20260601`` 的用例会在 2026-11-28 之后静默漂出窗口，
+    表现为 forward_growth 变 None、data_quality 从 ok 掉成 partial。
+    """
+    return (datetime.now() - timedelta(days=days)).strftime("%Y%m%d")
 
 
 class _Collection:
@@ -387,7 +399,7 @@ def test_stock_valuation_metrics_data_quality_marks_insufficient_consensus():
             [
                 {
                     "ts_code": "688012.SH",
-                    "report_date": "20260601",
+                    "report_date": _days_ago(20),
                     "org_name": "机构A",
                     "quarter": "2025Q4",
                     "np": 5_000.0,
@@ -459,8 +471,8 @@ def test_stock_valuation_metrics_data_quality_overall_ok_with_info_items():
         ),
         "earnings_report_rc": _Collection(
             [
-                {"ts_code": "688013.SH", "report_date": "20260601", "org_name": "机构A", "quarter": "2025Q4", "np": 5_000.0},
-                {"ts_code": "688013.SH", "report_date": "20260601", "org_name": "机构A", "quarter": "2026Q4", "np": 6_000.0},
+                {"ts_code": "688013.SH", "report_date": _days_ago(20), "org_name": "机构A", "quarter": "2025Q4", "np": 5_000.0},
+                {"ts_code": "688013.SH", "report_date": _days_ago(20), "org_name": "机构A", "quarter": "2026Q4", "np": 6_000.0},
             ]
         ),
         "financial_cashflow": _Collection(
@@ -645,7 +657,7 @@ def test_stock_earnings_consensus_aggregates_forecasts_by_quarter():
             [
                 {
                     "ts_code": "688111.SH",
-                    "report_date": "20260601",
+                    "report_date": _days_ago(20),
                     "org_name": "中信建投",
                     "quarter": "2025Q4",
                     "np": 300_000.0,
@@ -655,7 +667,7 @@ def test_stock_earnings_consensus_aggregates_forecasts_by_quarter():
                 },
                 {
                     "ts_code": "688111.SH",
-                    "report_date": "20260520",
+                    "report_date": _days_ago(32),
                     "org_name": "华泰证券",
                     "quarter": "2025Q4",
                     "np": 310_000.0,
@@ -665,7 +677,7 @@ def test_stock_earnings_consensus_aggregates_forecasts_by_quarter():
                 },
                 {
                     "ts_code": "688111.SH",
-                    "report_date": "20260610",
+                    "report_date": _days_ago(11),
                     "org_name": "中信建投",
                     "quarter": "2026Q4",
                     "np": 350_000.0,
@@ -697,7 +709,7 @@ def test_stock_earnings_consensus_partial_metric_sample_count():
             [
                 {
                     "ts_code": "688111.SH",
-                    "report_date": "20260601",
+                    "report_date": _days_ago(20),
                     "org_name": "机构A",
                     "quarter": "2025Q4",
                     "np": 300_000.0,
@@ -706,7 +718,7 @@ def test_stock_earnings_consensus_partial_metric_sample_count():
                 },
                 {
                     "ts_code": "688111.SH",
-                    "report_date": "20260520",
+                    "report_date": _days_ago(32),
                     "org_name": "机构B",
                     "quarter": "2025Q4",
                     "eps": 6.8,
@@ -922,21 +934,21 @@ def test_stock_valuation_metrics_computes_peg_and_forward_peg():
             [
                 {
                     "ts_code": "688111.SH",
-                    "report_date": "20260601",
+                    "report_date": _days_ago(20),
                     "org_name": "机构A",
                     "quarter": "2024Q4",
                     "np": 4_000.0,
                 },
                 {
                     "ts_code": "688111.SH",
-                    "report_date": "20260601",
+                    "report_date": _days_ago(20),
                     "org_name": "机构A",
                     "quarter": "2025Q4",
                     "np": 5_000.0,
                 },
                 {
                     "ts_code": "688111.SH",
-                    "report_date": "20260601",
+                    "report_date": _days_ago(20),
                     "org_name": "机构A",
                     "quarter": "2026Q4",
                     "np": 6_000.0,
