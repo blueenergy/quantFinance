@@ -1426,6 +1426,64 @@ def _run_watchlist_lookups(jobs: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+_REALTIME_LATEST_PROJECTION = {
+    "symbol": 1,
+    "trade_date": 1,
+    "snapshot_time": 1,
+    "updated_at": 1,
+    "realtime_trade_time": 1,
+    "open": 1,
+    "high": 1,
+    "low": 1,
+    "close": 1,
+    "pre_close": 1,
+    "change": 1,
+    "pct_chg": 1,
+    "volume": 1,
+    "amount": 1,
+    "asset_type": 1,
+}
+
+
+def _batch_realtime_latest_map(
+    realtime_col,
+    symbols: List[str],
+    sym_ctx: Dict[str, Dict[str, Any]],
+) -> Dict[str, Optional[Dict[str, Any]]]:
+    """按 symbol 读取 ``volume_price_realtime_latest`` 的最新快照（每标的一行）。
+
+    自选股 / ETF 现在都写在这一集合；文档自带 ``pre_close``/``pct_chg``，不再需要
+    按资产类型分别回落日线。集合缺失（旧部署 / 测试）时返回全 ``None``，由调用方
+    回落到 ``volume_price`` / ``etf_daily``。
+    """
+    out: Dict[str, Optional[Dict[str, Any]]] = {symbol: None for symbol in symbols}
+    if realtime_col is None or not symbols:
+        return out
+    all_variants = list(
+        dict.fromkeys(v for symbol in symbols for v in sym_ctx[symbol]["variants"])
+    )
+    if not all_variants:
+        return out
+    try:
+        docs = list(realtime_col.find({"symbol": {"$in": all_variants}}, _REALTIME_LATEST_PROJECTION))
+    except Exception:
+        return out
+
+    exact: Dict[str, Dict[str, Any]] = {}
+    by_norm: Dict[str, Dict[str, Any]] = {}
+    for doc in docs:
+        symbol = str(doc.get("symbol") or "").strip()
+        if not symbol:
+            continue
+        exact.setdefault(symbol, doc)
+        norm = remove_exchange_suffix(symbol)
+        if norm:
+            by_norm.setdefault(norm, doc)
+    for symbol in symbols:
+        out[symbol] = exact.get(symbol) or by_norm.get(remove_exchange_suffix(symbol))
+    return out
+
+
 def _norm_keys_from_vp_doc(doc: Dict[str, Any]) -> List[str]:
     out: List[str] = []
     for k in ("symbol", "ts_code"):
@@ -1463,10 +1521,18 @@ def _pick_best_intraday_from_today_docs(cands: List[Dict[str, Any]]) -> Optional
 
 
 def _format_vp_update_time(vp: Optional[Dict[str, Any]]) -> Optional[str]:
-    """volume_price 常见 ``update_time`` 为 ``%Y%m%d %H:%M:%S`` 字符串。"""
+    """行情文档的时间字段统一成 ``YYYY-MM-DD HH:MM:SS``。
+
+    ``volume_price`` 用 ``update_time``；``volume_price_realtime_latest`` 用
+    ``snapshot_time``（``YYYYMMDDHHMM``，12 位），否则退回 ``realtime_trade_time``。
+    """
     if not vp:
         return None
     raw = vp.get("update_time")
+    if raw is None:
+        raw = vp.get("snapshot_time")
+    if raw is None:
+        raw = vp.get("realtime_trade_time")
     if raw is None:
         raw = vp.get("synced_at")
     if raw is None:
@@ -1481,6 +1547,10 @@ def _format_vp_update_time(vp: Optional[Dict[str, Any]]) -> Optional[str]:
         d = s[:8]
         rest = s[8:].strip()
         return f"{d[0:4]}-{d[4:6]}-{d[6:8]} {rest}"
+    if len(s) == 14 and s.isdigit():
+        return f"{s[0:4]}-{s[4:6]}-{s[6:8]} {s[8:10]}:{s[10:12]}:{s[12:14]}"
+    if len(s) == 12 and s.isdigit():
+        return f"{s[0:4]}-{s[4:6]}-{s[6:8]} {s[8:10]}:{s[10:12]}:00"
     return s
 
 
@@ -1521,14 +1591,15 @@ def _batch_intraday_volume_price_map(
 def get_user_watchlist_realtime(current_user: dict = Depends(get_current_active_user)):
     """获取当前用户自选股的实时数据。
 
-    股票：读 ``volume_price``。当日有盘中 bar 时优先 ``source=miniqmt``（其次旧
-    ``tushare_rt_k``、日终 ``tushare_daily``）；``eastmoney_snapshot`` 只在没有上述
-    来源时才用。日历「今日」没有当日 bar（周末 / 长假 / 盘前）则回退最近一根完整日线
-    （通常是 Tushare ``run_stock_daily``），不要只吐收盘价。
-    ``trade_date`` 与「今天」按 **Asia/Shanghai** 对齐，并兼容多种存法。
+    主路径：``volume_price_realtime_latest``（股票 + 自选 ETF，dayk 桥每 60s 一轮）。
+    每条文档自带 ``pre_close`` / ``pct_chg`` / ``snapshot_time``，同一标的股票和 ETF
+    走同一条路径；ETF 价格按 3 位小数展示。
 
-    ETF：在快照不可用时回退到 **``etf_daily``**（优先当日已同步的 Tushare 日线，否则最新一根日线，
-    涨跌相对前一交易日收盘）。**非交易时段 / 日线未落地时 ETF 仍可能只有昨收级别数据。**
+    回落路径（集合滞后 / 新加标的 / 停牌无 tick）：沿用旧逻辑 —— 股票读
+    ``volume_price``（当日有盘中 bar 时优先 ``source=miniqmt``，其次 ``tushare_rt_k``、
+    ``tushare_daily``，最后 ``eastmoney_snapshot``；周末 / 长假 / 盘前回退最近一根完整
+    日线）；ETF 读 ``etf_daily``（最新一根日线 + 前一交易日用于涨跌）。
+    ``trade_date`` 与「今天」按 **Asia/Shanghai** 对齐，并兼容多种存法。
     """
     try:
         user_id = get_user_id(current_user)
@@ -1549,6 +1620,7 @@ def get_user_watchlist_realtime(current_user: dict = Depends(get_current_active_
 
         etf_basic_col = data_collections.get("etf_basic")
         etf_daily_col = data_collections.get("etf_daily")
+        realtime_col = data_collections.get("volume_price_realtime_latest")
         volume_price_col = data_collections["volume_price"]
         stock_info_col = data_collections["stock_info"]
         today = _cn_calendar_today_yyyymmdd()
@@ -1566,6 +1638,9 @@ def get_user_watchlist_realtime(current_user: dict = Depends(get_current_active_
                 symbols,
             ),
             "stock_info": lambda: _batch_stock_info_map(stock_info_col, etf_variants),
+            "realtime": lambda: _batch_realtime_latest_map(
+                realtime_col, symbols, sym_ctx
+            ),
             "latest_vp": lambda: _batch_latest_volume_price_map(
                 volume_price_col, symbols, sym_ctx, today
             ),
@@ -1576,6 +1651,7 @@ def get_user_watchlist_realtime(current_user: dict = Depends(get_current_active_
         etf_info_map = lookups["etf_info"]
         sw_industry_map = lookups["sw"]
         stock_info_map = lookups["stock_info"]
+        realtime_map = lookups["realtime"]
         latest_vp_map = lookups["latest_vp"]
         etf_pack_by_ts = lookups["etf_packs"]
 
@@ -1620,6 +1696,20 @@ def get_user_watchlist_realtime(current_user: dict = Depends(get_current_active_
                 else:
                     name = symbol
                     asset_type = "unknown"
+
+            rt = realtime_map.get(symbol)
+            if rt and rt.get("close") is not None:
+                result.append(
+                    _realtime_row_from_bar(
+                        symbol=symbol,
+                        name=name,
+                        industry=industry,
+                        sw_industry=sw_industry,
+                        asset_type=asset_type,
+                        bar=rt,
+                    )
+                )
+                continue
 
             vp = vp_batch.get(symbol)
             if vp and vp.get("close") is not None:

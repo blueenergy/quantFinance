@@ -264,6 +264,146 @@ def test_batch_latest_etf_daily_close_map_uses_bounded_find_not_full_history():
     assert col.find_one_calls == 0
 
 
+def test_watchlist_realtime_prefers_realtime_latest_snapshot(monkeypatch):
+    monkeypatch.setattr(user_watchlist, "_cn_calendar_today_yyyymmdd", lambda: "20260701")
+    monkeypatch.setattr(
+        user_watchlist,
+        "_session_volume_clock",
+        lambda now=None: {"phase": "am", "elapsed": 30, "cutoff": "1000"},
+    )
+    monkeypatch.setattr(
+        user_watchlist,
+        "get_db_collections",
+        lambda: {
+            "user_watchlists": _Collection(
+                [{"user_id": "u1", "symbols": ["000001.SZ"]}]
+            )
+        },
+    )
+    monkeypatch.setattr(
+        user_watchlist,
+        "get_data_db",
+        lambda: {
+            "volume_price_realtime_latest": _Collection(
+                [
+                    {
+                        "symbol": "000001.SZ",
+                        "trade_date": "20260701",
+                        "snapshot_time": "202607011030",
+                        "open": 10.1,
+                        "high": 10.7,
+                        "low": 10.0,
+                        "close": 10.6,
+                        "pre_close": 10.0,
+                        "change": 0.6,
+                        "pct_chg": 6.0,
+                        "volume": 22222,
+                        "asset_type": "stock",
+                    }
+                ]
+            ),
+            "volume_price": _Collection(
+                [
+                    {
+                        "symbol": "000001.SZ",
+                        "ts_code": "000001.SZ",
+                        "trade_date": "20260701",
+                        "source": "tushare_daily",
+                        "open": 9.9,
+                        "high": 10.2,
+                        "low": 9.8,
+                        "close": 10.0,
+                        "pre_close": 9.9,
+                        "change": 0.1,
+                        "pct_chg": 1.0,
+                        "vol": 11111,
+                    }
+                ]
+            ),
+            "stock_info": _Collection(
+                [{"symbol": "000001.SZ", "name": "平安银行", "industry": "银行"}]
+            ),
+            "etf_basic": _Collection([]),
+            "etf_daily": _Collection([]),
+            "sw_index_member": _Collection([]),
+            "minute_bars": _Collection([]),
+        },
+    )
+
+    response = user_watchlist.get_user_watchlist_realtime({"id": "u1"})
+
+    assert response["success"] is True
+    row = response["data"][0]
+    assert row["price"] == 10.6
+    assert row["open"] == 10.1
+    assert row["high"] == 10.7
+    assert row["volume"] == 22222
+    assert row["change"] == 0.6
+    assert row["change_pct"] == 6.0
+    assert row["update_time"] == "2026-07-01 10:30:00"
+
+
+def test_watchlist_realtime_etf_from_realtime_latest_keeps_three_decimals(monkeypatch):
+    monkeypatch.setattr(user_watchlist, "_cn_calendar_today_yyyymmdd", lambda: "20260701")
+    monkeypatch.setattr(
+        user_watchlist,
+        "_session_volume_clock",
+        lambda now=None: {"phase": "am", "elapsed": 30, "cutoff": "1000"},
+    )
+    monkeypatch.setattr(
+        user_watchlist,
+        "get_db_collections",
+        lambda: {
+            "user_watchlists": _Collection(
+                [{"user_id": "u1", "symbols": ["510300.SH"]}]
+            )
+        },
+    )
+    monkeypatch.setattr(
+        user_watchlist,
+        "get_data_db",
+        lambda: {
+            "volume_price_realtime_latest": _Collection(
+                [
+                    {
+                        "symbol": "510300.SH",
+                        "trade_date": "20260701",
+                        "snapshot_time": "202607011030",
+                        "open": 4.100,
+                        "high": 4.200,
+                        "low": 4.090,
+                        "close": 4.145,
+                        "pre_close": 4.120,
+                        "change": 0.025,
+                        "pct_chg": 0.61,
+                        "volume": 1000,
+                        "asset_type": "etf",
+                    }
+                ]
+            ),
+            "volume_price": _Collection([]),
+            "stock_info": _Collection([]),
+            "etf_basic": _Collection([{"ts_code": "510300.SH", "name": "沪深300ETF"}]),
+            "etf_daily": _Collection([]),
+            "sw_index_member": _Collection([]),
+            "minute_bars": _Collection([]),
+        },
+    )
+
+    response = user_watchlist.get_user_watchlist_realtime({"id": "u1"})
+
+    assert response["success"] is True
+    row = response["data"][0]
+    assert row["asset_type"] == "etf"
+    assert row["price"] == 4.145
+    assert row["open"] == 4.100
+    assert row["high"] == 4.200
+    assert row["low"] == 4.090
+    assert row["change"] == 0.025
+    assert row["change_pct"] == 0.61
+    assert row["update_time"] == "2026-07-01 10:30:00"
+
+
 def test_watchlist_realtime_etf_keeps_three_price_decimals(monkeypatch):
     monkeypatch.setattr(user_watchlist, "_cn_calendar_today_yyyymmdd", lambda: "20260701")
     monkeypatch.setattr(
