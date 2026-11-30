@@ -70,7 +70,7 @@ def test_attach_events_is_globally_deduplicated():
     ]
     events = [{"date": "12-01", "title": "黄仁勋12月1日出席美国国会听证会", "importance": 4}]
 
-    htt._attach_events(leaves, {}, events)
+    htt._attach_events(leaves, events)
 
     assert len(leaves[0]["events"]) == 1
     assert leaves[0]["events"][0]["title"].startswith("黄仁勋")
@@ -79,12 +79,34 @@ def test_attach_events_is_globally_deduplicated():
 
 
 @pytest.mark.unit
-def test_attach_events_uses_branch_alias_when_leaf_has_none():
-    """叶子没命中别名时，用父层别名兜底。"""
-    leaves = [_node("某个新概念", l1="国防军工", heat=10.0)]
+def test_attach_events_does_not_fall_back_to_branch_alias():
+    """没有叶子别名时**不许**用父层泛关键词兜底。
+
+    实测反例：建筑装饰父层配了「证监会/发改委」，结果把
+    《违规转让证券案件行政处罚实施规则》挂到了「装修装饰Ⅱ」上 ——
+    装修股和证券监管毫无关系。宁可留空让前端退化成盘面事实。
+    """
+    leaves = [_node("装修装饰Ⅱ", l1="建筑装饰", heat=10.0)]
+    events = [
+        {
+            "date": "11-30",
+            "title": "证监会：《违规转让证券案件行政处罚实施规则》，自2026年12月1日起施行",
+            "importance": 3,
+        }
+    ]
+
+    htt._attach_events(leaves, events)
+
+    assert leaves[0]["events"] == []
+
+
+@pytest.mark.unit
+def test_attach_events_still_matches_leaf_alias():
+    """去掉兜底后，叶子级别名仍然生效。"""
+    leaves = [_node("商业航天", l1="国防军工", heat=10.0)]
     events = [{"date": "12-07", "title": "第十六届中国航展将于12月7日至13日举办", "importance": 3}]
 
-    htt._attach_events(leaves, {}, events)
+    htt._attach_events(leaves, events)
 
     assert len(leaves[0]["events"]) == 1
 
@@ -98,7 +120,7 @@ def test_attach_events_respects_max_per_leaf():
         {"date": "12-06", "title": "摩尔线程(688795.SH) 限售解禁", "importance": 4},
     ]
 
-    htt._attach_events(leaves, {}, events, max_events_per_leaf=2)
+    htt._attach_events(leaves, events, max_events_per_leaf=2)
 
     assert len(leaves[0]["events"]) == 2
 

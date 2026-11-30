@@ -153,51 +153,27 @@ EVENT_ALIAS: Dict[str, List[str]] = {
     "充电桩": ["PMI", "工业企业利润", "充电"],
 }
 
-# 父层兜底别名（叶子没命中时用父层的）
-BRANCH_EVENT_ALIAS: Dict[str, List[str]] = {
-    "电子": ["AI对话", "人工智能", "黄仁勋", "台积电", "摩尔线程", "PICO", "机器人"],
-    "计算机": ["AI对话", "人工智能", "黄仁勋", "算力", "数据中心"],
-    "通信": ["AI对话", "黄仁勋", "台积电"],
-    "国防军工": ["航展", "航天", "机器人"],
-    "机械设备": ["机器人", "特斯拉", "Optimus", "PICO"],
-    "汽车": ["特斯拉", "机器人", "Optimus", "小米"],
-    "电力设备": ["多晶硅", "光伏", "PMI"],
-    "有色金属": ["PMI", "工业企业利润", "OPEC"],
-    "基础化工": ["工业企业利润", "PMI", "OPEC"],
-    "石油石化": ["OPEC", "PMI"],
-    "煤炭": ["OPEC", "PMI"],
-    "农林牧渔": ["农产品", "自贸区", "PMI"],
-    "传媒": ["AI对话", "PICO"],
-    "环保": ["PMI", "工业企业利润"],
-    "家用电器": ["机器人", "特斯拉"],
-    "轻工制造": ["机器人", "PICO"],
-    "医药生物": ["PMI", "工业企业利润"],
-    "食品饮料": ["PMI", "工业企业利润"],
-    "非银金融": ["证监会", "发改委", "对外投资", "自贸区"],
-    "银行": ["PMI", "工业企业利润"],
-    "建筑装饰": ["证监会", "发改委", "对外投资"],
-    "商贸零售": ["自贸区", "PMI"],
-    "公用事业": ["OPEC", "PMI"],
-    "交通运输": ["OPEC", "自贸区"],
-}
-
-
 # ── 通用：树组装 ───────────────────────────────────────────────────
 
 def _attach_events(
     leaves: List[Dict[str, Any]],
-    branches_by_l1: Dict[str, List[Dict[str, Any]]],
     events: List[Dict[str, Any]],
     max_events_per_leaf: int = 2,
 ) -> None:
     """给叶子挂催化事件，**全局去重**：一条事件只挂给热度最高的那个叶子。
 
     ``leaves`` 必须是按热度降序排列的（先到先得）。
+
+    只用**叶子级**别名表。曾经有过父层兜底（建筑装饰 → 证监会/发改委），
+    实测会把「装修装饰Ⅱ」挂上《证券行政处罚实施规则》这种完全无关的事件——
+    泛宏观关键词对任何板块都能命中。宁可留空（前端退化成盘面事实），
+    也不挂错。
     """
     used: set = set()
     for leaf in leaves:
-        keys = EVENT_ALIAS.get(leaf["name"]) or BRANCH_EVENT_ALIAS.get(leaf.get("l1") or "")
+        keys = EVENT_ALIAS.get(leaf["name"])
         if not keys:
+            leaf["events"] = []   # 契约统一：没有别名就是空列表，不是缺键
             continue
         hits = []
         seen_here: set = set()
@@ -245,7 +221,7 @@ def _assemble(
     flat_leaves: List[Dict[str, Any]] = []
     for _, items in order:
         flat_leaves.extend(items)
-    _attach_events(flat_leaves, by_l1, events)
+    _attach_events(flat_leaves, events)
 
     branches = []
     for l1, items in order:
