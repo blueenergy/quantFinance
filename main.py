@@ -267,6 +267,25 @@ if _MCP_SERVER_ENABLED:
     from fastapi_mcp import FastApiMCP, AuthConfig
     from auth import require_hermes_quant_internal_key
 
+    # Stateless MCP: no server-side session ids.
+    #
+    # Long-lived agents (dsh / Claude Code) keep one Mcp-Session-Id. The MCP
+    # SDK expires idle stateful sessions after 30 minutes
+    # (DEFAULT_SESSION_IDLE_TIMEOUT) and those clients do not re-initialize on
+    # "Session not found", so the next tool call fails until the agent restarts.
+    # stateless=True creates a fresh transport per request: there is no session
+    # to expire, and our tools are request/response (no server-initiated push).
+    import fastapi_mcp.transport.http as _fmcp_http
+
+    _OriginalSessionManager = _fmcp_http.StreamableHTTPSessionManager
+
+    class _StatelessSessionManager(_OriginalSessionManager):
+        def __init__(self, *args, **kwargs):
+            kwargs["stateless"] = True
+            super().__init__(*args, **kwargs)
+
+    _fmcp_http.StreamableHTTPSessionManager = _StatelessSessionManager
+
     _mcp_instances = []
 
     def _mount_mcp_server(*, name: str, description: str, tags: list[str], mount_path: str) -> None:
