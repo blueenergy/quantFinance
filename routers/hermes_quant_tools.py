@@ -3752,6 +3752,33 @@ def dsh_quota_consume(
     return _dsh_usage(username)
 
 
+class DshAuditEvent(BaseModel):
+    event: str
+    username: Optional[str] = None
+    ip: Optional[str] = None
+    user_agent: Optional[str] = None
+    detail: Optional[dict] = None
+
+
+@router.post("/dsh/audit")
+def dsh_audit(
+    payload: DshAuditEvent,
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """写入 dsh 网关/租户审计事件（登录、provision、额度等）。仅内部 key。"""
+    db["dsh_audit"].insert_one(
+        {
+            "ts": datetime.now(),
+            "event": payload.event,
+            "username": payload.username,
+            "ip": payload.ip,
+            "user_agent": payload.user_agent,
+            "detail": payload.detail or {},
+        }
+    )
+    return {"success": True}
+
+
 # ---------------------------------------------------------------------------
 # 用户账户信息
 # ---------------------------------------------------------------------------
