@@ -1206,3 +1206,83 @@ def test_worker_api_rejects_missing_token(monkeypatch):
     response = client.get("/api/backtest/tasks/pending/poll")
 
     assert response.status_code == 401
+
+
+# ============================================================================
+# 服务级别闸门（2026-12-02）
+# ============================================================================
+
+def _service_level_collections():
+    return {
+        "backtest_tasks": FakeBacktestCollection([]),
+        "backtest_results": FakeBacktestCollection([]),
+        "users": FakeBacktestCollection([]),
+        "stock_info": FakeBacktestCollection([{"symbol": "000858.SZ", "name": "五粮液"}]),
+    }
+
+
+def _vip_payload():
+    return {
+        "symbol": "000858",
+        "strategy_key": "hidden_dragon",
+        "strategy_params": {},
+        "start_date": "20240101",
+        "end_date": "20241231",
+        "initial_cash": 1000000.0,
+    }
+
+
+@pytest.mark.unit
+def test_create_backtest_task_rejects_vip_strategy_for_free_user(monkeypatch):
+    """免费用户直接调 API 提交 VIP 策略必须被拒 —— 前端 disable 不是闸门。"""
+    collections = _service_level_collections()
+    monkeypatch.setattr(backtest, "get_db_collections", lambda: collections)
+
+    client = TestClient(app)
+    client.app.dependency_overrides[get_current_user] = lambda: {
+        "id": "user123", "username": "freeuser", "service_level": "free",
+    }
+
+    response = client.post("/api/backtest/tasks", json=_vip_payload())
+
+    assert response.status_code == 403
+    assert "hidden_dragon" in response.json()["detail"]
+    assert collections["backtest_tasks"].docs == []
+
+    client.app.dependency_overrides.clear()
+
+
+@pytest.mark.unit
+def test_create_backtest_task_rejects_vip_strategy_when_level_is_missing(monkeypatch):
+    """缺 service_level 的老账号按 free 处理，不能因此放行。"""
+    collections = _service_level_collections()
+    monkeypatch.setattr(backtest, "get_db_collections", lambda: collections)
+
+    client = TestClient(app)
+    client.app.dependency_overrides[get_current_user] = lambda: {
+        "id": "user123", "username": "legacyuser",
+    }
+
+    response = client.post("/api/backtest/tasks", json=_vip_payload())
+
+    assert response.status_code == 403
+    client.app.dependency_overrides.clear()
+
+
+@pytest.mark.unit
+def test_create_backtest_task_allows_vip_strategy_for_vip_user(monkeypatch):
+    collections = _service_level_collections()
+    monkeypatch.setattr(backtest, "get_db_collections", lambda: collections)
+
+    client = TestClient(app)
+    client.app.dependency_overrides[get_current_user] = lambda: {
+        "id": "user123", "username": "vipuser", "service_level": "vip",
+    }
+
+    response = client.post("/api/backtest/tasks", json=_vip_payload())
+
+    assert response.status_code == 200
+    assert response.json()["strategy_key"] == "hidden_dragon"
+    assert len(collections["backtest_tasks"].docs) == 1
+
+    client.app.dependency_overrides.clear()
