@@ -23,7 +23,7 @@ def _visible(user):
 @pytest.mark.unit
 def test_admin_sees_everything_but_closed():
     ids = _visible({"is_admin": True})
-    assert len(ids) == 51                      # 56 个已知 tab，5 个 closed
+    assert len(ids) == 50                      # 55 个已知 tab，5 个 closed
     assert "etf" in ids
     assert "daily-gold-picks" not in ids        # closed
     assert "chat" not in ids                    # closed

@@ -20,7 +20,6 @@ KNOWN_MAIN_TABS: List[tuple] = [
     ("market-events", False),
     ("global-market-brief", False),
     ("news-flash", False),
-    ("data-pulse", False),
     ("market-analysis", False),
     ("limit-up-ladder", False),
     ("market-risk", False),

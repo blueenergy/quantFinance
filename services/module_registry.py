@@ -42,7 +42,7 @@ DEFAULT_MODULE_CATALOG = [
     {"key": "market-events", "title": "📅 交易日历", "group": "overview", "order": 1, "description": "交易日、节假日与关键事件一览，帮助安排交易节奏。", "state": "default", "quota": None},
     {"key": "global-market-brief", "title": "🌍 全球市场简报", "group": "overview", "order": 2, "description": "隔夜外盘、汇率与大宗商品的要点摘要。", "state": "default", "quota": None},
     {"key": "news-flash", "title": "📰 新闻快讯", "group": "overview", "order": 2, "description": "国际与国内财经新闻快讯，按主题分类。", "state": "default", "admin_only": False, "quota": None},
-    {"key": "data-pulse", "title": "🛰️ 数据脉搏", "group": "overview", "order": 3, "description": "数据同步、数据合约与评分自查（管理员专用）。", "state": "default", "admin_only": True, "quota": None},
+    {"key": "data-pulse", "title": "🛰️ 数据脉搏", "group": "overview", "order": 3, "description": "已并入管理后台「数据脉搏」（数据合约与评分自查）。", "state": "closed", "admin_only": True, "quota": None},
     {"key": "market-analysis", "title": "🤖 AI大盘分析", "group": "overview", "order": 4, "description": "基于模型对当日大盘走势与热点给出解读。", "state": "default", "quota": None},
     {"key": "limit-up-ladder", "title": "📊 连板天梯", "group": "market", "order": 5, "description": "涨停梯队与连板高度分布，观察情绪强弱。", "state": "default", "quota": None},
     {"key": "market-risk", "title": "🚨 风险预警", "group": "overview", "order": 6, "description": "波动、资金与情绪的异常信号汇总。", "state": "default", "quota": None},

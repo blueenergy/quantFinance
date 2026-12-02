@@ -28,7 +28,7 @@ def test_catalog_has_expected_counts():
     counts = {}
     for doc in modules.values():
         counts[doc["state"]] = counts.get(doc["state"], 0) + 1
-    assert counts == {"default": 13, "quota": 4, "subscribable": 34, "closed": 5}
+    assert counts == {"default": 12, "quota": 4, "subscribable": 34, "closed": 6}
 
 
 def test_default_and_quota_are_visible_without_entitlements():
