@@ -54,7 +54,7 @@ from bson import ObjectId
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from auth import get_user_from_header_token, require_hermes_quant_internal_key
+from auth import get_user, get_user_from_header_token, require_hermes_quant_internal_key
 from db import data_db, db, get_analyzer_db, get_data_db, get_db_collections, get_trading_db_collections
 from models.analysis_task import AnalysisMode
 from routers.market import fetch_market_analysis_result
@@ -3582,6 +3582,47 @@ async def user_login(
             ' "X-User-Token": "<token>"，然后重载 VS Code 窗口。'
             "之后即可调用 user_profile、user_watchlist_stocks、user_watchlist_add 等个人化工具。"
         ),
+    }
+
+
+@router.get("/user/llm-config")
+def user_llm_config(
+    username: str = Query(..., description="量化系统用户名"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """返回指定用户的 active LLM 配置（含 api_key）。
+
+    仅内部 key 可调用；不带 MCP tag，因此不会暴露成 MCP 工具。
+    供 dsh 多租户编排器按用户注入 LLM 配置使用。
+    """
+    user = get_user(username)
+    if not user:
+        return {"success": False, "error": "user not found"}
+
+    cfg: Optional[dict] = None
+    active_id = user.get("active_llm_config_id")
+    if active_id:
+        for item in user.get("llm_configs") or []:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("_id")) == str(active_id):
+                cfg = item
+                break
+    if cfg is None:
+        cfg = {
+            "provider": user.get("llm_provider"),
+            "api_key": user.get("llm_api_key"),
+            "base_url": user.get("llm_base_url"),
+            "model": user.get("llm_model"),
+        }
+
+    return {
+        "success": True,
+        "username": username,
+        "provider": cfg.get("provider"),
+        "api_key": cfg.get("api_key"),
+        "base_url": cfg.get("base_url"),
+        "model": cfg.get("model"),
     }
 
 
