@@ -181,7 +181,10 @@ def get_user_profile(current_user: dict = Depends(get_current_active_user)):
             "llm_base_url": current_user.get("llm_base_url"),
             "llm_model": current_user.get("llm_model"),
             "enable_analytics": current_user.get("enable_analytics", True),
-            "active_llm_config_id": current_user.get("active_llm_config_id"),
+            # 库里可能是 ObjectId 也可能是 str（见 _llm_config_ids_equal 的兼容说明）：
+            # 原样返回 ObjectId 会让 FastAPI 的 jsonable_encoder 抛
+            # "'ObjectId' object is not iterable"，整个 /profile 变 500。
+            "active_llm_config_id": _llm_config_id_str(current_user.get("active_llm_config_id")) or None,
             "service_level": current_user.get("service_level", "free"),
         }
     }
