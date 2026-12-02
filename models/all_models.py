@@ -207,35 +207,8 @@ class SecuritiesAccountResponse(SecuritiesAccountBase):
     account_synced_at: Optional[float] = None
 
 
-class WorkerNodeRegisterRequest(BaseModel):
-    node_id: str
-    host: str
-    node_type: str = "private"  # private(私有) / public(公有)
-    labels: Optional[Dict[str, Any]] = None
-    capacity: Optional[Dict[str, Any]] = None
 
 
-class WorkerNodeHeartbeat(BaseModel):
-    node_id: str
-    timestamp: float
-    processes: Optional[List[Dict[str, Any]]] = None
-
-
-class WorkerGroupConfig(BaseModel):
-    group_id: str
-    node_id: str
-    symbols: List[str]
-    user_id: str
-    mode: str = "live"  # live / backtest / replay
-    task_type: str = "realtime"  # realtime(实时交易) / analysis(分析) / backtest(回测)
-    desired_state: str = "running"  # running / stopped
-    current_state: Optional[str] = None
-    config: Optional[Dict[str, Any]] = None
-
-
-class WorkerGroupsReport(BaseModel):
-    node_id: str
-    groups: List[WorkerGroupConfig]
 
 
 class UpdateLLMConfigRequest(BaseModel):
