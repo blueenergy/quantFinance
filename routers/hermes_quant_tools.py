@@ -3626,6 +3626,132 @@ def user_llm_config(
     }
 
 
+# dsh 多租户额度：磁盘 + LLM 请求次数（按 service_level）
+DSH_LIMITS = {
+    "free": {"disk": 2 * 1024**3, "llm": 100, "period": "week"},
+    "basic": {"disk": 10 * 1024**3, "llm": 1000, "period": "week"},
+    "vip": {"disk": 30 * 1024**3, "llm": 5000, "period": "month"},
+    "premium": {"disk": 50 * 1024**3, "llm": 10000, "period": "month"},
+}
+DSH_LLM_FEATURE = "dsh_llm"
+
+
+def _dsh_level(user: dict) -> str:
+    level = str((user or {}).get("service_level") or "free")
+    return level if level in DSH_LIMITS else "free"
+
+
+def _dsh_period(level: str) -> str:
+    now = datetime.now()
+    if level in ("vip", "premium"):
+        return now.strftime("%Y-%m")
+    return now.strftime("%Y-W%W")
+
+
+def _dsh_llm_source(user: dict) -> str:
+    """own：用户自己的 deepseek/ark key；shared：走平台的 ark-proxy 池。"""
+    provider = ""
+    key = ""
+    active_id = (user or {}).get("active_llm_config_id")
+    if active_id:
+        for item in (user or {}).get("llm_configs") or []:
+            if isinstance(item, dict) and str(item.get("_id")) == str(active_id):
+                provider = str(item.get("provider") or "")
+                key = str(item.get("api_key") or "")
+                break
+    if not provider:
+        provider = str((user or {}).get("llm_provider") or "")
+        key = str((user or {}).get("llm_api_key") or "")
+    p = provider.lower()
+    if key and ("deepseek" in p or "ark" in p or "volc" in p):
+        return "own"
+    return "shared"
+
+
+def _dsh_usage(username: str):
+    user = get_user(username)
+    if not user:
+        return None
+    level = _dsh_level(user)
+    period = _dsh_period(level)
+    doc = db["quota_usage"].find_one(
+        {"user_id": str(user["id"]), "period": period, "feature": DSH_LLM_FEATURE}
+    )
+    used = int(doc.get("count", 0)) if doc else 0
+    limit = DSH_LIMITS[level]["llm"]
+    return {
+        "success": True,
+        "username": username,
+        "user_id": str(user["id"]),
+        "service_level": level,
+        "period": period,
+        "limit": limit,
+        "used": used,
+        "remaining": max(0, limit - used),
+        "allowed": used < limit,
+        "llm_source": _dsh_llm_source(user),
+    }
+
+
+@router.get("/user/dsh-limits")
+def dsh_limits(
+    username: str = Query(..., description="量化系统用户名"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """dsh 租户额度配置（磁盘字节 + LLM 请求次数/周期）。仅内部 key。"""
+    user = get_user(username)
+    if not user:
+        return {"success": False, "error": "user not found"}
+    level = _dsh_level(user)
+    cfg = DSH_LIMITS[level]
+    return {
+        "success": True,
+        "username": username,
+        "service_level": level,
+        "disk_limit_bytes": cfg["disk"],
+        "llm_limit": cfg["llm"],
+        "llm_period": cfg["period"],
+        "llm_source": _dsh_llm_source(user),
+    }
+
+
+@router.get("/user/dsh-quota")
+def dsh_quota(
+    username: str = Query(..., description="量化系统用户名"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """dsh LLM 请求额度状态。仅内部 key。"""
+    status = _dsh_usage(username)
+    if status is None:
+        return {"success": False, "error": "user not found"}
+    return status
+
+
+@router.post("/user/dsh-quota/consume")
+def dsh_quota_consume(
+    username: str = Query(..., description="量化系统用户名"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """扣减一次 dsh LLM 请求额度。仅内部 key。"""
+    status = _dsh_usage(username)
+    if status is None:
+        return {"success": False, "error": "user not found"}
+    db["quota_usage"].update_one(
+        {
+            "user_id": status["user_id"],
+            "period": status["period"],
+            "feature": DSH_LLM_FEATURE,
+        },
+        {
+            "$inc": {"count": 1},
+            "$setOnInsert": {"created_at": datetime.now()},
+            "$set": {"updated_at": datetime.now()},
+        },
+        upsert=True,
+    )
+    return _dsh_usage(username)
+
+
 # ---------------------------------------------------------------------------
 # 用户账户信息
 # ---------------------------------------------------------------------------
