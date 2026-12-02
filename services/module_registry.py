@@ -39,61 +39,62 @@ DEFAULT_STRATEGY_MODULES: Dict[str, str] = {
 # 种子目录：仅用于首次写入 finance.modules，以及集合不可读时的兜底。
 # 运行期的权威来源是数据库，管理端改这里不影响已部署配置。
 DEFAULT_MODULE_CATALOG = [
-    {"key": "market-events", "title": "📅 交易日历", "group": "overview", "order": 1, "state": "default", "quota": None},
-    {"key": "global-market-brief", "title": "🌍 全球市场简报", "group": "overview", "order": 2, "state": "default", "quota": None},
-    {"key": "data-pulse", "title": "🛰️ 数据脉搏", "group": "overview", "order": 3, "state": "subscribable", "quota": None},
-    {"key": "market-analysis", "title": "🤖 AI大盘分析", "group": "overview", "order": 4, "state": "default", "quota": None},
-    {"key": "limit-up-ladder", "title": "📊 连板天梯", "group": "market", "order": 5, "state": "default", "quota": None},
-    {"key": "market-risk", "title": "🚨 风险预警", "group": "overview", "order": 6, "state": "default", "quota": None},
-    {"key": "market-regime", "title": "📡 广度估值", "group": "overview", "order": 7, "state": "default", "quota": None},
-    {"key": "market-stats", "title": "📉 市场统计", "group": "overview", "order": 8, "state": "subscribable", "quota": None},
-    {"key": "market-volume", "title": "🌊 量能水位", "group": "overview", "order": 9, "state": "subscribable", "quota": None},
-    {"key": "market-trend", "title": "🧭 趋势全景", "group": "market", "order": 10, "state": "subscribable", "quota": None},
-    {"key": "market-intraday", "title": "⚡ 盘中强弱", "group": "market", "order": 11, "state": "subscribable", "quota": None},
-    {"key": "national-team", "title": "🏛️ 国家队动向", "group": "market", "order": 12, "state": "subscribable", "quota": None},
-    {"key": "china-macro", "title": "🇨🇳 中国宏观", "group": "macro", "order": 13, "state": "subscribable", "quota": None},
-    {"key": "us-rates", "title": "🇺🇸 美国利率", "group": "macro", "order": 14, "state": "subscribable", "quota": None},
-    {"key": "x-influencer-voices", "title": "🐦 X大V情报", "group": "market", "order": 15, "state": "closed", "quota": None},
-    {"key": "theme-lag-recommend", "title": "📌 主题补涨", "group": "screening", "order": 16, "state": "closed", "quota": None},
-    {"key": "daily-gold-picks", "title": "⭐ 每日金股", "group": "screening", "order": 17, "state": "closed", "quota": None},
-    {"key": "sector-concept", "title": "📈 概念板块", "group": "screening", "order": 18, "state": "subscribable", "quota": None},
-    {"key": "hot-stock", "title": "🔥 热股分析", "group": "screening", "order": 19, "state": "subscribable", "quota": None},
-    {"key": "etf", "title": "💰 ETF淘金", "group": "stock", "order": 20, "state": "subscribable", "quota": None},
-    {"key": "earnings-hunter", "title": "🎯 财报猎手", "group": "stock", "order": 21, "state": "subscribable", "quota": None},
-    {"key": "shenwan-index", "title": "📊 申万行业研究", "group": "stock", "order": 22, "state": "subscribable", "quota": None},
-    {"key": "history", "title": "🔍 个股深度分析", "group": "stock", "order": 23, "state": "default", "quota": None},
-    {"key": "stock-workbench", "title": "🔬 个股工作台", "group": "stock", "order": 24, "state": "subscribable", "quota": None},
-    {"key": "fund-inventory", "title": "🗃️ 公募库存", "group": "screening", "order": 25, "state": "subscribable", "quota": None},
-    {"key": "fund-copywork", "title": "📝 抄作业", "group": "screening", "order": 26, "state": "subscribable", "quota": None},
-    {"key": "strategy-pool", "title": "🎯 策略股池", "group": "strategy", "order": 27, "state": "subscribable", "quota": None},
-    {"key": "ranking", "title": "🏆 金榜", "group": "screening", "order": 28, "state": "subscribable", "quota": None},
-    {"key": "entropy-ranking", "title": "🎲 熵值排名", "group": "screening", "order": 29, "state": "subscribable", "quota": None},
-    {"key": "chip-monitor", "title": "🧩 筹码监控", "group": "screening", "order": 30, "state": "subscribable", "quota": None},
-    {"key": "watchlist", "title": "⭐ 自选股", "group": "stock", "order": 31, "state": "default", "quota": None},
-    {"key": "backtest", "title": "📊 回测管理", "group": "strategy", "order": 32, "state": "closed", "quota": None},
-    {"key": "strategy-lab", "title": "🧪 策略实验室", "group": "strategy", "order": 33, "state": "quota", "quota": {"default": {"limit": 2, "period": "week"}, "subscribed": {"limit": 20, "period": "week"}}},
-    {"key": "factor-backtest", "title": "🧬 因子回测", "group": "strategy", "order": 34, "state": "quota", "quota": {"default": {"limit": 2, "period": "week"}, "subscribed": {"limit": 20, "period": "week"}}},
-    {"key": "factor-registry", "title": "📚 因子注册表", "group": "strategy", "order": 35, "state": "subscribable", "quota": None},
-    {"key": "portfolio-research", "title": "🧩 组合研究", "group": "strategy", "order": 36, "state": "quota", "quota": {"default": {"limit": 2, "period": "week"}, "subscribed": {"limit": 20, "period": "week"}}},
-    {"key": "model-training", "title": "🧠 模型工厂", "group": "strategy", "order": 37, "state": "quota", "quota": {"default": {"limit": 2, "period": "week"}, "subscribed": {"limit": 20, "period": "week"}}},
-    {"key": "model-scores", "title": "🧮 模型评分", "group": "screening", "order": 38, "state": "subscribable", "quota": None},
-    {"key": "portfolio-plans", "title": "📋 组合交易计划", "group": "trading", "order": 39, "state": "subscribable", "quota": None},
-    {"key": "portfolio-overview", "title": "📊 组合总览", "group": "trading", "order": 40, "state": "subscribable", "quota": None},
-    {"key": "strategies", "title": "⚙️ 策略配置", "group": "trading", "order": 41, "state": "subscribable", "quota": None},
-    {"key": "strategy-workers", "title": "🚀 策略运行", "group": "trading", "order": 42, "state": "subscribable", "quota": None},
-    {"key": "trade-executions", "title": "📜 交易记录", "group": "trading", "order": 43, "state": "subscribable", "quota": None},
-    {"key": "trading-manual", "title": "⚡ 交易执行", "group": "trading", "order": 44, "state": "subscribable", "quota": None},
-    {"key": "analysis-task-queue", "title": "🗂️ 分析任务队列", "group": "system", "order": 45, "state": "subscribable", "quota": None},
-    {"key": "spectrum", "title": "☯️ 阴阳谱", "group": "market", "order": 46, "state": "default", "quota": None},
-    {"key": "realtime-spectrum", "title": "⏱️ 实时阴阳谱", "group": "market", "order": 47, "state": "subscribable", "quota": None},
-    {"key": "intraday-t0", "title": "🔄 日内T+0", "group": "trading", "order": 48, "state": "subscribable", "quota": None},
-    {"key": "market-insights", "title": "👀 火眼金睛", "group": "market", "order": 49, "state": "subscribable", "quota": None},
-    {"key": "securities", "title": "💼 账户工作台", "group": "trading", "order": 50, "state": "subscribable", "quota": None},
-    {"key": "user-profile", "title": "👤 用户配置", "group": "system", "order": 51, "state": "default", "quota": None},
-    {"key": "chat", "title": "🤖 AI助手", "group": "system", "order": 52, "state": "closed", "quota": None},
-    {"key": "kline-comparison", "title": "📈 走势对比", "group": "stock", "order": 53, "state": "default", "quota": None},
-    {"key": "index-kline", "title": "📊 指数K线", "group": "stock", "order": 54, "state": "subscribable", "quota": None},
-    {"key": "futures-kline", "title": "📉 期货K线", "group": "stock", "order": 55, "state": "subscribable", "quota": None},
+    {"key": "market-events", "title": "📅 交易日历", "group": "overview", "order": 1, "description": "交易日、节假日与关键事件一览，帮助安排交易节奏。", "state": "default", "quota": None},
+    {"key": "global-market-brief", "title": "🌍 全球市场简报", "group": "overview", "order": 2, "description": "隔夜外盘、汇率与大宗商品的要点摘要。", "state": "default", "quota": None},
+    {"key": "news-flash", "title": "📰 新闻快讯", "group": "overview", "order": 2, "description": "国际与国内财经新闻快讯，按主题分类。", "state": "default", "admin_only": False, "quota": None},
+    {"key": "data-pulse", "title": "🛰️ 数据脉搏", "group": "overview", "order": 3, "description": "数据同步、数据合约与评分自查（管理员专用）。", "state": "default", "admin_only": True, "quota": None},
+    {"key": "market-analysis", "title": "🤖 AI大盘分析", "group": "overview", "order": 4, "description": "基于模型对当日大盘走势与热点给出解读。", "state": "default", "quota": None},
+    {"key": "limit-up-ladder", "title": "📊 连板天梯", "group": "market", "order": 5, "description": "涨停梯队与连板高度分布，观察情绪强弱。", "state": "default", "quota": None},
+    {"key": "market-risk", "title": "🚨 风险预警", "group": "overview", "order": 6, "description": "波动、资金与情绪的异常信号汇总。", "state": "default", "quota": None},
+    {"key": "market-regime", "title": "📡 广度估值", "group": "overview", "order": 7, "description": "市场广度与估值分位，判断当前所处位置。", "state": "default", "quota": None},
+    {"key": "market-stats", "title": "📉 市场统计", "group": "overview", "order": 8, "description": "涨跌家数、成交额、换手率等基础统计。", "state": "subscribable", "quota": None},
+    {"key": "market-volume", "title": "🌊 量能水位", "group": "overview", "order": 9, "description": "成交量与资金水位的对比视图。", "state": "subscribable", "quota": None},
+    {"key": "market-trend", "title": "🧭 趋势全景", "group": "market", "order": 10, "description": "指数与板块的中短期趋势刻画。", "state": "subscribable", "quota": None},
+    {"key": "market-intraday", "title": "⚡ 盘中强弱", "group": "market", "order": 11, "description": "分时强弱对比，观察当日风格与资金方向。", "state": "subscribable", "quota": None},
+    {"key": "national-team", "title": "🏛️ 国家队动向", "group": "market", "order": 12, "description": "国家队 ETF 申赎与持仓变化追踪。", "state": "subscribable", "quota": None},
+    {"key": "china-macro", "title": "🇨🇳 中国宏观", "group": "macro", "order": 13, "description": "国内宏观指标与政策要点。", "state": "subscribable", "quota": None},
+    {"key": "us-rates", "title": "🇺🇸 美国利率", "group": "macro", "order": 14, "description": "美债收益率与加息预期跟踪。", "state": "subscribable", "quota": None},
+    {"key": "x-influencer-voices", "title": "🐦 X大V情报", "group": "market", "order": 15, "description": "X 平台大 V 观点情报（已退役）。", "state": "closed", "quota": None},
+    {"key": "theme-lag-recommend", "title": "📌 主题补涨", "group": "screening", "order": 16, "description": "主题补涨候选（已关闭）。", "state": "closed", "quota": None},
+    {"key": "daily-gold-picks", "title": "⭐ 每日金股", "group": "screening", "order": 17, "description": "每日金股推荐（已关闭）。", "state": "closed", "quota": None},
+    {"key": "sector-concept", "title": "📈 概念板块", "group": "screening", "order": 18, "description": "概念板块的资金、涨幅与热度排行。", "state": "subscribable", "quota": None},
+    {"key": "hot-stock", "title": "🔥 热股分析", "group": "screening", "order": 19, "description": "热门个股的资金流向、情绪与题材归因。", "state": "subscribable", "quota": None},
+    {"key": "etf", "title": "💰 ETF淘金", "group": "stock", "order": 20, "description": "ETF 份额、资金流与轮动机会。", "state": "subscribable", "quota": None},
+    {"key": "earnings-hunter", "title": "🎯 财报猎手", "group": "stock", "order": 21, "description": "财报季的业绩超预期与预告信号。", "state": "subscribable", "quota": None},
+    {"key": "shenwan-index", "title": "📊 申万行业研究", "group": "stock", "order": 22, "description": "申万一级/二级行业表现与轮动。", "state": "subscribable", "quota": None},
+    {"key": "history", "title": "🔍 个股深度分析", "group": "stock", "order": 23, "description": "单只个股的历史行情与多维数据回看。", "state": "default", "quota": None},
+    {"key": "stock-workbench", "title": "🔬 个股工作台", "group": "stock", "order": 24, "description": "把一只股票的价量、资金与基本面集中呈现。", "state": "subscribable", "quota": None},
+    {"key": "fund-inventory", "title": "🗃️ 公募库存", "group": "screening", "order": 25, "description": "公募基金的持仓与调仓观察。", "state": "subscribable", "quota": None},
+    {"key": "fund-copywork", "title": "📝 抄作业", "group": "screening", "order": 26, "description": "跟随机构持仓变化的参考视图。", "state": "subscribable", "quota": None},
+    {"key": "strategy-pool", "title": "🎯 策略股池", "group": "strategy", "order": 27, "description": "各策略当前选出的股票池。", "state": "subscribable", "quota": None},
+    {"key": "ranking", "title": "🏆 金榜", "group": "screening", "order": 28, "description": "多因子综合排名榜单。", "state": "subscribable", "quota": None},
+    {"key": "entropy-ranking", "title": "🎲 熵值排名", "group": "screening", "order": 29, "description": "按熵值刻画个股的不确定性与活跃度。", "state": "subscribable", "quota": None},
+    {"key": "chip-monitor", "title": "🧩 筹码监控", "group": "screening", "order": 30, "description": "筹码分布与集中度变化。", "state": "subscribable", "quota": None},
+    {"key": "watchlist", "title": "⭐ 自选股", "group": "stock", "order": 31, "description": "自选股列表与实时行情。", "state": "default", "quota": None},
+    {"key": "backtest", "title": "📊 回测管理", "group": "strategy", "order": 32, "description": "回测管理（已退役，入口并入策略实验室）。", "state": "closed", "quota": None},
+    {"key": "strategy-lab", "title": "🧪 策略实验室", "group": "strategy", "order": 33, "description": "提交批量回测实验，验证参数与组合（每周有额度）。", "state": "quota", "quota": {"default": {"limit": 2, "period": "week"}, "subscribed": {"limit": 20, "period": "week"}}},
+    {"key": "factor-backtest", "title": "🧬 因子回测", "group": "strategy", "order": 34, "description": "验证单因子或因子组的横截面有效性（每周有额度）。", "state": "quota", "quota": {"default": {"limit": 2, "period": "week"}, "subscribed": {"limit": 20, "period": "week"}}},
+    {"key": "factor-registry", "title": "📚 因子注册表", "group": "strategy", "order": 35, "description": "查看已发布因子的定义、口径与统计。", "state": "subscribable", "quota": None},
+    {"key": "portfolio-research", "title": "🧩 组合研究", "group": "strategy", "order": 36, "description": "对组合权重与参数做研究性扫描（每周有额度）。", "state": "quota", "quota": {"default": {"limit": 2, "period": "week"}, "subscribed": {"limit": 20, "period": "week"}}},
+    {"key": "model-training", "title": "🧠 模型工厂", "group": "strategy", "order": 37, "description": "训练与评估自有模型（每周有额度）。", "state": "quota", "quota": {"default": {"limit": 2, "period": "week"}, "subscribed": {"limit": 20, "period": "week"}}},
+    {"key": "model-scores", "title": "🧮 模型评分", "group": "screening", "order": 38, "description": "模型输出的个股评分与分档。", "state": "subscribable", "quota": None},
+    {"key": "portfolio-plans", "title": "📋 组合交易计划", "group": "trading", "order": 39, "description": "由研究结果生成可执行的调仓计划。", "state": "subscribable", "quota": None},
+    {"key": "portfolio-overview", "title": "📊 组合总览", "group": "trading", "order": 40, "description": "账户与策略组合的实时总览。", "state": "subscribable", "quota": None},
+    {"key": "strategies", "title": "⚙️ 策略配置", "group": "trading", "order": 41, "description": "配置策略参数并绑定交易账户。", "state": "subscribable", "quota": None},
+    {"key": "strategy-workers", "title": "🚀 策略运行", "group": "trading", "order": 42, "description": "查看策略实例的运行状态与心跳。", "state": "subscribable", "quota": None},
+    {"key": "trade-executions", "title": "📜 交易记录", "group": "trading", "order": 43, "description": "成交与委托明细。", "state": "subscribable", "quota": None},
+    {"key": "trading-manual", "title": "⚡ 交易执行", "group": "trading", "order": 44, "description": "人工下单与交易干预入口。", "state": "subscribable", "quota": None},
+    {"key": "analysis-task-queue", "title": "🗂️ 分析任务队列", "group": "system", "order": 45, "description": "深度分析任务的排队与进度。", "state": "subscribable", "quota": None},
+    {"key": "spectrum", "title": "☯️ 阴阳谱", "group": "market", "order": 46, "description": "用阴阳谱刻画市场结构。", "state": "default", "quota": None},
+    {"key": "realtime-spectrum", "title": "⏱️ 实时阴阳谱", "group": "market", "order": 47, "description": "盘中实时版阴阳谱。", "state": "subscribable", "quota": None},
+    {"key": "intraday-t0", "title": "🔄 日内T+0", "group": "trading", "order": 48, "description": "日内回转机会与信号。", "state": "subscribable", "quota": None},
+    {"key": "market-insights", "title": "👀 火眼金睛", "group": "market", "order": 49, "description": "事件驱动的市场洞察。", "state": "subscribable", "quota": None},
+    {"key": "securities", "title": "💼 账户工作台", "group": "trading", "order": 50, "description": "券商账户绑定、资金与持仓。", "state": "subscribable", "quota": None},
+    {"key": "user-profile", "title": "👤 用户配置", "group": "system", "order": 51, "description": "个人资料、安全设置与 LLM 配置。", "state": "default", "quota": None},
+    {"key": "chat", "title": "🤖 AI助手", "group": "system", "order": 52, "description": "AI 助手（已退役）。", "state": "closed", "quota": None},
+    {"key": "kline-comparison", "title": "📈 走势对比", "group": "stock", "order": 53, "description": "多标的走势叠加对比。", "state": "default", "quota": None},
+    {"key": "index-kline", "title": "📊 指数K线", "group": "stock", "order": 54, "description": "主要指数的 K 线与技术指标。", "state": "subscribable", "quota": None},
+    {"key": "futures-kline", "title": "📉 期货K线", "group": "stock", "order": 55, "description": "股指期货等期货品种的 K 线。", "state": "subscribable", "quota": None},
 ]
 
 
@@ -108,7 +109,9 @@ def _normalize_doc(doc: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "title": doc.get("title") or key,
         "group": doc.get("group") or "system",
         "order": doc.get("order") if isinstance(doc.get("order"), int) else 999,
+        "description": str(doc.get("description") or ""),
         "state": state,
+        "admin_only": bool(doc.get("admin_only")),
         "quota": quota,
     }
 
@@ -192,7 +195,10 @@ def effective_module_keys(user: Optional[Dict[str, Any]]) -> Set[str]:
 
     granted = granted_module_keys(user) & known
     visible = base | granted
-    return {key for key in visible if modules[key]["state"] != "closed"}
+    return {
+        key for key in visible
+        if modules[key]["state"] != "closed" and not modules[key].get("admin_only")
+    }
 
 
 def can_access_module(user: Optional[Dict[str, Any]], module_key: str) -> bool:
@@ -287,8 +293,11 @@ def catalog_for_user(user: Optional[Dict[str, Any]]) -> list:
     effective = effective_module_keys(user)
     granted = granted_module_keys(user)
     out = []
+    is_admin = (user or {}).get("is_admin") is True
     for doc in modules:
         if doc["state"] == "closed":
+            continue
+        if doc.get("admin_only") and not is_admin:
             continue
         key = doc["key"]
         out.append({
@@ -296,6 +305,7 @@ def catalog_for_user(user: Optional[Dict[str, Any]]) -> list:
             "title": doc["title"],
             "group": doc["group"],
             "order": doc["order"],
+            "description": doc.get("description") or "",
             "state": doc["state"],
             "available": key in effective,
             "granted": key in granted,

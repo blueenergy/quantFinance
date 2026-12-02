@@ -166,6 +166,10 @@ def admin_update_module(
         update["title"] = str(payload["title"])
     if "quota" in payload:
         update["quota"] = payload["quota"] if isinstance(payload["quota"], dict) else None
+    if "admin_only" in payload:
+        update["admin_only"] = bool(payload["admin_only"])
+    if "description" in payload:
+        update["description"] = str(payload["description"])
 
     modules_col.update_one({"key": module_key}, {"$set": update})
     invalidate_cache()
