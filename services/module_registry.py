@@ -14,6 +14,7 @@
 配额复用 ``quota_usage``（QuotaManager 的 feature 计数），按模块 key 计。
 """
 import logging
+import os
 import time
 from typing import Any, Dict, Iterable, Optional, Set
 
@@ -112,11 +113,25 @@ def _normalize_doc(doc: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     }
 
 
+def _unit_test_mode() -> bool:
+    """单测/CI 模式：没有 Mongo 可用，直接用内置目录，避免 30 秒连接超时。
+
+    ``tests/conftest.py`` 会设置 ``USE_IN_MEMORY_DB=1``。生产环境不设该变量，
+    因此仍然以 ``finance.modules`` 为准。
+    """
+    return str(os.getenv("USE_IN_MEMORY_DB", "")).lower() in ("1", "true", "yes")
+
+
 def load_modules(force: bool = False) -> Dict[str, Dict[str, Any]]:
     """模块目录：优先读数据库，读不到用内置目录（而不是抛错）。"""
     global _modules_cache, _modules_cache_ts
     now = time.monotonic()
     if not force and _modules_cache is not None and now - _modules_cache_ts < MODULE_CACHE_TTL:
+        return _modules_cache
+
+    if _unit_test_mode():
+        _modules_cache = {row["key"]: dict(row) for row in DEFAULT_MODULE_CATALOG}
+        _modules_cache_ts = now
         return _modules_cache
 
     # 内置目录做底，数据库逐条覆盖（与 entitlements_matrix._merge_cells 同一思路）：

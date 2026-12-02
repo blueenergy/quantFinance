@@ -113,6 +113,8 @@ def test_require_module_quota_uses_lock(monkeypatch):
 # ── 管理端配置可覆盖内置目录 ──────────────────────────────────────────
 
 def test_db_state_overrides_builtin(monkeypatch):
+    monkeypatch.delenv("USE_IN_MEMORY_DB", raising=False)
+
     class FakeCol:
         def find(self, query=None):
             return [{"key": "market-events", "state": "subscribable"}]
