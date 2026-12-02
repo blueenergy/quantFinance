@@ -170,7 +170,9 @@ def _req(**overrides):
 
 
 def _user():
-    return {"id": "u1", "username": "blue", "service_level": "vip"}
+    # 这些用例用 hidden_dragon 触发持仓守卫；2026-12-02 起受限策略要求
+    # strategy-pool 模块，所以显式开通它，否则会先被 403 拦掉。
+    return {"id": "u1", "username": "blue", "entitlements": ["strategy-pool"]}
 
 
 def test_explicit_securities_account_binding_is_written(monkeypatch):

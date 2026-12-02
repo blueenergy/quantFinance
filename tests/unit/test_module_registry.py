@@ -1,0 +1,217 @@
+"""模块授权注册表与模块申请路由的单元测试（2026-12-02）。
+
+模型：没有等级，只有模块。状态 default/quota/subscribable/closed 存在
+finance.modules；用户额外开通记在 users.entitlements。
+"""
+
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+
+from auth import get_current_active_user, get_current_admin_user
+from main import app
+from routers import module_entitlements as module_router_module
+from services import module_registry as mr
+
+
+@pytest.fixture(autouse=True)
+def _fresh_cache():
+    mr.invalidate_cache()
+    yield
+    mr.invalidate_cache()
+
+
+# ── 目录与生效集合 ────────────────────────────────────────────────────
+
+def test_catalog_has_expected_counts():
+    modules = mr.load_modules()
+    counts = {}
+    for doc in modules.values():
+        counts[doc["state"]] = counts.get(doc["state"], 0) + 1
+    assert counts == {"default": 11, "quota": 4, "subscribable": 35, "closed": 5}
+
+
+def test_default_and_quota_are_visible_without_entitlements():
+    user = {"username": "u", "entitlements": []}
+    effective = mr.effective_module_keys(user)
+    assert "market-events" in effective          # default
+    assert "strategy-lab" in effective           # quota
+    assert "national-team" not in effective      # subscribable
+    assert "chat" not in effective               # closed
+
+
+def test_entitlements_unlock_subscribable_only():
+    user = {"username": "u", "entitlements": ["national-team", "chat"]}
+    effective = mr.effective_module_keys(user)
+    assert "national-team" in effective
+    assert "chat" not in effective               # closed 授权也不生效
+
+
+def test_admin_sees_everything_but_closed():
+    effective = mr.effective_module_keys({"is_admin": True})
+    assert "national-team" in effective
+    assert "chat" not in effective
+
+
+def test_missing_entitlements_field_is_safe():
+    assert mr.effective_module_keys({"username": "legacy"}) == mr.effective_module_keys(
+        {"username": "legacy", "entitlements": []}
+    )
+
+
+def test_catalog_for_user_hides_closed():
+    catalog = mr.catalog_for_user({"entitlements": []})
+    assert all(item["key"] not in {"chat", "x-influencer-voices", "backtest"} for item in catalog)
+    assert len(catalog) == 50                    # 55 - 5 closed
+
+
+# ── 策略闸门 ──────────────────────────────────────────────────────────
+
+def test_restricted_strategies_need_strategy_pool():
+    with pytest.raises(HTTPException) as exc:
+        mr.require_strategy_access({"entitlements": []}, ["hidden_dragon"])
+    assert exc.value.status_code == 403
+
+    mr.require_strategy_access({"entitlements": ["strategy-pool"]}, ["hidden_dragon", "single_yang"])
+
+
+def test_unrestricted_strategies_pass_for_everyone():
+    mr.require_strategy_access({"entitlements": []}, ["turtle", "grid", None])
+
+
+def test_admin_passes_strategy_gate():
+    mr.require_strategy_access({"is_admin": True}, ["hidden_dragon"])
+
+
+# ── 配额 ──────────────────────────────────────────────────────────────
+
+def test_quota_profile_default_and_subscribed():
+    assert mr.quota_profile({"entitlements": []}, "strategy-lab")["limit"] == 2
+    assert mr.quota_profile({"entitlements": ["strategy-lab"]}, "strategy-lab")["limit"] == 20
+    # 非 quota 模块不受限
+    assert mr.quota_profile({"entitlements": []}, "market-events")["limit"] == 0
+
+
+def test_require_module_quota_uses_lock(monkeypatch):
+    calls = {}
+
+    class FakeManager:
+        def __init__(self, db):
+            pass
+
+        def check_feature_weekly_quota(self, user_id, feature_key, limit):
+            calls["args"] = (user_id, feature_key, limit)
+            return False
+
+    monkeypatch.setattr("services.quota_manager.QuotaManager", FakeManager)
+    with pytest.raises(HTTPException) as exc:
+        mr.require_module_quota({"id": "uid1", "entitlements": []}, "factor-backtest")
+    assert exc.value.status_code == 429
+    assert calls["args"] == ("uid1", "module:factor-backtest", 2)
+
+
+# ── 管理端配置可覆盖内置目录 ──────────────────────────────────────────
+
+def test_db_state_overrides_builtin(monkeypatch):
+    class FakeCol:
+        def find(self, query=None):
+            return [{"key": "market-events", "state": "subscribable"}]
+
+    monkeypatch.setattr("db.get_db_collections", lambda: {"modules": FakeCol()})
+    modules = mr.load_modules(force=True)
+    assert modules["market-events"]["state"] == "subscribable"
+    # 只覆盖了库里有的一行，其余仍来自内置目录
+    assert modules["strategy-lab"]["state"] == "quota"
+
+
+# ── 路由：越权与审批 ──────────────────────────────────────────────────
+
+class FakeCol:
+    def __init__(self, docs=None):
+        self.docs = docs or []
+
+    def find(self, query=None, projection=None):
+        return list(self.docs)
+
+    def find_one(self, query):
+        for doc in self.docs:
+            if all(doc.get(k) == v for k, v in (query or {}).items()):
+                return doc
+        return None
+
+    def insert_one(self, doc):
+        class R:
+            inserted_id = "oid1"
+        self.docs.append(doc)
+        return R()
+
+    def update_one(self, query, update):
+        class R:
+            matched_count = 1
+            modified_count = 1
+            upserted_id = None
+        for doc in self.docs:
+            if all(doc.get(k) == v for k, v in (query or {}).items()):
+                doc.update(update.get("$set") or {})
+                for k, v in (update.get("$addToSet") or {}).items():
+                    doc.setdefault(k, []).append(v) if v not in doc.get(k, []) else None
+        return R()
+
+
+def _client(user):
+    client = TestClient(app)
+    client.app.dependency_overrides[get_current_active_user] = lambda: user
+    client.app.dependency_overrides[get_current_admin_user] = lambda: user
+    return client
+
+
+def test_user_cannot_request_a_default_module(monkeypatch):
+    modules, requests, users = FakeCol(), FakeCol(), FakeCol()
+    monkeypatch.setattr(module_router_module, "get_db_collections", lambda: {
+        "modules": modules, "module_requests": requests, "users": users,
+    })
+    client = _client({"username": "u", "entitlements": []})
+    resp = client.post("/api/entitlements/request", json={"module_key": "market-events"})
+    assert resp.status_code == 400
+    client.app.dependency_overrides.clear()
+
+
+def test_user_cannot_request_a_closed_module(monkeypatch):
+    modules, requests, users = FakeCol(), FakeCol(), FakeCol()
+    monkeypatch.setattr(module_router_module, "get_db_collections", lambda: {
+        "modules": modules, "module_requests": requests, "users": users,
+    })
+    client = _client({"username": "u", "entitlements": []})
+    resp = client.post("/api/entitlements/request", json={"module_key": "chat"})
+    assert resp.status_code == 404
+    client.app.dependency_overrides.clear()
+
+
+def test_user_can_request_a_subscribable_module(monkeypatch):
+    modules, requests, users = FakeCol(), FakeCol(), FakeCol()
+    monkeypatch.setattr(module_router_module, "get_db_collections", lambda: {
+        "modules": modules, "module_requests": requests, "users": users,
+    })
+    client = _client({"username": "u", "entitlements": []})
+    resp = client.post("/api/entitlements/request", json={"module_key": "national-team"})
+    assert resp.status_code == 200
+    assert requests.docs and requests.docs[0]["module_key"] == "national-team"
+    client.app.dependency_overrides.clear()
+
+
+def test_non_admin_cannot_approve(monkeypatch):
+    from auth import get_current_active_user as gcu, get_current_admin_user as gca
+
+    def _deny(_=None):
+        raise HTTPException(status_code=403, detail="Admin access required")
+
+    modules, requests, users = FakeCol(), FakeCol([{"_id": "x"}]), FakeCol()
+    monkeypatch.setattr(module_router_module, "get_db_collections", lambda: {
+        "modules": modules, "module_requests": requests, "users": users,
+    })
+    client = TestClient(app)
+    client.app.dependency_overrides[gcu] = lambda: {"username": "u"}
+    client.app.dependency_overrides[gca] = _deny
+    resp = client.put("/api/admin/module-requests/abc", json={"status": "approved"})
+    assert resp.status_code == 403
+    client.app.dependency_overrides.clear()

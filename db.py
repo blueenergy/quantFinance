@@ -99,7 +99,11 @@ def get_db_collections() -> Dict[str, Collection]:
         "backtest_batches": db["backtest_batches"],  # 批量回测实验
         "strategy_lab_loops": db["strategy_lab_loops"],  # Strategy Lab 自动迭代
         # Permission and service upgrade
-        "upgrade_requests": db["upgrade_requests"],  # 服务升级申请
+        "upgrade_requests": db["upgrade_requests"],  # 服务升级申请（等级制遗留）
+        # 模块授权模型（2026-12-02）：目录存库、管理端可改；用户额外开通记在
+        # users.entitlements。见 services/module_registry.py
+        "modules": db["modules"],
+        "module_requests": db["module_requests"],  # 模块开通申请
         # Phase 10: Async Task Queue Architecture
         "analysis_tasks": db["analysis_tasks"],  # 深度分析任务队列
         "analysis_task_revisions": db["analysis_task_revisions"],  # 分析任务版本历史

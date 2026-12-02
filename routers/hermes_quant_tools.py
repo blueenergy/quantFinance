@@ -4200,21 +4200,21 @@ def _build_backtest_strategies_payload(user: Dict[str, Any]) -> Dict[str, Any]:
     meta_col = collections.get("strategy_metadata")
     template_col = collections.get("strategy_template")
     strategies_out: List[Dict[str, Any]] = []
-    user_service_level = user.get("service_level", "free")
+    # 模块闸门（2026-12-02）：受限策略需要对应模块，不再比较等级。
+    from services.module_registry import can_access_module, strategy_required_module
 
     if meta_col is not None:
         for s in meta_col.find({}, {"_id": 0}):
             key = s.get("key")
             if not key:
                 continue
+            required_module = strategy_required_module(key)
             item = {
                 "key": key,
                 "name": s.get("name", key),
-                "min_service_level": s.get("min_service_level", "free"),
+                "requires_module": required_module,
             }
-            user_level_index = ["free", "basic", "vip", "premium"].index(user_service_level)
-            required_level_index = ["free", "basic", "vip", "premium"].index(item["min_service_level"])
-            item["can_use"] = user_level_index >= required_level_index
+            item["can_use"] = can_access_module(user, required_module) if required_module else True
             presets: List[Dict[str, Any]] = []
             if template_col is not None:
                 for tpl in template_col.find({"strategy": key}, {"_id": 0}):

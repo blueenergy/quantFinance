@@ -13,6 +13,7 @@ from pymongo import DESCENDING
 
 from auth import get_current_admin_user, get_current_user
 from db import get_ml_db_collections, get_trading_db_collections
+from services.module_registry import require_module_quota, consume_module_quota
 from services.model_retrain import RetrainError, build_retrain_job_doc
 from services.model_retrain_scheduler import initial_next_run_date, run_due_retrains
 from services.model_scores_daily import accepted_model_reasons, _prediction_sets
@@ -96,6 +97,7 @@ def create_model_training_job(
     body: CreateModelTrainingJobRequest,
     current_user: dict = Depends(get_current_user),
 ) -> Dict[str, Any]:
+    require_module_quota(current_user, "model-training")
     collections = get_ml_db_collections()
     job_id = str(uuid.uuid4())
     now = datetime.utcnow()
@@ -108,6 +110,7 @@ def create_model_training_job(
         "params": body.model_dump(),
     }
     collections["model_training_jobs"].insert_one(doc)
+    consume_module_quota(current_user, "model-training")
     return {"data": {"job_id": job_id, "status": "pending"}}
 
 

@@ -38,7 +38,7 @@ from services.backtest_batch_service import (
     serialize_batch as _serialize_batch,
 )
 from services.backtest_precheck import validate_backtest_window, validate_regime_window
-from services.service_level_guard import require_min_service_level
+from services.module_registry import require_strategy_access
 
 router = APIRouter(prefix="/backtest", tags=["backtest"])
 
@@ -348,7 +348,7 @@ async def create_backtest_task(
     backtest_tasks_col = collections["backtest_tasks"]
     asset_type = _normalize_asset_type(task.asset_type)
 
-    require_min_service_level(current_user, collections, [task.strategy_key])
+    require_strategy_access(current_user, [task.strategy_key])
 
     validate_backtest_window(collections, [task.strategy_key], task.start_date, task.end_date)
 
@@ -416,7 +416,7 @@ async def create_backtest_batch(
 ):
     """Create a batch experiment by expanding one request into child backtest tasks."""
     collections = get_db_collections()
-    require_min_service_level(current_user, collections, [task.strategy_key])
+    require_strategy_access(current_user, [task.strategy_key])
     return create_batch(collections, current_user, task)
 
 

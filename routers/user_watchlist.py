@@ -33,7 +33,7 @@ from services.strategy_position_guard import (
     reset_strategy_state,
     trigger_worker_reload,
 )
-from services.service_level_guard import require_min_service_level
+from services.module_registry import require_strategy_access
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -717,10 +717,8 @@ def set_watchlist_strategy(req: WatchlistStrategySetRequest, current_user: dict 
             raise HTTPException(status_code=404, detail="securities account not found")
         bound_account_id = str(account["_id"])
 
-    # 服务级别闸门。旧实现只硬编码 hidden_dragon，且用 `!= "vip"` 等值比较，
-    # 会把 premium 用户误拒；现在按 strategy_metadata 的 min_service_level 判定，
-    # 缺失时由内置映射兜底（覆盖 hidden_dragon / single_yang）。
-    require_min_service_level(current_user, collections, [req.strategy])
+    # 模块闸门：受限策略需要对应模块（hidden_dragon / single_yang → strategy-pool）。
+    require_strategy_access(current_user, [req.strategy])
 
     # Auto-add symbol to watchlist if not present
     doc = watchlist_col.find_one({"user_id": user_id})

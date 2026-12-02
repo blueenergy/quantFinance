@@ -1,0 +1,289 @@
+"""模块授权注册表 —— 用户能看见/使用哪些模块的唯一判定点。
+
+模型（2026-12-02 定稿）：
+- 没有等级（free/basic/vip/premium），只有模块。
+- 每个模块一个状态：
+    default       默认开通（所有用户可见）
+    quota         可见但有额度（未订阅=基础额度，订阅=更高额度）
+    subscribable  需申请/开通后才可见
+    closed        不对外开放（不展示、不可申请、授权也不生效）
+- 用户额外开通的模块记在 ``users.entitlements``（模块 key 数组）。
+- 生效模块 = default ∪ quota ∪ 用户 entitlements（closed 一律排除）。
+- 目录存 ``finance.modules`` 集合，管理端可改；集合缺失时退回内置目录。
+
+配额复用 ``quota_usage``（QuotaManager 的 feature 计数），按模块 key 计。
+"""
+import logging
+import time
+from typing import Any, Dict, Iterable, Optional, Set
+
+from fastapi import HTTPException
+
+log = logging.getLogger(__name__)
+
+MODULE_STATES = ("default", "subscribable", "quota", "closed")
+VISIBLE_STATES = ("default", "quota")  # 无需申请即可见
+
+MODULE_CACHE_TTL = 60.0
+_modules_cache: Optional[Dict[str, Dict[str, Any]]] = None
+_modules_cache_ts = 0.0
+
+# 两个受限策略归入「策略股池」模块（方案 a）。策略元数据里若带
+# ``requires_module`` 则以它为准，这里只是缺省。
+DEFAULT_STRATEGY_MODULES: Dict[str, str] = {
+    "hidden_dragon": "strategy-pool",
+    "single_yang": "strategy-pool",
+}
+
+# 种子目录：仅用于首次写入 finance.modules，以及集合不可读时的兜底。
+# 运行期的权威来源是数据库，管理端改这里不影响已部署配置。
+DEFAULT_MODULE_CATALOG = [
+    {"key": "market-events", "title": "📅 交易日历", "group": "overview", "order": 1, "state": "default", "quota": None},
+    {"key": "global-market-brief", "title": "🌍 全球市场简报", "group": "overview", "order": 2, "state": "default", "quota": None},
+    {"key": "data-pulse", "title": "🛰️ 数据脉搏", "group": "overview", "order": 3, "state": "subscribable", "quota": None},
+    {"key": "market-analysis", "title": "🤖 AI大盘分析", "group": "overview", "order": 4, "state": "default", "quota": None},
+    {"key": "limit-up-ladder", "title": "📊 连板天梯", "group": "market", "order": 5, "state": "default", "quota": None},
+    {"key": "market-risk", "title": "🚨 风险预警", "group": "overview", "order": 6, "state": "default", "quota": None},
+    {"key": "market-regime", "title": "📡 广度估值", "group": "overview", "order": 7, "state": "default", "quota": None},
+    {"key": "market-stats", "title": "📉 市场统计", "group": "overview", "order": 8, "state": "subscribable", "quota": None},
+    {"key": "market-volume", "title": "🌊 量能水位", "group": "overview", "order": 9, "state": "subscribable", "quota": None},
+    {"key": "market-trend", "title": "🧭 趋势全景", "group": "market", "order": 10, "state": "subscribable", "quota": None},
+    {"key": "market-intraday", "title": "⚡ 盘中强弱", "group": "market", "order": 11, "state": "subscribable", "quota": None},
+    {"key": "national-team", "title": "🏛️ 国家队动向", "group": "market", "order": 12, "state": "subscribable", "quota": None},
+    {"key": "china-macro", "title": "🇨🇳 中国宏观", "group": "macro", "order": 13, "state": "subscribable", "quota": None},
+    {"key": "us-rates", "title": "🇺🇸 美国利率", "group": "macro", "order": 14, "state": "subscribable", "quota": None},
+    {"key": "x-influencer-voices", "title": "🐦 X大V情报", "group": "market", "order": 15, "state": "closed", "quota": None},
+    {"key": "theme-lag-recommend", "title": "📌 主题补涨", "group": "screening", "order": 16, "state": "closed", "quota": None},
+    {"key": "daily-gold-picks", "title": "⭐ 每日金股", "group": "screening", "order": 17, "state": "closed", "quota": None},
+    {"key": "sector-concept", "title": "📈 概念板块", "group": "screening", "order": 18, "state": "subscribable", "quota": None},
+    {"key": "hot-stock", "title": "🔥 热股分析", "group": "screening", "order": 19, "state": "subscribable", "quota": None},
+    {"key": "etf", "title": "💰 ETF淘金", "group": "stock", "order": 20, "state": "subscribable", "quota": None},
+    {"key": "earnings-hunter", "title": "🎯 财报猎手", "group": "stock", "order": 21, "state": "subscribable", "quota": None},
+    {"key": "shenwan-index", "title": "📊 申万行业研究", "group": "stock", "order": 22, "state": "subscribable", "quota": None},
+    {"key": "history", "title": "🔍 个股深度分析", "group": "stock", "order": 23, "state": "default", "quota": None},
+    {"key": "stock-workbench", "title": "🔬 个股工作台", "group": "stock", "order": 24, "state": "subscribable", "quota": None},
+    {"key": "fund-inventory", "title": "🗃️ 公募库存", "group": "screening", "order": 25, "state": "subscribable", "quota": None},
+    {"key": "fund-copywork", "title": "📝 抄作业", "group": "screening", "order": 26, "state": "subscribable", "quota": None},
+    {"key": "strategy-pool", "title": "🎯 策略股池", "group": "strategy", "order": 27, "state": "subscribable", "quota": None},
+    {"key": "ranking", "title": "🏆 金榜", "group": "screening", "order": 28, "state": "subscribable", "quota": None},
+    {"key": "entropy-ranking", "title": "🎲 熵值排名", "group": "screening", "order": 29, "state": "subscribable", "quota": None},
+    {"key": "chip-monitor", "title": "🧩 筹码监控", "group": "screening", "order": 30, "state": "subscribable", "quota": None},
+    {"key": "watchlist", "title": "⭐ 自选股", "group": "stock", "order": 31, "state": "default", "quota": None},
+    {"key": "backtest", "title": "📊 回测管理", "group": "strategy", "order": 32, "state": "closed", "quota": None},
+    {"key": "strategy-lab", "title": "🧪 策略实验室", "group": "strategy", "order": 33, "state": "quota", "quota": {"default": {"limit": 2, "period": "week"}, "subscribed": {"limit": 20, "period": "week"}}},
+    {"key": "factor-backtest", "title": "🧬 因子回测", "group": "strategy", "order": 34, "state": "quota", "quota": {"default": {"limit": 2, "period": "week"}, "subscribed": {"limit": 20, "period": "week"}}},
+    {"key": "factor-registry", "title": "📚 因子注册表", "group": "strategy", "order": 35, "state": "subscribable", "quota": None},
+    {"key": "portfolio-research", "title": "🧩 组合研究", "group": "strategy", "order": 36, "state": "quota", "quota": {"default": {"limit": 2, "period": "week"}, "subscribed": {"limit": 20, "period": "week"}}},
+    {"key": "model-training", "title": "🧠 模型工厂", "group": "strategy", "order": 37, "state": "quota", "quota": {"default": {"limit": 2, "period": "week"}, "subscribed": {"limit": 20, "period": "week"}}},
+    {"key": "model-scores", "title": "🧮 模型评分", "group": "screening", "order": 38, "state": "subscribable", "quota": None},
+    {"key": "portfolio-plans", "title": "📋 组合交易计划", "group": "trading", "order": 39, "state": "subscribable", "quota": None},
+    {"key": "portfolio-overview", "title": "📊 组合总览", "group": "trading", "order": 40, "state": "subscribable", "quota": None},
+    {"key": "strategies", "title": "⚙️ 策略配置", "group": "trading", "order": 41, "state": "subscribable", "quota": None},
+    {"key": "strategy-workers", "title": "🚀 策略运行", "group": "trading", "order": 42, "state": "subscribable", "quota": None},
+    {"key": "trade-executions", "title": "📜 交易记录", "group": "trading", "order": 43, "state": "subscribable", "quota": None},
+    {"key": "trading-manual", "title": "⚡ 交易执行", "group": "trading", "order": 44, "state": "subscribable", "quota": None},
+    {"key": "analysis-task-queue", "title": "🗂️ 分析任务队列", "group": "system", "order": 45, "state": "subscribable", "quota": None},
+    {"key": "spectrum", "title": "☯️ 阴阳谱", "group": "market", "order": 46, "state": "default", "quota": None},
+    {"key": "realtime-spectrum", "title": "⏱️ 实时阴阳谱", "group": "market", "order": 47, "state": "subscribable", "quota": None},
+    {"key": "intraday-t0", "title": "🔄 日内T+0", "group": "trading", "order": 48, "state": "subscribable", "quota": None},
+    {"key": "market-insights", "title": "👀 火眼金睛", "group": "market", "order": 49, "state": "subscribable", "quota": None},
+    {"key": "securities", "title": "💼 账户工作台", "group": "trading", "order": 50, "state": "subscribable", "quota": None},
+    {"key": "user-profile", "title": "👤 用户配置", "group": "system", "order": 51, "state": "default", "quota": None},
+    {"key": "chat", "title": "🤖 AI助手", "group": "system", "order": 52, "state": "closed", "quota": None},
+    {"key": "kline-comparison", "title": "📈 走势对比", "group": "stock", "order": 53, "state": "default", "quota": None},
+    {"key": "index-kline", "title": "📊 指数K线", "group": "stock", "order": 54, "state": "subscribable", "quota": None},
+    {"key": "futures-kline", "title": "📉 期货K线", "group": "stock", "order": 55, "state": "subscribable", "quota": None},
+]
+
+
+def _normalize_doc(doc: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    key = str(doc.get("key") or "").strip()
+    state = str(doc.get("state") or "").strip().lower()
+    if not key or state not in MODULE_STATES:
+        return None
+    quota = doc.get("quota") if isinstance(doc.get("quota"), dict) else None
+    return {
+        "key": key,
+        "title": doc.get("title") or key,
+        "group": doc.get("group") or "system",
+        "order": doc.get("order") if isinstance(doc.get("order"), int) else 999,
+        "state": state,
+        "quota": quota,
+    }
+
+
+def load_modules(force: bool = False) -> Dict[str, Dict[str, Any]]:
+    """模块目录：优先读数据库，读不到用内置目录（而不是抛错）。"""
+    global _modules_cache, _modules_cache_ts
+    now = time.monotonic()
+    if not force and _modules_cache is not None and now - _modules_cache_ts < MODULE_CACHE_TTL:
+        return _modules_cache
+
+    # 内置目录做底，数据库逐条覆盖（与 entitlements_matrix._merge_cells 同一思路）：
+    # 库里只改了一部分时，其余模块仍然存在，不会因为一次部分写入而消失。
+    # 要停用某个模块请把 state 改为 closed，而不是删文档。
+    mapping: Dict[str, Dict[str, Any]] = {row["key"]: dict(row) for row in DEFAULT_MODULE_CATALOG}
+    try:
+        from db import get_db_collections  # 延迟导入，避免模块加载期建连接
+        collection = get_db_collections().get("modules")
+        if collection is not None:
+            for doc in collection.find({}):
+                norm = _normalize_doc(doc)
+                if norm:
+                    mapping[norm["key"]] = norm
+    except Exception as exc:  # noqa: BLE001 - 兜底优先于抛错
+        log.warning("modules 集合读取失败，使用内置目录: %s", exc)
+
+    _modules_cache = mapping
+    _modules_cache_ts = now
+    return mapping
+
+
+def invalidate_cache() -> None:
+    global _modules_cache, _modules_cache_ts
+    _modules_cache = None
+    _modules_cache_ts = 0.0
+
+
+def get_module(module_key: str) -> Optional[Dict[str, Any]]:
+    return load_modules().get(module_key)
+
+
+def module_state(module_key: str) -> str:
+    module = get_module(module_key)
+    return module["state"] if module else "closed"
+
+
+def all_known_module_keys() -> Set[str]:
+    return set(load_modules().keys())
+
+
+def granted_module_keys(user: Optional[Dict[str, Any]]) -> Set[str]:
+    """用户显式开通的模块（``users.entitlements``）。"""
+    raw = (user or {}).get("entitlements")
+    if not isinstance(raw, (list, tuple, set)):
+        return set()
+    return {str(item).strip() for item in raw if str(item or "").strip()}
+
+
+def effective_module_keys(user: Optional[Dict[str, Any]]) -> Set[str]:
+    """生效模块 = default ∪ quota ∪ 用户 entitlements；closed 一律排除。"""
+    modules = load_modules()
+    known = set(modules.keys())
+    base = {key for key, doc in modules.items() if doc["state"] in VISIBLE_STATES}
+
+    if (user or {}).get("is_admin") is True:
+        return {key for key, doc in modules.items() if doc["state"] != "closed"}
+
+    granted = granted_module_keys(user) & known
+    visible = base | granted
+    return {key for key in visible if modules[key]["state"] != "closed"}
+
+
+def can_access_module(user: Optional[Dict[str, Any]], module_key: str) -> bool:
+    return module_key in effective_module_keys(user)
+
+
+def require_module(user: Optional[Dict[str, Any]], module_key: str) -> None:
+    if not can_access_module(user, module_key):
+        raise HTTPException(
+            status_code=403,
+            detail=f"模块 {module_key} 未开通，请到「服务目录」申请",
+        )
+
+
+def strategy_required_module(strategy_key: str) -> Optional[str]:
+    if not strategy_key:
+        return None
+    return DEFAULT_STRATEGY_MODULES.get(strategy_key)
+
+
+def require_strategy_access(
+    user: Optional[Dict[str, Any]],
+    strategy_keys: Iterable[str],
+) -> None:
+    """受限策略需要对应模块。未受限的策略一律放行。"""
+    for key in strategy_keys or []:
+        module_key = strategy_required_module(key)
+        if module_key:
+            require_module(user, module_key)
+
+
+def quota_profile(user: Optional[Dict[str, Any]], module_key: str) -> Dict[str, Any]:
+    """返回 ``{"limit": n, "period": "week"|"month", "subscribed": bool}``。
+
+    非 quota 型模块返回 ``{"limit": 0, ...}``，调用方据此视为不限。
+    """
+    module = get_module(module_key)
+    if not module or module["state"] != "quota":
+        return {"limit": 0, "period": "week", "subscribed": False}
+
+    subscribed = module_key in granted_module_keys(user)
+    quota = module.get("quota") or {}
+    slot = quota.get("subscribed" if subscribed else "default") or {}
+    limit = slot.get("limit")
+    period = slot.get("period") or "week"
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 0
+    return {"limit": limit, "period": period, "subscribed": subscribed}
+
+
+def check_module_quota(user: Optional[Dict[str, Any]], module_key: str) -> bool:
+    """额度是否还够。非 quota 型模块恒为 True。"""
+    profile = quota_profile(user, module_key)
+    if not profile["limit"]:
+        return True
+    from services.quota_manager import QuotaManager
+    from db import get_db_collections
+
+    user_id = str((user or {}).get("id") or "")
+    if not user_id:
+        return True
+    manager = QuotaManager(get_db_collections())
+    return manager.check_feature_weekly_quota(user_id, f"module:{module_key}", profile["limit"])
+
+
+def consume_module_quota(user: Optional[Dict[str, Any]], module_key: str) -> None:
+    profile = quota_profile(user, module_key)
+    if not profile["limit"]:
+        return
+    user_id = str((user or {}).get("id") or "")
+    if not user_id:
+        return
+    from services.quota_manager import QuotaManager
+    from db import get_db_collections
+
+    QuotaManager(get_db_collections()).consume_feature_weekly_quota(user_id, f"module:{module_key}")
+
+
+def require_module_quota(user: Optional[Dict[str, Any]], module_key: str) -> None:
+    if not check_module_quota(user, module_key):
+        raise HTTPException(
+            status_code=429,
+            detail=f"模块 {module_key} 本周额度已用完，开通可提高额度",
+        )
+
+
+def catalog_for_user(user: Optional[Dict[str, Any]]) -> list:
+    """服务目录：列出非 closed 模块 + 当前用户的可见/开通状态。"""
+    modules = sorted(load_modules().values(), key=lambda d: d["order"])
+    effective = effective_module_keys(user)
+    granted = granted_module_keys(user)
+    out = []
+    for doc in modules:
+        if doc["state"] == "closed":
+            continue
+        key = doc["key"]
+        out.append({
+            "key": key,
+            "title": doc["title"],
+            "group": doc["group"],
+            "order": doc["order"],
+            "state": doc["state"],
+            "available": key in effective,
+            "granted": key in granted,
+            "quota": doc.get("quota"),
+        })
+    return out

@@ -1234,27 +1234,27 @@ def _vip_payload():
 
 @pytest.mark.unit
 def test_create_backtest_task_rejects_vip_strategy_for_free_user(monkeypatch):
-    """免费用户直接调 API 提交 VIP 策略必须被拒 —— 前端 disable 不是闸门。"""
+    """未开通 strategy-pool 模块的用户直接调 API 提交受限策略必须被拒。"""
     collections = _service_level_collections()
     monkeypatch.setattr(backtest, "get_db_collections", lambda: collections)
 
     client = TestClient(app)
     client.app.dependency_overrides[get_current_user] = lambda: {
-        "id": "user123", "username": "freeuser", "service_level": "free",
+        "id": "user123", "username": "freeuser", "entitlements": [],
     }
 
     response = client.post("/api/backtest/tasks", json=_vip_payload())
 
     assert response.status_code == 403
-    assert "hidden_dragon" in response.json()["detail"]
+    assert "strategy-pool" in response.json()["detail"]
     assert collections["backtest_tasks"].docs == []
 
     client.app.dependency_overrides.clear()
 
 
 @pytest.mark.unit
-def test_create_backtest_task_rejects_vip_strategy_when_level_is_missing(monkeypatch):
-    """缺 service_level 的老账号按 free 处理，不能因此放行。"""
+def test_create_backtest_task_rejects_vip_strategy_when_entitlements_missing(monkeypatch):
+    """没有 entitlements 字段的老账号不能因此放行。"""
     collections = _service_level_collections()
     monkeypatch.setattr(backtest, "get_db_collections", lambda: collections)
 
@@ -1276,7 +1276,7 @@ def test_create_backtest_task_allows_vip_strategy_for_vip_user(monkeypatch):
 
     client = TestClient(app)
     client.app.dependency_overrides[get_current_user] = lambda: {
-        "id": "user123", "username": "vipuser", "service_level": "vip",
+        "id": "user123", "username": "vipuser", "entitlements": ["strategy-pool"],
     }
 
     response = client.post("/api/backtest/tasks", json=_vip_payload())

@@ -4,6 +4,7 @@ from models.all_models import BaseModel
 from db import get_db_collections
 import time
 from auth import get_current_user
+from services.module_registry import can_access_module, strategy_required_module
 
 router = APIRouter(prefix="/strategy", tags=["strategy"])
 
@@ -47,7 +48,6 @@ def list_strategies(current_user: Dict = Depends(get_current_user)) -> Dict[str,
 			return _list_strategies_fallback(current_user)
 			
 		out = []
-		user_service_level = current_user.get("service_level", "free") if current_user else "free"
 		
 		for s in strats:
 			key = s.get("key")
@@ -69,14 +69,12 @@ def list_strategies(current_user: Dict = Depends(get_current_user)) -> Dict[str,
 				"family_name": s.get("family_name", s.get("name", key)),
 				"cadence": s.get("cadence", "minute"),
 			}
-			# 标记 VIP 专属策略 based on min_service_level
-			if item["min_service_level"] == "vip":
-				item["vip_only"] = True
-			
-			# 检查用户是否有权限使用该策略
-			user_level_index = ['free', 'basic', 'vip', 'premium'].index(user_service_level)
-			required_level_index = ['free', 'basic', 'vip', 'premium'].index(item["min_service_level"])
-			item["can_use"] = user_level_index >= required_level_index
+			# 模块闸门：受限策略需要对应模块（hidden_dragon / single_yang → strategy-pool）。
+			# vip_only 保留给前端显示锁图标，语义已改为「需要模块」。
+			required_module = strategy_required_module(key)
+			item["requires_module"] = required_module
+			item["vip_only"] = bool(required_module)
+			item["can_use"] = can_access_module(current_user, required_module) if required_module else True
 			
 			out.append(item)
 		return {"ok": True, "strategies": out}
@@ -88,22 +86,17 @@ def list_strategies(current_user: Dict = Depends(get_current_user)) -> Dict[str,
 def _list_strategies_fallback(current_user: Dict = None) -> Dict[str, Any]:
 	"""Fallback to hardcoded strategy map."""
 	out = []
-	user_service_level = current_user.get("service_level", "free") if current_user else "free"
 	
 	for key, name in STRATEGY_MAP_FALLBACK.items():
+		required_module = strategy_required_module(key)
 		item = {
 			"key": key,
 			"name": name,
-			"min_service_level": "vip" if key in ["hidden_dragon", "single_yang"] else "free",
+			"min_service_level": "vip" if required_module else "free",
+			"requires_module": required_module,
 		}
-		# 标记 VIP 专属策略
-		if item["min_service_level"] == "vip":
-			item["vip_only"] = True
-		
-		# 检查用户是否有权限使用该策略
-		user_level_index = ['free', 'basic', 'vip', 'premium'].index(user_service_level)
-		required_level_index = ['free', 'basic', 'vip', 'premium'].index(item["min_service_level"])
-		item["can_use"] = user_level_index >= required_level_index
+		item["vip_only"] = bool(required_module)
+		item["can_use"] = can_access_module(current_user, required_module) if required_module else True
 		
 		out.append(item)
 	return {"ok": True, "strategies": out}

@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from auth import get_current_user
+from services.module_registry import require_module_quota, consume_module_quota
 from services.backtest_batch_schemas import BacktestBatchCreate
 from services import strategy_lab_loop as loop_service
 
@@ -65,6 +66,9 @@ async def create_strategy_lab_loop(
 ):
     if payload.batch_config is None and not (payload.source_batch_id or "").strip():
         raise HTTPException(status_code=400, detail="batch_config or source_batch_id is required")
+
+    # 配额型模块（2026-12-02）：未开通按基础额度，开通后更高额度。
+    require_module_quota(current_user, "strategy-lab")
     try:
         doc = loop_service.create_loop(
             user_id=current_user["id"],
@@ -87,6 +91,7 @@ async def create_strategy_lab_loop(
             request.url.path,
         )
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    consume_module_quota(current_user, "strategy-lab")
     return doc
 
 

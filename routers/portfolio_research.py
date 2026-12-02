@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from pymongo import ASCENDING, DESCENDING
 
 from auth import get_current_user
+from services.module_registry import require_module_quota, consume_module_quota
 from db import get_db_collections, get_ml_db_collections, get_trading_db_collections
 from services import portfolio_research_s3 as research_s3
 from services.model_registry_lifecycle import transition_model
@@ -1540,11 +1541,13 @@ async def list_sw_l1_catalog(current_user: dict = Depends(get_current_user)):
 
 @router.post("/jobs")
 async def create_portfolio_research_job(request: CreateResearchJobRequest, current_user: dict = Depends(get_current_user)):
+    require_module_quota(current_user, "portfolio-research")
     collections = get_trading_db_collections()
     _ensure_research_indexes(collections)
     user_id = _current_user_id(current_user)
     job = _build_research_job_document(user_id, request)
     collections["portfolio_research_jobs"].insert_one(job)
+    consume_module_quota(current_user, "portfolio-research")
     return {"success": True, "data": _jsonable(job)}
 
 

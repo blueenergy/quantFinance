@@ -1,18 +1,19 @@
 """
-Main navigation tab visibility from the entitlements matrix (nav.* rows × tier).
+主导航可见性 —— 由模块授权决定（2026-12-02 起）。
 
-- visibility inherit: apply legacy req_vip gating (non-VIP cannot see VIP-only tabs).
-- visibility visible: force show for that tier (overrides req_vip).
-- visibility hidden: force hide for that tier.
+每个模块在 ``finance.modules`` 里有一个状态（default / quota / subscribable /
+closed），用户可见的 tab = default ∪ quota ∪ 用户已开通的 subscribable。
+closed 一律不可见；管理员可见除 closed 外的全部。
 
-Admins see all tabs regardless of matrix.
+`KNOWN_MAIN_TABS` 只保留 tab id 与顺序，第二列的 req_vip 已不再参与判定
+（历史遗留，等级制下线后仅作注释）。
 """
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Response
 
 from auth import get_current_active_user
-from routers.entitlements_matrix import get_merged_matrix_cells, user_tier_for_matrix
+from services.module_registry import effective_module_keys
 
 # (tab_id, requires_vip_or_premium) — keep in sync with dashboard useNavigationShell baseTabs
 KNOWN_MAIN_TABS: List[tuple] = [
@@ -80,39 +81,11 @@ def _known_tab_ids() -> List[str]:
 
 def compute_visible_tab_ids(
     user: Dict[str, Any],
-    cells: Optional[Dict[str, Dict[str, Any]]] = None,
+    cells: Optional[Dict[str, Dict[str, Any]]] = None,  # kept for callers/tests; unused
 ) -> List[str]:
-    """
-    Ordered list of main tab ids the user may see.
-    If ``cells`` is None, loads merged entitlements matrix from DB.
-    """
-    if cells is None:
-        cells = get_merged_matrix_cells()
-
-    if user.get("is_admin"):
-        return [tid for tid, _ in KNOWN_MAIN_TABS]
-
-    tier = user_tier_for_matrix(user)
-    is_vip = tier in ("vip", "premium")
-
-    out: List[str] = []
-    for tab_id, req_vip in KNOWN_MAIN_TABS:
-        nav_key = f"nav.{tab_id}"
-        row = cells.get(nav_key, {})
-        cell = row.get(tier) or {}
-        vis = cell.get("visibility", "inherit")
-
-        if vis == "hidden":
-            continue
-        if vis == "visible":
-            out.append(tab_id)
-            continue
-        # inherit
-        if req_vip and not is_vip:
-            continue
-        out.append(tab_id)
-
-    return out
+    """Ordered list of main tab ids the user may see, from the module registry."""
+    effective = effective_module_keys(user)
+    return [tab_id for tab_id, _req_vip in KNOWN_MAIN_TABS if tab_id in effective]
 
 
 user_router = APIRouter(tags=["主导航"])

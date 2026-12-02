@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field, model_validator
 from pymongo import ASCENDING, DESCENDING
 
 from auth import get_current_user
+from services.module_registry import require_module_quota, consume_module_quota
 from db import get_trading_db_collections
 
 
@@ -245,11 +246,13 @@ async def create_factor_backtest_job(
     request: CreateFactorBacktestJobRequest,
     current_user: dict = Depends(get_current_user),
 ):
+    require_module_quota(current_user, "factor-backtest")
     collections = get_trading_db_collections()
     _ensure_factor_indexes(collections)
     user_id = _current_user_id(current_user)
     job = _build_factor_job_document(user_id, request, collections)
     collections["factor_backtest_jobs"].insert_one(job)
+    consume_module_quota(current_user, "factor-backtest")
     return {"success": True, "data": _jsonable(job)}
 
 

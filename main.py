@@ -77,6 +77,7 @@ from routers.model_scores import router as model_scores_router
 from routers.score_audit import router as score_audit_router
 from routers.ops_repair import router as ops_repair_router
 from routers.permissions import router as permissions_router
+from routers.module_entitlements import user_router as module_user_router, admin_router as module_admin_router
 from routers.strategy_pool import router as strategy_pool_router
 from routers.strategy_workers import router as strategy_workers_router
 from routers.limit_up_ladder import router as ladder_router
@@ -220,6 +221,9 @@ app.include_router(ops_repair_router, prefix="/api", tags=["运维修复"])
 # - /api/admin/permissions/...（后台旧路径）
 app.include_router(permissions_router, prefix="/api", tags=["权限管理"])
 app.include_router(permissions_router, prefix="/api/admin", tags=["权限管理"])
+# 模块授权（2026-12-02）：用户侧 /api/entitlements/*，管理侧 /api/admin/*
+app.include_router(module_user_router, prefix="/api", tags=["模块授权"])
+app.include_router(module_admin_router, prefix="/api/admin", tags=["模块授权（管理）"])
 app.include_router(strategy_pool_router, prefix="/api/strategy-pool", tags=["策略池"])
 if not _MCP_ONLY_PROCESS:
     # The strategy workers router probes REMOTE_WORKER_API during startup.
