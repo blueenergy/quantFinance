@@ -8247,6 +8247,127 @@ def test_update_trailing_stop_setting(monkeypatch):
     assert control["trailing_stop_pct"] is None
 
 
+def test_update_live_execution_mode_setting(monkeypatch):
+    cols = _collections()
+    cols["portfolio_trade_plans"].docs.append(
+        {
+            "plan_id": "plan-live-auto",
+            "strategy_template_id": "s1",
+            "params_hash": "hash-live",
+            "user_id": "user-1",
+            "base_date": "20261203",
+            "status": "approved",
+        }
+    )
+    cols["portfolio_lineage_controls"].docs.append(
+        {
+            "strategy_template_id": "s1",
+            "params_hash": "hash-live",
+            "user_id": "user-1",
+            "execution_venue": "live",
+            "securities_account_id": "acct-live",
+            "paused": False,
+            "excluded_symbols": [],
+        }
+    )
+    monkeypatch.setattr(portfolio_plans, "get_trading_db_collections", lambda: cols)
+
+    resp = asyncio.run(
+        portfolio_plans.update_portfolio_plan_live_execution_mode(
+            "plan-live-auto",
+            request=portfolio_plans.LiveExecutionModeRequest(live_execution_mode="auto_publish"),
+            current_user={"id": "user-1"},
+        )
+    )
+    setting = resp["data"]["live_execution_mode_setting"]
+    assert setting["enabled"] is True
+    assert setting["live_execution_mode"] == "auto_publish"
+    assert setting["securities_account_id"] == "acct-live"
+    control = cols["portfolio_lineage_controls"].find_one(
+        {"strategy_template_id": "s1", "params_hash": "hash-live", "user_id": "user-1"}
+    )
+    assert control["live_execution_mode"] == "auto_publish"
+    assert control["live_execution_mode_updated_by"] == "user-1"
+    logs = list(cols["portfolio_plan_operation_logs"].find({"plan_id": "plan-live-auto"}))
+    assert logs[-1]["operation_type"] == "live_execution_mode_update"
+
+    disable_resp = asyncio.run(
+        portfolio_plans.update_portfolio_plan_live_execution_mode(
+            "plan-live-auto",
+            request=portfolio_plans.LiveExecutionModeRequest(live_execution_mode="manual_review"),
+            current_user={"id": "user-1"},
+        )
+    )
+    assert disable_resp["data"]["live_execution_mode_setting"]["enabled"] is False
+    control = cols["portfolio_lineage_controls"].find_one(
+        {"strategy_template_id": "s1", "params_hash": "hash-live", "user_id": "user-1"}
+    )
+    assert control["live_execution_mode"] == "manual_review"
+
+
+def test_update_live_execution_mode_rejects_paper_lineage_and_missing_account(monkeypatch):
+    cols = _collections()
+    cols["portfolio_trade_plans"].docs.append(
+        {
+            "plan_id": "plan-paper",
+            "strategy_template_id": "s1",
+            "params_hash": "hash-paper",
+            "user_id": "user-1",
+            "base_date": "20261203",
+            "status": "approved",
+        }
+    )
+    cols["portfolio_lineage_controls"].docs.extend(
+        [
+            {
+                "strategy_template_id": "s1",
+                "params_hash": "hash-paper",
+                "user_id": "user-1",
+                "execution_venue": "paper",
+                "paused": False,
+            },
+            {
+                "strategy_template_id": "s1",
+                "params_hash": "hash-no-account",
+                "user_id": "user-1",
+                "execution_venue": "live",
+                "paused": False,
+            },
+        ]
+    )
+    monkeypatch.setattr(portfolio_plans, "get_trading_db_collections", lambda: cols)
+
+    with pytest.raises(Exception) as exc_info:
+        asyncio.run(
+            portfolio_plans.update_portfolio_plan_live_execution_mode(
+                "plan-paper",
+                request=portfolio_plans.LiveExecutionModeRequest(live_execution_mode="auto_publish"),
+                current_user={"id": "user-1"},
+            )
+        )
+    assert "only applies to live lineages" in str(exc_info.value.detail)
+
+    cols["portfolio_trade_plans"].docs.append(
+        {
+            "plan_id": "plan-no-account",
+            "strategy_template_id": "s1",
+            "params_hash": "hash-no-account",
+            "user_id": "user-1",
+            "base_date": "20261203",
+            "status": "approved",
+        }
+    )
+    with pytest.raises(Exception) as exc_info:
+        asyncio.run(
+            portfolio_plans.update_portfolio_plan_live_execution_mode(
+                "plan-no-account",
+                request=portfolio_plans.LiveExecutionModeRequest(live_execution_mode="auto_publish"),
+                current_user={"id": "user-1"},
+            )
+        )
+    assert "no bound securities account" in str(exc_info.value.detail)
+
+
 def test_lineage_timeline_includes_trailing_stop_setting(monkeypatch):
     cols = _collections()
     fin = _finance_collections()
@@ -8278,6 +8399,8 @@ def test_lineage_timeline_includes_trailing_stop_setting(monkeypatch):
                 "params_hash": "hx",
                 "user_id": "user-1",
                 "trailing_stop_pct": 0.15,
+                "live_execution_mode": "auto_publish",
+                "securities_account_id": "acct-live",
                 "paused": False,
                 "excluded_symbols": [],
             }
@@ -8296,6 +8419,11 @@ def test_lineage_timeline_includes_trailing_stop_setting(monkeypatch):
     assert setting["enabled"] is True
     assert setting["trailing_stop_pct"] == 0.15
     assert setting["source"] == "lineage_controls"
+    live_setting = resp["data"]["live_execution_mode_setting"]
+    assert live_setting["enabled"] is True
+    assert live_setting["live_execution_mode"] == "auto_publish"
+    assert live_setting["securities_account_id"] == "acct-live"
+    assert live_setting["source"] == "lineage_controls"
 
 
 def test_distinct_trade_dates_skips_closed_calendar_rows():

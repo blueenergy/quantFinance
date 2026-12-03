@@ -145,6 +145,9 @@ def _offload(func):
 
 
 ALLOWED_UNIVERSE_INDICES = {"hs300", "a500", "csi500", "csi1000", "csi2000", "star50"}
+LIVE_EXECUTION_MODE_AUTO_PUBLISH = "auto_publish"
+LIVE_EXECUTION_MODE_MANUAL_REVIEW = "manual_review"
+LIVE_EXECUTION_MODES = (LIVE_EXECUTION_MODE_AUTO_PUBLISH, LIVE_EXECUTION_MODE_MANUAL_REVIEW)
 PORTFOLIO_RISK_LLM_TASK_TYPE = "portfolio_risk_llm"
 PORTFOLIO_RISK_LLM_PRIORITY = 10
 PORTFOLIO_RISK_LLM_RUNNING_STATUSES = {"pending", "processing"}
@@ -394,6 +397,12 @@ class TrailingStopSettingRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     trailing_stop_pct: Optional[float] = Field(default=None, ge=0, le=1)
+
+
+class LiveExecutionModeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    live_execution_mode: Literal["auto_publish", "manual_review"]
 
 
 class ParamPresetRequest(BaseModel):
@@ -5025,6 +5034,59 @@ def _trailing_stop_setting_payload(
     }
 
 
+def _set_lineage_live_execution_mode_native(
+    collections: Dict[str, Any],
+    strategy_template_id: str,
+    params_hash: str,
+    user_id: Optional[str],
+    live_execution_mode: str,
+    *,
+    updated_by: Optional[str] = None,
+) -> Dict[str, Any]:
+    if live_execution_mode not in LIVE_EXECUTION_MODES:
+        raise ValueError(f"unsupported live_execution_mode: {live_execution_mode}")
+    coll = collections.get("portfolio_lineage_controls")
+    key = _lineage_control_key(strategy_template_id, params_hash, user_id)
+    now = datetime.utcnow()
+    update: Dict[str, Any] = {
+        **key,
+        "live_execution_mode": live_execution_mode,
+        "live_execution_mode_updated_at": now,
+        "updated_at": now,
+    }
+    if updated_by:
+        update["live_execution_mode_updated_by"] = updated_by
+    if coll is not None:
+        coll.update_one(
+            key,
+            {"$set": update, "$setOnInsert": {"paused": False, "excluded_symbols": []}},
+            upsert=True,
+        )
+    return _get_lineage_control_doc(collections, strategy_template_id, params_hash, user_id or "")
+
+
+def _live_execution_mode_setting_payload(
+    trading_collections: Dict[str, Any],
+    plan: Dict[str, Any],
+    user_id: str,
+) -> Dict[str, Any]:
+    strategy_template_id = str(plan.get("strategy_template_id") or "")
+    params_hash = str(plan.get("params_hash") or "")
+    control = _get_lineage_control_doc(trading_collections, strategy_template_id, params_hash, user_id)
+    mode = str(control.get("live_execution_mode") or LIVE_EXECUTION_MODE_MANUAL_REVIEW)
+    if mode not in LIVE_EXECUTION_MODES:
+        mode = LIVE_EXECUTION_MODE_MANUAL_REVIEW
+    return {
+        "live_execution_mode": mode,
+        "enabled": mode == LIVE_EXECUTION_MODE_AUTO_PUBLISH,
+        "execution_venue": control.get("execution_venue"),
+        "securities_account_id": control.get("securities_account_id"),
+        "source": "lineage_controls" if "live_execution_mode" in control else "default",
+        "updated_at": control.get("live_execution_mode_updated_at"),
+        "updated_by": control.get("live_execution_mode_updated_by"),
+    }
+
+
 def _trailing_stop_run_summary(run: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     if not run:
         return None
@@ -6088,6 +6150,11 @@ def _build_lineage_timeline_payload(
             latest_plan,
             user_id,
         ),
+        "live_execution_mode_setting": _live_execution_mode_setting_payload(
+            trading_collections,
+            latest_plan,
+            user_id,
+        ),
         "timeline": timeline,
         "timeline_pagination": {"total": total, "limit": limit, "offset": offset},
     }
@@ -6349,6 +6416,7 @@ get_portfolio_plan_lineage_timeline = _views.get_portfolio_plan_lineage_timeline
 list_lineage_trailing_stop_runs = _views.list_lineage_trailing_stop_runs
 get_trailing_stop_run = _views.get_trailing_stop_run
 update_portfolio_plan_trailing_stop = _views.update_portfolio_plan_trailing_stop
+update_portfolio_plan_live_execution_mode = _views.update_portfolio_plan_live_execution_mode
 get_lineage_live_executions = _views.get_lineage_live_executions
 get_lineage_live_positions = _views.get_lineage_live_positions
 get_lineage_live_equity = _views.get_lineage_live_equity

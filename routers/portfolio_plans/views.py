@@ -503,6 +503,76 @@ def update_portfolio_plan_trailing_stop(
     }
 
 
+@router.put("/plans/{plan_id}/live-execution-mode")
+@_offload
+def update_portfolio_plan_live_execution_mode(
+    plan_id: str,
+    request: _pp.LiveExecutionModeRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    """Toggle auto approve+publish for a live lineage.
+
+    Disabling is always allowed; enabling requires a live lineage with a bound
+    securities account because that is the account the scheduler publishes
+    signals for. The change takes effect on the next generated plan, never on an
+    already published signal set.
+    """
+    trading_collections = _pp.get_trading_db_collections()
+    user_id = _pp._current_user_id(current_user)
+    plan = _pp._require_plan(trading_collections, plan_id, current_user)
+    strategy_template_id = str(plan.get("strategy_template_id") or "")
+    params_hash = str(plan.get("params_hash") or "")
+    control = _pp._get_lineage_control_doc(
+        trading_collections, strategy_template_id, params_hash, user_id
+    )
+    if str(control.get("execution_venue") or "") != "live":
+        raise HTTPException(
+            status_code=400,
+            detail="live_execution_mode only applies to live lineages",
+        )
+    if (
+        request.live_execution_mode == _pp.LIVE_EXECUTION_MODE_AUTO_PUBLISH
+        and not str(control.get("securities_account_id") or "").strip()
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="lineage has no bound securities account; bind an account before enabling auto publish",
+        )
+    control = _pp._set_lineage_live_execution_mode_native(
+        trading_collections,
+        strategy_template_id,
+        params_hash,
+        user_id,
+        request.live_execution_mode,
+        updated_by=user_id,
+    )
+    setting = _pp._live_execution_mode_setting_payload(trading_collections, plan, user_id)
+    _pp._append_plan_operation_log(
+        trading_collections,
+        plan_id=plan_id,
+        user_id=user_id,
+        operation_type="live_execution_mode_update",
+        status="success",
+        message=f"live_execution_mode set to {request.live_execution_mode}",
+        payload={
+            "live_execution_mode": request.live_execution_mode,
+            "securities_account_id": control.get("securities_account_id"),
+        },
+    )
+    return {
+        "success": True,
+        "data": _jsonable(
+            {
+                "plan_id": plan_id,
+                "strategy_template_id": strategy_template_id,
+                "params_hash": params_hash,
+                "live_execution_mode_setting": setting,
+                "lineage_control": control,
+            }
+        ),
+    }
+
+
 @router.get("/plans/{plan_id}/lineage-live-executions")
 @_offload
 def get_lineage_live_executions(plan_id: str, current_user: dict = Depends(get_current_user)):
