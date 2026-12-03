@@ -918,6 +918,30 @@ def hot_stock_poll_task(source: str):
         log.error(f"[HotStock Poll] {source.upper()} scheduling failed: {e}", exc_info=True)
 
 
+def live_plan_auto_publish_task():
+    """Approve-and-publish live rebalance plans on opted-in lineages.
+
+    Runs every five minutes in the 19:35-22:00 CN window. The service dry-runs
+    first and only confirms clean plans; blockers and cutoff-overruns are
+    pushed to DingTalk instead of forcing orders. The scheduler's Mongo lease
+    plus a per-plan claim keep concurrent ticks from publishing twice.
+    """
+    from db import get_trading_db_collections
+    from services.live_plan_auto_publish import run_auto_publish
+
+    job_id = "live_plan_auto_publish"
+    if not _acquire_scheduler_job_lock(job_id, ttl_seconds=240):
+        return
+    try:
+        result = run_auto_publish(get_trading_db_collections())
+        if result.get("phase") != "outside_window":
+            log.info("[LiveAutoPublish] %s", result)
+    except Exception as exc:  # noqa: BLE001 - never kill the scheduler thread
+        log.error("[LiveAutoPublish] failed: %s", exc, exc_info=True)
+    finally:
+        _release_scheduler_job_lock(job_id)
+
+
 # Map of configurable tasks to logic（启用/停用请用 Admin 与 DB 中的 is_active，勿在此注释注册项）
 TASK_MAP = {
     'market_analysis_1000': generate_market_analysis_task,
@@ -947,6 +971,7 @@ TASK_MAP = {
     'live_snapshot_execution_backfill': live_snapshot_execution_backfill_task,
     'trade_fill_notify': trade_fill_notify_task,
     'national_team_alert': national_team_alert_task,
+    'live_plan_auto_publish': live_plan_auto_publish_task,
 }
 
 # Default trigger configurations
@@ -1109,6 +1134,14 @@ DEFAULT_SCHEDULES = {
         'name': "实盘成交后快照补偿刷新 (每30秒)",
         'type': "interval",
         'seconds': 30,
+        'is_active': True,
+    },
+    'live_plan_auto_publish': {
+        'name': "实盘计划自动发布 (19:35-22:00 每5分钟)",
+        'type': "cron",
+        'hour': '19-22',
+        'minute': '*/5',
+        'day_of_week': 'mon-fri',
         'is_active': True,
     },
     'trade_fill_notify': {
