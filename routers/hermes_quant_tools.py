@@ -10,6 +10,11 @@ MCP 暴露面按 route tag 拆分为 wukong-quant-read 与 wukong-quant-actions�
   GET  /hermes-tools/market/summary        — AI 大盘分析（市场总结）
   GET  /hermes-tools/market/spectrum       — 市场阴阳谱日频序列（MCP 精简版）
   GET  /hermes-tools/market/spectrum-minute — 当日盘中 1 分钟阴阳谱快照
+  GET  /hermes-tools/market/index-kline     — 主要指数日线（本地 index_prices）
+  GET  /hermes-tools/market/regime-breadth  — A股广度 + CAPE + 最新解读
+  GET  /hermes-tools/market/stats-overview  — 两融 + 指数 PE + ETF 渗透率
+  GET  /hermes-tools/market/chip-monitor    — 自选+持仓筹码结构
+  GET  /hermes-tools/market/sector-concept-tree — 热点题材树
   GET  /hermes-tools/market/events-weekly  — 市场事件日历（未来两周）
   GET  /hermes-tools/market/global         — 全球市场简报
   GET  /hermes-tools/market/hot-stock       — 热股分析（THS/DC 最新）
@@ -552,6 +557,329 @@ async def hermes_market_spectrum_minute(
         "yin": [_round_or_none(row.get("yin_spectrum")) for row in rows],
         "total_stocks": rows[-1].get("total_stocks") if rows else None,
         "coverage_ratio_min": round(min(coverage), 4) if coverage else None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 市场结构：指数日线 / 广度估值 / 市场统计 / 筹码 / 题材树
+# ---------------------------------------------------------------------------
+
+_DEFAULT_INDEX_CODES = "000001.SH,000300.SH,000905.SH,000852.SH,399001.SZ,399006.SZ,000688.SH"
+
+_BREADTH_FIELDS = (
+    "trade_date", "advances", "declines", "unchanged", "total_normal",
+    "net_advance_ratio", "mcl", "mcl_ma9", "mcl_pct_rank_to_date",
+    "new_high_pct", "new_low_pct",
+)
+
+_CAPE_FIELDS = (
+    "trade_date", "cape", "pct_rank_to_date", "pe_ttm", "valuation_band", "close",
+)
+
+
+@router.get("/market/index-kline", operation_id="index_kline", tags=[MCP_READ_TAG])
+async def hermes_index_kline(
+    ts_codes: str = Query(_DEFAULT_INDEX_CODES, description="指数代码，逗号分隔，如 000300.SH,000905.SH"),
+    days: int = Query(120, ge=10, le=1000, description="每个指数返回最近 N 个交易日"),
+    end_date: Optional[str] = Query(None, description="截止日 YYYYMMDD，默认库内最新"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """获取主要指数日线收盘（本地 quant_data.index_prices，不走外部行情）。
+
+    何时用：算指数收益、相关性、与阴阳谱/宽度做对比时；比宽基 ETF 代理更准。
+    何时不用：需要个股 K 线或复权口径时走 stock_workbench（未暴露为 MCP）。
+    返回：dates 为公共交易日期轴，data[code] 为对齐后的收盘价数组；无数据的代码进 missing。
+    默认返回 7 个主要指数各 120 个交易日；days 最大 1000，过大可能触发客户端溢出。
+    """
+    codes = [c.strip().upper() for c in str(ts_codes or "").split(",") if c.strip()]
+    if not codes:
+        raise HTTPException(status_code=400, detail="ts_codes 不能为空")
+    if len(codes) > 12:
+        raise HTTPException(status_code=400, detail="一次最多 12 个指数")
+    collection = get_data_db().get("index_prices")
+    if collection is None:
+        raise HTTPException(status_code=500, detail="index_prices collection not configured")
+
+    end = _normalize_yyyymmdd(end_date, field="end_date") if end_date else None
+    base_query: Dict[str, Any] = {}
+    if end:
+        base_query["trade_date"] = {"$lte": end}
+
+    raw: Dict[str, Dict[str, Optional[float]]] = {}
+    missing: List[str] = []
+    for code in codes:
+        rows = list(
+            collection.find(
+                {"ts_code": code, **base_query},
+                {"_id": 0, "trade_date": 1, "close": 1},
+            )
+            .sort("trade_date", -1)
+            .limit(days)
+        )
+        if not rows:
+            missing.append(code)
+            continue
+        raw[code] = {
+            str(row.get("trade_date")): (
+                float(row["close"]) if row.get("close") is not None else None
+            )
+            for row in rows
+        }
+
+    all_dates = sorted({day for series in raw.values() for day in series})
+    aligned = {
+        code: [series.get(day) for day in all_dates]
+        for code, series in raw.items()
+    }
+    return {
+        "success": True,
+        "start_date": all_dates[0] if all_dates else None,
+        "end_date": all_dates[-1] if all_dates else None,
+        "days": days,
+        "count": len(aligned),
+        "dates": all_dates,
+        "data": aligned,
+        "missing": missing,
+    }
+
+
+@router.get("/market/regime-breadth", operation_id="market_regime_breadth", tags=[MCP_READ_TAG])
+async def hermes_market_regime_breadth(
+    days: int = Query(20, ge=10, le=120, description="广度/CAPE 各返回最近 N 个交易日"),
+    index_code: str = Query("000300.SH", description="CAPE 指数代码，默认沪深300"),
+    include_analysis: bool = Query(True, description="是否附带最新 AI 解读"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """获取 A 股广度估值扫描数据（广度指标 + CAPE + 最新日报/解读）。
+
+    何时用：判断市场宽度、估值分位与极端读数；可与阴阳谱配合做结构判断。
+    何时不用：只要当日市场总结用 market_summary。
+    返回：breadth（涨跌家数/新高新低/McClellan 等）、cape（CAPE/历史分位/估值带）、
+    latest_report（最新扫描日报）、analysis（最新 AI 解读，include_analysis=true 时）。
+    """
+    data = get_data_db()
+
+    breadth: List[Dict[str, Any]] = []
+    breadth_coll = data.get("market_breadth_daily")
+    if breadth_coll is not None:
+        rows = list(breadth_coll.find({}, {"_id": 0}).sort("trade_date", -1).limit(days))
+        rows.reverse()
+        breadth = [{field: row.get(field) for field in _BREADTH_FIELDS} for row in rows]
+
+    cape: List[Dict[str, Any]] = []
+    cape_coll = data.get("index_cape_daily")
+    if cape_coll is not None:
+        rows = list(
+            cape_coll.find({"index_code": index_code}, {"_id": 0})
+            .sort("trade_date", -1)
+            .limit(days)
+        )
+        rows.reverse()
+        cape = [{field: row.get(field) for field in _CAPE_FIELDS} for row in rows]
+
+    report = None
+    report_coll = data.get("market_regime_reports")
+    if report_coll is not None:
+        report = report_coll.find_one({}, {"_id": 0}, sort=[("scan_date", -1)])
+
+    analysis = None
+    if include_analysis:
+        try:
+            analysis = get_analyzer_db()["market_regime_analysis"].find_one(
+                {}, {"_id": 0}, sort=[("analysis_date", -1)]
+            )
+        except Exception:
+            analysis = None
+
+    return {
+        "success": True,
+        "days": days,
+        "index_code": index_code,
+        "breadth": breadth,
+        "cape": cape,
+        "latest_report": report,
+        "analysis": analysis,
+    }
+
+
+@router.get("/market/stats-overview", operation_id="market_stats_overview", tags=[MCP_READ_TAG])
+async def hermes_market_stats_overview(
+    days: int = Query(30, ge=20, le=120, description="两融/PE 序列最近 N 个交易日"),
+    pe_index: Optional[str] = Query(None, description="PE 指数代码；缺省按全A→上证→沪深300→创业板回退"),
+    include_etf_penetration: bool = Query(True, description="是否附带头部宽基 ETF 渗透率"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """获取市场统计原始数据：两融余额 + 指数 PE/PB + 头部宽基 ETF 渗透率。
+
+    何时用：需要资金面/估值原始序列，而不是 market_summary 的 LLM 叙事时。
+    何时不用：只要当日观点用 market_summary。
+    返回：pe（最新+序列）、margin（最新+序列）、etf_penetration（latest/summary/coverage）。
+    """
+    from routers.market_stats import get_market_stats_overview as _overview
+
+    payload = await _overview(days=days, pe_index=pe_index, current_user=None)
+    pe = payload.get("pe") or {}
+    margin = payload.get("margin") or {}
+
+    pe_series = [
+        {field: row.get(field) for field in ("trade_date", "pe", "pe_ttm", "pb", "close")}
+        for row in (pe.get("series") or [])
+    ]
+    margin_series = [
+        {field: row.get(field) for field in ("trade_date", "rzye", "rqye", "rzrqye", "delta_30d")}
+        for row in (margin.get("series") or [])
+    ]
+
+    etf_penetration: Optional[Dict[str, Any]] = None
+    if include_etf_penetration:
+        try:
+            from services.etf_penetration import compute_penetration
+
+            penetration = compute_penetration(get_data_db(), "hs300", min(days, 250))
+            etf_penetration = {
+                field: penetration.get(field)
+                for field in ("index", "days", "latest", "summary", "coverage", "available_indices")
+            }
+        except Exception as exc:  # optional section must not break PE/margin
+            etf_penetration = {"error": str(exc)}
+
+    return {
+        "success": True,
+        "days": days,
+        "pe": {
+            "index_code": pe.get("index_code"),
+            "index_name": pe.get("index_name"),
+            "latest": pe.get("latest"),
+            "series": pe_series,
+        },
+        "margin": {"latest": margin.get("latest"), "series": margin_series},
+        "etf_penetration": etf_penetration,
+    }
+
+
+@router.get("/market/chip-monitor", operation_id="chip_monitor_latest", tags=[MCP_READ_TAG])
+async def hermes_chip_monitor_latest(
+    symbols: Optional[str] = Query(None, description="只看指定代码，逗号分隔；缺省=自选+持仓"),
+    history: int = Query(20, ge=20, le=120, description="每个代码取多少天历史"),
+    include_history: bool = Query(False, description="是否返回逐日历史"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """获取自选+持仓 A 股的筹码结构（获利盘、集中度、主峰偏离、熵、风险标记）。
+
+    何时用：判断套牢盘/支撑峰、筹码集中或发散时。
+    何时不用：只看价格/成交用行情工具。
+    返回：date、rows（每票最新指标 + flags）；include_history=true 时附逐日历史。
+    """
+    from routers.chip_monitor import chip_monitor_latest as _chip_latest
+
+    payload = _chip_latest(history=history)
+    data = payload.get("data") or {}
+    rows = [
+        {
+            "symbol": row.get("symbol"),
+            "name": row.get("name"),
+            "industry": row.get("industry"),
+            "date": row.get("date"),
+            "close": _round_or_none(row.get("close")),
+            "winner": _round_or_none(row.get("winner"), 2),
+            "dispersion": _round_or_none(row.get("dispersion")),
+            "peak_dev": _round_or_none(row.get("peak_dev")),
+            "s_chip": _round_or_none(row.get("s_chip")),
+            "entropy_change_20": _round_or_none(row.get("entropy_change_20")),
+            "flags": row.get("flags") or [],
+        }
+        for row in (data.get("rows") or [])
+    ]
+
+    wanted: Optional[set] = None
+    if symbols:
+        wanted = {s.strip().upper() for s in symbols.split(",") if s.strip()}
+        rows = [row for row in rows if str(row.get("symbol", "")).upper() in wanted]
+
+    result: Dict[str, Any] = {
+        "success": True,
+        "date": data.get("date"),
+        "count": len(rows),
+        "rows": rows,
+    }
+    if include_history:
+        history_map = data.get("history") or {}
+        if wanted is not None:
+            history_map = {
+                key: value for key, value in history_map.items() if key.upper() in wanted
+            }
+        result["history"] = history_map
+    return result
+
+
+@router.get("/market/sector-concept-tree", operation_id="sector_concept_tree", tags=[MCP_READ_TAG])
+async def hermes_sector_concept_tree(
+    mode: str = Query("auto", description="口径: auto / intraday / eod"),
+    date: Optional[str] = Query(None, description="交易日 YYYYMMDD，默认最近"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """获取热点题材树：申万一级 -> 题材 -> 涨停/催化。
+
+    何时用：找当日主线、题材扩散与龙头时。
+    何时不用：需要 AI 板块结论用 sector_latest。
+    返回：branches（含 children/leader/events/facts）、stats、snapshots。
+    注意：auto 下 eod 树为空会自动降级到 intraday，并在 fallback_reason 说明。
+    """
+    from services.hot_topic_tree import (
+        build_intraday_tree,
+        list_snapshots,
+        load_latest_available,
+        load_tree,
+    )
+
+    mode = (mode or "auto").lower()
+    if mode not in ("auto", "intraday", "eod"):
+        raise HTTPException(status_code=400, detail="mode 须为 auto / intraday / eod")
+
+    trade_date = (
+        _normalize_yyyymmdd(date, field="date") if date else datetime.now().strftime("%Y%m%d")
+    )
+    fallback = ""
+    tree = None
+
+    if mode in ("auto", "eod"):
+        tree = load_tree("eod", trade_date)
+        if tree is not None and not (tree.get("branches") or []):
+            if mode == "eod":
+                return {
+                    "success": False,
+                    "error": f"{trade_date} 收盘口径题材树为空",
+                    "trade_date": trade_date,
+                }
+            fallback = "收盘口径题材树为空，已降级到盘中口径"
+            tree = None
+
+    if tree is None:
+        tree = build_intraday_tree(trade_date)
+        if tree is not None and not (tree.get("branches") or []):
+            tree = None
+        if tree is None:
+            latest = load_latest_available("intraday", trade_date)
+            if latest is None or not (latest.get("branches") or []):
+                return {
+                    "success": False,
+                    "error": f"{trade_date} 暂无题材树数据",
+                    "trade_date": trade_date,
+                }
+            tree = latest
+            fallback = fallback or f"{trade_date} 暂无盘中快照，显示最近一份 {tree.get('trade_date')}"
+
+    meta = tree.get("meta") or {}
+    resolved_date = meta.get("trade_date") or tree.get("trade_date") or trade_date
+    return {
+        "success": True,
+        "mode": meta.get("mode") or tree.get("mode"),
+        "trade_date": resolved_date,
+        "stats": tree.get("stats") or {},
+        "branches": tree.get("branches") or [],
+        "generated_at": tree.get("generated_at"),
+        "fallback_reason": fallback,
+        "snapshots": list_snapshots(resolved_date),
     }
 
 
