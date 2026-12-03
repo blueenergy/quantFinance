@@ -5042,6 +5042,7 @@ def _set_lineage_live_execution_mode_native(
     live_execution_mode: str,
     *,
     updated_by: Optional[str] = None,
+    updated_source: str = "ui",
 ) -> Dict[str, Any]:
     if live_execution_mode not in LIVE_EXECUTION_MODES:
         raise ValueError(f"unsupported live_execution_mode: {live_execution_mode}")
@@ -5052,6 +5053,7 @@ def _set_lineage_live_execution_mode_native(
         **key,
         "live_execution_mode": live_execution_mode,
         "live_execution_mode_updated_at": now,
+        "live_execution_mode_updated_source": updated_source,
         "updated_at": now,
     }
     if updated_by:
@@ -5084,6 +5086,7 @@ def _live_execution_mode_setting_payload(
         "source": "lineage_controls" if "live_execution_mode" in control else "default",
         "updated_at": control.get("live_execution_mode_updated_at"),
         "updated_by": control.get("live_execution_mode_updated_by"),
+        "updated_source": control.get("live_execution_mode_updated_source"),
     }
 
 

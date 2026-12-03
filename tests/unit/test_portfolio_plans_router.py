@@ -8283,11 +8283,13 @@ def test_update_live_execution_mode_setting(monkeypatch):
     assert setting["enabled"] is True
     assert setting["live_execution_mode"] == "auto_publish"
     assert setting["securities_account_id"] == "acct-live"
+    assert setting["updated_source"] == "ui"
     control = cols["portfolio_lineage_controls"].find_one(
         {"strategy_template_id": "s1", "params_hash": "hash-live", "user_id": "user-1"}
     )
     assert control["live_execution_mode"] == "auto_publish"
     assert control["live_execution_mode_updated_by"] == "user-1"
+    assert control["live_execution_mode_updated_source"] == "ui"
     logs = list(cols["portfolio_plan_operation_logs"].find({"plan_id": "plan-live-auto"}))
     assert logs[-1]["operation_type"] == "live_execution_mode_update"
 
