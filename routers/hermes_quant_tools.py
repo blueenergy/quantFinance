@@ -8,6 +8,8 @@ MCP 暴露面按 route tag 拆分为 wukong-quant-read 与 wukong-quant-actions�
   GET  /hermes-tools/ladder/daily          — 连板天梯
   GET  /hermes-tools/ladder/narrative      — 涨停分析（LLM 叙事，盘后可用）
   GET  /hermes-tools/market/summary        — AI 大盘分析（市场总结）
+  GET  /hermes-tools/market/spectrum       — 市场阴阳谱日频序列（MCP 精简版）
+  GET  /hermes-tools/market/spectrum-minute — 当日盘中 1 分钟阴阳谱快照
   GET  /hermes-tools/market/events-weekly  — 市场事件日历（未来两周）
   GET  /hermes-tools/market/global         — 全球市场简报
   GET  /hermes-tools/market/hot-stock       — 热股分析（THS/DC 最新）
@@ -57,7 +59,11 @@ from pydantic import BaseModel, Field
 from auth import get_user, get_user_from_header_token, require_hermes_quant_internal_key
 from db import data_db, db, get_analyzer_db, get_data_db, get_db_collections, get_trading_db_collections
 from models.analysis_task import AnalysisMode
-from routers.market import fetch_market_analysis_result
+from routers.market import (
+    fetch_market_analysis_result,
+    fetch_spectrum_minute_rows,
+    fetch_spectrum_rows,
+)
 from routers.portfolio_research import _load_full_result_rows
 from services.analysis_history import build_user_analysis_history_payload
 from services.analysis_tasks import build_task_doc, find_or_create_deep_analysis_task
@@ -95,6 +101,16 @@ def _format_expiry(minutes: int) -> str:
     if minutes % 60 == 0:
         return f"{minutes // 60}h"
     return f"{minutes}m"
+
+
+def _normalize_yyyymmdd(value: str, *, field: str) -> str:
+    """Accept YYYYMMDD / YYYY-MM-DD and return YYYYMMDD."""
+    cleaned = value.strip().replace("-", "").replace("/", "")
+    if len(cleaned) != 8 or not cleaned.isdigit():
+        raise HTTPException(
+            status_code=400, detail=f"{field} 须为 YYYYMMDD 或 YYYY-MM-DD"
+        )
+    return cleaned
 
 # ---------------------------------------------------------------------------
 # 内部工具函数
@@ -421,6 +437,122 @@ async def hermes_market_summary(
         "next_trading_days", "industry_signals", "event_watch",
     ]
     return {k: result[k] for k in keys if k in result}
+
+
+# ---------------------------------------------------------------------------
+# 阴阳谱（市场宽度）
+# ---------------------------------------------------------------------------
+
+@router.get("/market/spectrum", operation_id="market_spectrum", tags=[MCP_READ_TAG])
+async def hermes_market_spectrum(
+    days: int = Query(120, ge=5, le=1000, description="回看自然日数，默认 120"),
+    end_date: Optional[str] = Query(None, description="截止日 YYYYMMDD 或 YYYY-MM-DD，默认库内最新日"),
+    ma_period: int = Query(5, ge=2, le=30, description="均线周期；目前仅 5 有数据"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """获取市场阴阳谱日频序列（阳谱 = 全市场个股收盘站上 MA5 的比例，0–1）。
+
+    何时用：需要市场宽度/赚钱效应的时间序列，或与指数收益做相关性、领先滞后分析时。
+    何时不用：需要当日盘中分钟快照用 market_spectrum_minute；需要涨跌分布明细时直接查 REST /api/market-spectrum。
+    返回：按 trade_date 升序的对象列表，字段 trade_date / yang_spectrum / yin_spectrum /
+    total_stocks / above_ma_count / below_ma_count；默认近 120 个自然日（约 80 个交易日），最多 1000 天。
+    注意：目前只有 ma_period=5 有数据；日频为盘后数据。
+    """
+    collection = get_data_db().get("market_spectrum")
+    if collection is None:
+        raise HTTPException(status_code=500, detail="market spectrum collection not configured")
+
+    if end_date:
+        end = _normalize_yyyymmdd(end_date, field="end_date")
+    else:
+        latest = collection.find_one(
+            {"ma_period": ma_period, "granularity": "daily"},
+            {"_id": 0, "trade_date": 1},
+            sort=[("trade_date", -1)],
+        )
+        if not latest:
+            return {
+                "success": True,
+                "count": 0,
+                "data": [],
+                "notice": "market_spectrum has no rows for this ma_period",
+            }
+        end = str(latest["trade_date"])
+
+    start = (datetime.strptime(end, "%Y%m%d") - timedelta(days=days - 1)).strftime("%Y%m%d")
+    rows = fetch_spectrum_rows(start, end, ma_period)
+    payload: Dict[str, Any] = {
+        "success": True,
+        "start_date": start,
+        "end_date": end,
+        "ma_period": ma_period,
+        "count": len(rows),
+        "data": [
+            {
+                "trade_date": row.get("trade_date"),
+                "yang_spectrum": _round_or_none(row.get("yang_spectrum")),
+                "yin_spectrum": _round_or_none(row.get("yin_spectrum")),
+                "total_stocks": row.get("total_stocks"),
+                "above_ma_count": row.get("above_ma_count"),
+                "below_ma_count": row.get("below_ma_count"),
+            }
+            for row in rows
+        ],
+    }
+    if ma_period != 5 and not rows:
+        payload["notice"] = "only ma_period=5 is populated"
+    return payload
+
+
+@router.get("/market/spectrum-minute", operation_id="market_spectrum_minute", tags=[MCP_READ_TAG])
+async def hermes_market_spectrum_minute(
+    trade_date: Optional[str] = Query(None, description="交易日 YYYYMMDD，默认库内最新一天"),
+    ma_period: int = Query(5, ge=2, le=30, description="均线周期；目前仅 5 有数据"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """获取当日盘中 1 分钟阴阳谱快照（09:30–15:00，trade_date 形如 YYYYMMDDHHMM）。
+
+    何时用：需要盘中实时市场宽度、做日内相关性或画分时图时。
+    何时不用：需要盘后日频序列用 market_spectrum。
+    返回：等长数组 times（HHMM）/ yang / yin，另附 total_stocks 与 coverage_ratio_min；
+    默认取库内最新一天，一天约 235 个点。
+    """
+    collection = get_data_db().get("market_spectrum_realtime_daily")
+    if collection is None:
+        raise HTTPException(status_code=500, detail="market spectrum collection not configured")
+
+    if trade_date:
+        day = _normalize_yyyymmdd(trade_date, field="trade_date")
+    else:
+        latest = collection.find_one(
+            {"ma_period": ma_period, "granularity": "daily_realtime"},
+            {"_id": 0, "trade_date": 1},
+            sort=[("trade_date", -1)],
+        )
+        if not latest:
+            return {
+                "success": True,
+                "count": 0,
+                "times": [],
+                "yang": [],
+                "yin": [],
+                "notice": "market_spectrum_realtime_daily has no rows",
+            }
+        day = str(latest["trade_date"])[:8]
+
+    rows = fetch_spectrum_minute_rows(f"{day}0930", f"{day}1600", ma_period)
+    coverage = [row["coverage_ratio"] for row in rows if row.get("coverage_ratio") is not None]
+    return {
+        "success": True,
+        "trade_date": day,
+        "ma_period": ma_period,
+        "count": len(rows),
+        "times": [str(row.get("trade_date", ""))[8:12] for row in rows],
+        "yang": [_round_or_none(row.get("yang_spectrum")) for row in rows],
+        "yin": [_round_or_none(row.get("yin_spectrum")) for row in rows],
+        "total_stocks": rows[-1].get("total_stocks") if rows else None,
+        "coverage_ratio_min": round(min(coverage), 4) if coverage else None,
+    }
 
 
 @router.get("/market/events-weekly", operation_id="market_events_weekly", tags=[MCP_READ_TAG])

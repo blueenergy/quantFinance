@@ -1359,34 +1359,92 @@ def fetch_market_data() -> Optional[Dict[str, Any]]:
         print(f"[市场数据] 获取失败: {e}")
         return None
     
+_SPECTRUM_DAILY_PROJECTION: Dict[str, int] = {
+    '_id': 0,
+    'trade_date': 1,
+    'yang_spectrum': 1,
+    'yin_spectrum': 1,
+    'total_stocks': 1,
+    'above_ma_count': 1,
+    'below_ma_count': 1,
+}
+
+_SPECTRUM_MINUTE_PROJECTION: Dict[str, int] = {
+    '_id': 0,
+    'trade_date': 1,
+    'yang_spectrum': 1,
+    'yin_spectrum': 1,
+    'total_stocks': 1,
+    'coverage_ratio': 1,
+}
+
+_SPECTRUM_MINUTE_EXTENDED_FIELDS: Dict[str, int] = {
+    'above_ma_count': 1,
+    'below_ma_count': 1,
+    'distribution': 1,
+    'ma_period': 1,
+    'granularity': 1,
+    'snapshot_time': 1,
+    'source_mode': 1,
+    'quality_passed': 1,
+}
+
+
+def fetch_spectrum_rows(
+    start_date: str,
+    end_date: str,
+    ma_period: int = 5,
+    include_distribution: bool = False,
+) -> List[Dict[str, Any]]:
+    """Load daily 阴阳谱 rows for a date range.
+
+    Keyed on (trade_date, ma_period, granularity); without pinning the latter two
+    a non-5 MA backfill would return duplicate rows for every trade_date.
+    """
+    collection = get_data_db()['market_spectrum']
+    projection = dict(_SPECTRUM_DAILY_PROJECTION)
+    if include_distribution:
+        projection['distribution'] = 1
+    query = {
+        'trade_date': {'$gte': start_date, '$lte': end_date},
+        'ma_period': ma_period,
+        'granularity': 'daily',
+    }
+    return list(collection.find(query, projection).sort('trade_date', 1))
+
+
+def fetch_spectrum_minute_rows(
+    start_time: str,
+    end_time: str,
+    ma_period: int = 5,
+    include_extended: bool = False,
+) -> List[Dict[str, Any]]:
+    """Load intraday 1-minute 阴阳谱 snapshots (trade_date = YYYYMMDDHHMM)."""
+    collection = get_data_db().get('market_spectrum_realtime_daily')
+    if collection is None:
+        raise HTTPException(status_code=500, detail="market spectrum collection not configured")
+    projection = dict(_SPECTRUM_MINUTE_PROJECTION)
+    if include_extended:
+        projection.update(_SPECTRUM_MINUTE_EXTENDED_FIELDS)
+    query = {
+        'trade_date': {'$gte': start_time, '$lte': end_time},
+        'ma_period': ma_period,
+        'granularity': 'daily_realtime',
+    }
+    return list(collection.find(query, projection).sort('trade_date', 1))
+
+
 @router.get('/market-spectrum', summary="获取市场阴阳谱数据", tags=["Market"])
 def get_market_spectrum(
     start_date: str = Query(..., description="开始日期,格式YYYYMMDD"),
     end_date: str = Query(..., description="结束日期,格式YYYYMMDD"),
     ma_period: int = Query(5, ge=2, le=30, description="均线周期,默认5")
-):  
-    data_collections = get_data_db()
-    collection = data_collections['market_spectrum']
-    # Keyed on (trade_date, ma_period, granularity); without pinning the latter two
-    # a non-5 MA backfill would return duplicate rows for every trade_date.
-    query = {
-        'trade_date': {'$gte': start_date, '$lte': end_date},
-        'ma_period': ma_period,
-        'granularity': 'daily'
+):
+    return {
+        "data": fetch_spectrum_rows(
+            start_date, end_date, ma_period, include_distribution=True
+        )
     }
-    projection = {
-        '_id': 0,
-        'trade_date': 1,
-        'yang_spectrum': 1,
-        'yin_spectrum': 1,
-        'total_stocks': 1,
-        'above_ma_count': 1,
-        'below_ma_count': 1,
-        'distribution': 1
-    }
-    cursor = collection.find(query, projection).sort('trade_date', 1)
-    data = list(cursor)
-    return {"data": data}
 
 
 def _resolve_sector_members(level: str) -> Dict[str, Dict[str, str]]:
@@ -2165,35 +2223,9 @@ def get_market_spectrum_minute(
       - above_ma_count / below_ma_count
       - ma_period, granularity
     """
-    data_collections = get_data_db()
-    collection = data_collections.get('market_spectrum_realtime_daily')  # type: ignore
-
-    if collection is None:
-        raise HTTPException(status_code=500, detail="market spectrum collection not configured")
-
-    query = {
-        'trade_date': {'$gte': start_time, '$lte': end_time},
-        'ma_period': ma_period,
-        'granularity': 'daily_realtime'
-    }
-    projection = {
-        '_id': 0,
-        'trade_date': 1,
-        'yang_spectrum': 1,
-        'yin_spectrum': 1,
-        'total_stocks': 1,
-        'above_ma_count': 1,
-        'below_ma_count': 1,
-        'distribution': 1,
-        'ma_period': 1,
-        'granularity': 1,
-        'snapshot_time': 1,
-        'source_mode': 1,
-        'coverage_ratio': 1,
-        'quality_passed': 1,
-    }
-    cursor = collection.find(query, projection).sort('trade_date', 1)
-    data = list(cursor)
+    data = fetch_spectrum_minute_rows(
+        start_time, end_time, ma_period, include_extended=True
+    )
     return {"data": data}
 
 
