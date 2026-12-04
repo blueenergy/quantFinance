@@ -1075,6 +1075,7 @@ async def hermes_market_events_weekly(
 @router.get("/corporate/events", operation_id="corporate_events", tags=[MCP_READ_TAG])
 async def hermes_corporate_events(
     symbol: Optional[str] = Query(None, description="6 位代码或 ts_code，如 600114 / 600114.SH"),
+    q: Optional[str] = Query(None, description="代码或名称/标题关键词，如 600114 / 东睦股份"),
     from_date: Optional[str] = Query(None, alias="from", description="起始公告日 YYYYMMDD"),
     to_date: Optional[str] = Query(None, alias="to", description="结束公告日 YYYYMMDD"),
     event_type: Optional[str] = Query(None, description="逗号分隔：restructuring,buyback,increase,decrease,earnings_forecast,contract,penalty,litigation,delisting,unlock,equity_incentive,dividend"),
@@ -1097,6 +1098,7 @@ async def hermes_corporate_events(
         event_type=event_type,
         min_importance=min_importance,
         symbol=symbol,
+        q=q,
         include_other=include_other,
         limit=limit,
     )

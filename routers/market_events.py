@@ -5,6 +5,7 @@ Market events calendar API — read scheduled macro/corporate events from quant_
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import re
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Query
@@ -203,6 +204,7 @@ def query_corporate_events(
     event_type: Optional[str] = None,
     min_importance: int = 2,
     symbol: Optional[str] = None,
+    q: Optional[str] = None,
     include_other: bool = False,
     limit: int = 500,
 ) -> Dict[str, Any]:
@@ -228,6 +230,19 @@ def query_corporate_events(
             query["ts_code"] = sym
         else:
             query["symbol"] = "".join(c for c in sym if c.isdigit()).zfill(6)[-6:]
+    if q:
+        term = str(q).strip()
+        if term:
+            digits = "".join(ch for ch in term if ch.isdigit())
+            clauses: List[Dict[str, Any]] = []
+            if len(digits) == 6 and digits == term:
+                clauses.append({"symbol": digits})
+                clauses.append({"ts_code": {"$regex": f"^{digits}"}})
+            else:
+                pattern = re.escape(term)
+                clauses.append({"name": {"$regex": pattern, "$options": "i"}})
+                clauses.append({"title": {"$regex": pattern, "$options": "i"}})
+            query["$or"] = clauses
 
     col = get_data_db()["corporate_announcements"]
     cursor = (
@@ -251,6 +266,7 @@ async def list_corporate_events(
     event_type: Optional[str] = Query(None, description="逗号分隔，如 restructuring,buyback"),
     min_importance: int = Query(2, ge=1, le=4),
     symbol: Optional[str] = Query(None),
+    q: Optional[str] = Query(None, description="代码或名称/标题关键词"),
     include_other: bool = Query(False),
     limit: int = Query(500, ge=1, le=2000),
 ) -> Dict[str, Any]:
@@ -260,6 +276,7 @@ async def list_corporate_events(
         event_type=event_type,
         min_importance=min_importance,
         symbol=symbol,
+        q=q,
         include_other=include_other,
         limit=limit,
     )
