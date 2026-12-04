@@ -11,6 +11,7 @@ MCP 暴露面按 route tag 拆分为 wukong-quant-read 与 wukong-quant-actions�
   GET  /hermes-tools/market/spectrum       — 市场阴阳谱日频序列（MCP 精简版）
   GET  /hermes-tools/market/spectrum-minute — 当日盘中 1 分钟阴阳谱快照
   GET  /hermes-tools/market/index-kline     — 主要指数日线（本地 index_prices）
+  GET  /hermes-tools/market/index-valuation — 中证官网官方 PE（含 932000）
   GET  /hermes-tools/market/regime-breadth  — A股广度 + CAPE + 最新解读
   GET  /hermes-tools/market/stats-overview  — 两融 + 指数 PE + ETF 渗透率
   GET  /hermes-tools/market/chip-monitor    — 自选+持仓筹码结构
@@ -564,7 +565,8 @@ async def hermes_market_spectrum_minute(
 # 市场结构：指数日线 / 广度估值 / 市场统计 / 筹码 / 题材树
 # ---------------------------------------------------------------------------
 
-_DEFAULT_INDEX_CODES = "000001.SH,000300.SH,000905.SH,000852.SH,399001.SZ,399006.SZ,000688.SH"
+_DEFAULT_INDEX_CODES = "000001.SH,000300.SH,000905.SH,000852.SH,399001.SZ,399006.SZ,000688.SH,932000.CSI"
+_DEFAULT_VALUATION_CODES = "932000.CSI,000300.SH,000905.SH,000852.SH,000016.SH,000688.SH,000001.SH"
 
 _BREADTH_FIELDS = (
     "trade_date", "advances", "declines", "unchanged", "total_normal",
@@ -633,6 +635,71 @@ async def hermes_index_kline(
     }
     return {
         "success": True,
+        "start_date": all_dates[0] if all_dates else None,
+        "end_date": all_dates[-1] if all_dates else None,
+        "days": days,
+        "count": len(aligned),
+        "dates": all_dates,
+        "data": aligned,
+        "missing": missing,
+    }
+
+
+@router.get("/market/index-valuation", operation_id="index_valuation", tags=[MCP_READ_TAG])
+async def hermes_index_valuation(
+    ts_codes: str = Query(_DEFAULT_VALUATION_CODES, description="指数代码，逗号分隔"),
+    days: int = Query(120, ge=10, le=1000, description="每个指数返回最近 N 个交易日"),
+    end_date: Optional[str] = Query(None, description="截止日 YYYYMMDD，默认库内最新"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """获取中证指数官网官方 PE（覆盖 Tushare index_dailybasic 不含的 932000 等）。
+
+    何时用：需要指数估值分位/PE 序列时；中证2000 等指数只能从这里拿官方 PE。
+    何时不用：需要 PB/总市值用 market_stats_overview 或成分股口径；需要行情用 index_kline。
+    返回：dates 为公共交易日期轴，data[code] 为官方 PE 数组，source=csindex；无数据的代码进 missing。
+    注意：源字段名是 peg，但序列是中证官方 PE；与 Tushare index_dailybasic 的 PE 口径可能略有差异。
+    """
+    codes = [c.strip().upper() for c in str(ts_codes or "").split(",") if c.strip()]
+    if not codes:
+        raise HTTPException(status_code=400, detail="ts_codes 不能为空")
+    if len(codes) > 12:
+        raise HTTPException(status_code=400, detail="一次最多 12 个指数")
+    collection = get_data_db().get("index_csindex_pe_daily")
+    if collection is None:
+        raise HTTPException(status_code=500, detail="index_csindex_pe_daily collection not configured")
+
+    end = _normalize_yyyymmdd(end_date, field="end_date") if end_date else None
+    base_query: Dict[str, Any] = {}
+    if end:
+        base_query["trade_date"] = {"$lte": end}
+
+    raw: Dict[str, Dict[str, Optional[float]]] = {}
+    missing: List[str] = []
+    for code in codes:
+        rows = list(
+            collection.find(
+                {"index_code": code, **base_query},
+                {"_id": 0, "trade_date": 1, "pe": 1},
+            )
+            .sort("trade_date", -1)
+            .limit(days)
+        )
+        if not rows:
+            missing.append(code)
+            continue
+        raw[code] = {
+            str(row.get("trade_date")): _round_or_none(row.get("pe"), 2)
+            for row in rows
+        }
+
+    all_dates = sorted({day for series in raw.values() for day in series})
+    aligned = {
+        code: [series.get(day) for day in all_dates]
+        for code, series in raw.items()
+    }
+    return {
+        "success": True,
+        "source": "csindex",
         "start_date": all_dates[0] if all_dates else None,
         "end_date": all_dates[-1] if all_dates else None,
         "days": days,
