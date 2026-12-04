@@ -322,6 +322,10 @@ def get_data_db():
         # Cached international headlines for global analysis/data pulse
         "international_news_cache": data_db["international_news_cache"],
         "market_events": data_db["market_events"],
+        # All-market corporate announcements + keyword event tags (data engine)
+        "corporate_announcements": data_db["corporate_announcements"],
+        # Daily macro fear/greed composite (data engine)
+        "macro_fear_index_daily": data_db["macro_fear_index_daily"],
         # Global quotes (yfinance sync from quant-data-engine)
         "global_market_quotes": data_db["global_market_quotes"],
         # Global market daily OHLCV history (synced by run_global_market_daily_sync)

@@ -180,3 +180,122 @@ async def enqueue_market_event_briefs(
         return {"task_id": str(existing["_id"]), "status": existing.get("status"), "reused": True}
     result = analysis_tasks.insert_one(task_doc)
     return {"task_id": str(result.inserted_id), "status": "pending", "reused": False}
+
+
+# ---------------------------------------------------------------------------
+# Corporate announcement events (quant_data.corporate_announcements)
+# ---------------------------------------------------------------------------
+
+
+def _serialize_corporate(doc: Dict[str, Any]) -> Dict[str, Any]:
+    out = {k: v for k, v in doc.items() if k != "_id"}
+    out["id"] = str(doc.get("_id", ""))
+    for field in ("fetched_at", "updated_at", "alerted_at"):
+        if field in out:
+            out[field] = _dt_to_utc_iso(out.get(field))
+    return out
+
+
+def query_corporate_events(
+    *,
+    from_date: Optional[str] = None,
+    to_date: Optional[str] = None,
+    event_type: Optional[str] = None,
+    min_importance: int = 2,
+    symbol: Optional[str] = None,
+    include_other: bool = False,
+    limit: int = 500,
+) -> Dict[str, Any]:
+    now_sh = datetime.now(_SH_TZ)
+    default_to = now_sh.strftime("%Y%m%d")
+    default_from = (now_sh - timedelta(days=7)).strftime("%Y%m%d")
+    from_s = "".join(c for c in str(from_date or default_from) if c.isdigit())[:8]
+    to_s = "".join(c for c in str(to_date or default_to) if c.isdigit())[:8]
+
+    query: Dict[str, Any] = {
+        "ann_date": {"$gte": from_s, "$lte": to_s},
+        "importance": {"$gte": min_importance},
+    }
+    if event_type:
+        types = [t.strip() for t in str(event_type).split(",") if t.strip()]
+        if types:
+            query["event_type"] = {"$in": types}
+    elif not include_other:
+        query["event_type"] = {"$ne": "other"}
+    if symbol:
+        sym = str(symbol).strip().upper()
+        if "." in sym:
+            query["ts_code"] = sym
+        else:
+            query["symbol"] = "".join(c for c in sym if c.isdigit()).zfill(6)[-6:]
+
+    col = get_data_db()["corporate_announcements"]
+    cursor = (
+        col.find(query)
+        .sort([("ann_date", -1), ("importance", -1), ("_id", -1)])
+        .limit(limit)
+    )
+    events = [_serialize_corporate(doc) for doc in cursor]
+    return {
+        "from": from_s,
+        "to": to_s,
+        "count": len(events),
+        "events": events,
+    }
+
+
+@router.get("/corporate-events")
+async def list_corporate_events(
+    from_date: Optional[str] = Query(None, alias="from"),
+    to_date: Optional[str] = Query(None, alias="to"),
+    event_type: Optional[str] = Query(None, description="逗号分隔，如 restructuring,buyback"),
+    min_importance: int = Query(2, ge=1, le=4),
+    symbol: Optional[str] = Query(None),
+    include_other: bool = Query(False),
+    limit: int = Query(500, ge=1, le=2000),
+) -> Dict[str, Any]:
+    return query_corporate_events(
+        from_date=from_date,
+        to_date=to_date,
+        event_type=event_type,
+        min_importance=min_importance,
+        symbol=symbol,
+        include_other=include_other,
+        limit=limit,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Macro fear/greed composite (quant_data.macro_fear_index_daily)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/macro-fear")
+async def get_macro_fear(history_days: int = Query(60, ge=1, le=252)) -> Dict[str, Any]:
+    return query_macro_fear(history_days=history_days)
+
+
+def query_macro_fear(*, history_days: int = 60) -> Dict[str, Any]:
+    col = get_data_db()["macro_fear_index_daily"]
+    latest = col.find_one(sort=[("date", -1)])
+    if not latest:
+        return {
+            "success": False,
+            "error": "暂无宏观恐慌指数数据（data engine 尚未运行 run_macro_fear_index）",
+        }
+    history = list(
+        col.find(
+            {},
+            {"_id": 0, "date": 1, "fear_score": 1, "greed_score": 1, "mood": 1},
+        )
+        .sort("date", -1)
+        .limit(history_days)
+    )
+    history.reverse()
+    return {
+        "success": True,
+        "latest": _serialize_corporate(latest),
+        "history": history,
+        "signal_note": latest.get("signal_note") or "仅作环境背景，非买卖信号",
+    }
+

@@ -986,6 +986,54 @@ async def hermes_market_events_weekly(
     }
 
 
+@router.get("/corporate/events", operation_id="corporate_events", tags=[MCP_READ_TAG])
+async def hermes_corporate_events(
+    symbol: Optional[str] = Query(None, description="6 位代码或 ts_code，如 600114 / 600114.SH"),
+    from_date: Optional[str] = Query(None, alias="from", description="起始公告日 YYYYMMDD"),
+    to_date: Optional[str] = Query(None, alias="to", description="结束公告日 YYYYMMDD"),
+    event_type: Optional[str] = Query(None, description="逗号分隔：restructuring,buyback,increase,decrease,earnings_forecast,contract,penalty,litigation,delisting,unlock,equity_incentive,dividend"),
+    min_importance: int = Query(2, ge=1, le=4),
+    include_other: bool = Query(False, description="是否包含未分类的日常公告"),
+    limit: int = Query(200, ge=1, le=1000),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """A股公司公告事件（全市场，关键词分类后的结构化事件流）。
+
+    何时用：查某只股票/某个日期范围内的回购、增减持、重组、业绩预告、处罚、解禁等公司事件。
+    何时不用：查未来宏观日历用 market_events_weekly；查行情/评分用对应行情与评分工具。
+    返回：公告日、事件类型、方向（利好/利空/中性）、重要度、标题、原文链接；读取已入库数据，不触发 LLM。
+    """
+    from routers.market_events import query_corporate_events
+
+    payload = query_corporate_events(
+        from_date=from_date,
+        to_date=to_date,
+        event_type=event_type,
+        min_importance=min_importance,
+        symbol=symbol,
+        include_other=include_other,
+        limit=limit,
+    )
+    return {"success": True, **payload}
+
+
+@router.get("/market/macro-fear", operation_id="macro_fear", tags=[MCP_READ_TAG])
+async def hermes_macro_fear(
+    history_days: int = Query(60, ge=1, le=252),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """宏观恐慌/贪婪综合指数（VIX/OVX/GVZ/美国10年期收益率的 252 日分位合成）。
+
+    何时用：判断全球风险偏好、能源/避险波动是否共振、需要宏观背景时。
+    何时不用：需要 A 股内部涨跌宽度/盘中异动用 market_spectrum / market_stats_overview。
+    返回：最新 fear_score（0=平静/贪婪，100=极度恐慌）、CNN 风格 mood、各分项分位与风险传导判断。
+    注意：这是环境背景指标，不是买卖信号。
+    """
+    from routers.market_events import query_macro_fear
+
+    return query_macro_fear(history_days=history_days)
+
+
 # ---------------------------------------------------------------------------
 # 热股分析
 # ---------------------------------------------------------------------------
