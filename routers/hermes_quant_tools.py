@@ -14,6 +14,7 @@ MCP 暴露面按 route tag 拆分为 wukong-quant-read 与 wukong-quant-actions�
   GET  /hermes-tools/market/index-valuation — 中证官网官方 PE（含 932000）
   GET  /hermes-tools/market/regime-breadth  — A股广度 + CAPE + 最新解读
   GET  /hermes-tools/market/stats-overview  — 两融 + 指数 PE + ETF 渗透率
+  GET  /hermes-tools/metrics/definition     — 指标口径注册表（按规范名/别名）
   GET  /hermes-tools/market/chip-monitor    — 自选+持仓筹码结构
   GET  /hermes-tools/market/sector-concept-tree — 热点题材树
   GET  /hermes-tools/market/events-weekly  — 市场事件日历（未来两周）
@@ -822,6 +823,91 @@ async def hermes_market_stats_overview(
         "margin": {"latest": margin.get("latest"), "series": margin_series},
         "etf_penetration": etf_penetration,
     }
+
+
+# ---------------------------------------------------------------------------
+# 指标口径注册表（trading_metrics.yaml）
+# ---------------------------------------------------------------------------
+
+_METRIC_SUMMARY_FIELDS = (
+    "name",
+    "display_name",
+    "category",
+    "status",
+    "unit",
+    "aliases",
+    "deprecated_aliases",
+)
+
+
+def _metric_definition_payload(name: Optional[str]) -> Dict[str, Any]:
+    """Return the canonical metric registry entry, or the full index when name is empty.
+
+    The registry lives in stock_data_access.catalogs/trading_metrics.yaml and is
+    shared by every consumer of data-access-lib. Deprecated aliases (e.g.
+    北向净流入 -> northbound_turnover) are rejected rather than silently resolved.
+    """
+    from stock_data_access.metrics_catalog import (
+        load_metrics_catalog,
+        load_metrics_registry,
+        resolve_metric,
+    )
+
+    registry = load_metrics_registry()
+    registry_meta = {
+        "schema_version": registry.get("schema_version"),
+        "updated": registry.get("updated"),
+    }
+
+    needle = str(name or "").strip()
+    if not needle:
+        metrics = load_metrics_catalog()
+        return {
+            "success": True,
+            "registry": registry_meta,
+            "count": len(metrics),
+            "metrics": [
+                {field: metric.get(field) for field in _METRIC_SUMMARY_FIELDS}
+                for metric in metrics
+            ],
+        }
+
+    try:
+        metric = resolve_metric(needle)
+    except KeyError as exc:
+        return {
+            "success": False,
+            "registry": registry_meta,
+            "error": str(exc),
+            "available_metrics": [item["name"] for item in load_metrics_catalog()],
+        }
+
+    matched_by = "name" if needle == metric.get("name") else "alias"
+    return {
+        "success": True,
+        "registry": registry_meta,
+        "matched_by": matched_by,
+        "metric": metric,
+    }
+
+
+@router.get("/metrics/definition", operation_id="metric_definition", tags=[MCP_READ_TAG])
+async def hermes_metric_definition(
+    name: Optional[str] = Query(
+        None,
+        description="指标规范名或别名（如 stock_composite_score / 综合评分 / 北向成交额）；缺省返回全部指标清单",
+    ),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """查询交易/研究指标的唯一口径：定义、公式、facts、维度、分母、约束、标准与 caveats。
+
+    何时用：需要引用指数/宽度/成交额/北向/两融/估值/评分/IC/持仓指标，
+    或不确定某个指标的分母、时间归属、是否可加时。
+    何时不用：只看数值用对应的 market/stock 工具；本工具只返回口径，不含数据。
+
+    注意：deprecated alias（如「北向净流入」）会被拒绝；北向成交额不是净流入。
+    """
+    return _metric_definition_payload(name)
 
 
 @router.get("/market/chip-monitor", operation_id="chip_monitor_latest", tags=[MCP_READ_TAG])

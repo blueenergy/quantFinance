@@ -1697,3 +1697,51 @@ def test_stock_ranking_rejects_an_unknown_index():
     payload = _stock_ranking_payload(_ScoreCollection([]), _ScoreCollection([]), "nasdaq100", 10, "balanced")
     assert payload["success"] is False
     assert "不支持" in payload["error"]
+
+
+# ---------------------------------------------------------------------------
+# 指标口径注册表（metric_definition）
+# ---------------------------------------------------------------------------
+
+def test_metric_definition_returns_full_index_without_name():
+    from routers.hermes_quant_tools import _metric_definition_payload
+
+    payload = _metric_definition_payload(None)
+    assert payload["success"] is True
+    assert payload["count"] >= 10
+    names = {item["name"] for item in payload["metrics"]}
+    assert "stock_composite_score" in names
+    assert "northbound_turnover" in names
+    assert payload["registry"]["schema_version"] == 1
+
+
+def test_metric_definition_resolves_canonical_name():
+    from routers.hermes_quant_tools import _metric_definition_payload
+
+    payload = _metric_definition_payload("margin_balance")
+    assert payload["success"] is True
+    assert payload["matched_by"] == "name"
+    metric = payload["metric"]
+    assert metric["name"] == "margin_balance"
+    assert "北交所" in metric["definition"]
+    assert metric["constraints"]["additive"] is True
+
+
+def test_metric_definition_resolves_alias():
+    from routers.hermes_quant_tools import _metric_definition_payload
+
+    payload = _metric_definition_payload("综合评分")
+    assert payload["success"] is True
+    assert payload["matched_by"] == "alias"
+    assert payload["metric"]["name"] == "stock_composite_score"
+
+
+def test_metric_definition_rejects_deprecated_alias():
+    """北向净流入 必须被拒绝，不能静默返回成交额口径。"""
+    from routers.hermes_quant_tools import _metric_definition_payload
+
+    payload = _metric_definition_payload("北向净流入")
+    assert payload["success"] is False
+    assert "deprecated alias" in payload["error"]
+    assert "northbound_turnover" in payload["error"]
+    assert "available_metrics" in payload
