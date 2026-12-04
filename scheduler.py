@@ -877,6 +877,46 @@ def national_team_alert_task():
         _release_scheduler_job_lock(job_id)
 
 
+def market_stress_alert_task():
+    """Push intraday market-stress L2+ alerts to DingTalk.
+
+    Runs every minute during the session.  The detector is deterministic and
+    cheap (no LLM); it only decides *when* the market deserves attention.
+    Attribution is a separate Phase 2 task.
+    """
+    from db import data_db, db, realtime_db
+    from services.market_stress_alert import compute_snapshot, evaluate_snapshot
+
+    job_id = "market_stress_alert"
+    if not _acquire_scheduler_job_lock(job_id, ttl_seconds=120):
+        return
+    try:
+        now = datetime.now()
+        if now.weekday() >= 5:
+            return
+        hm = now.strftime("%H%M")
+        # 09:45 avoids the opening-auction noise; 15:00 is the last snapshot.
+        if hm < "0945" or hm > "1500":
+            return
+        if "1130" < hm < "1300":
+            return
+
+        snapshot = compute_snapshot(data_db, realtime_db, now=now)
+        if snapshot.get("stale"):
+            log.info("[MarketStressAlert] skipped: %s", snapshot.get("reason"))
+            return
+        result = evaluate_snapshot(
+            snapshot,
+            db["market_stress_alert_state"],
+            now=now,
+        )
+        log.info("[MarketStressAlert] %s", result)
+    except Exception as exc:  # noqa: BLE001 - never kill the scheduler thread
+        log.error("[MarketStressAlert] failed: %s", exc, exc_info=True)
+    finally:
+        _release_scheduler_job_lock(job_id)
+
+
 def hot_stock_poll_task(source: str):
     """热股分析任务 - 基于最新 THS / DC 热榜数据检查并提交分析。"""
     from db import get_db_collections, get_analyzer_db
@@ -971,6 +1011,7 @@ TASK_MAP = {
     'live_snapshot_execution_backfill': live_snapshot_execution_backfill_task,
     'trade_fill_notify': trade_fill_notify_task,
     'national_team_alert': national_team_alert_task,
+    'market_stress_alert': market_stress_alert_task,
     'live_plan_auto_publish': live_plan_auto_publish_task,
 }
 
@@ -1155,6 +1196,14 @@ DEFAULT_SCHEDULES = {
         'type': "cron",
         'hour': '9-15',
         'minute': '*/5',
+        'day_of_week': 'mon-fri',
+        'is_active': True,
+    },
+    'market_stress_alert': {
+        'name': "市场异动扫描 (每1分钟)",
+        'type': "cron",
+        'hour': '9-15',
+        'minute': '*',
         'day_of_week': 'mon-fri',
         'is_active': True,
     },
