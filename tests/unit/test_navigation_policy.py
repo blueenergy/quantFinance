@@ -23,19 +23,21 @@ def _visible(user):
 @pytest.mark.unit
 def test_admin_sees_everything_but_closed():
     ids = _visible({"is_admin": True})
-    assert len(ids) == 50                      # 55 个已知 tab，5 个 closed
+    assert len(ids) == 51                      # 56 个已知 tab，5 个 closed
     assert "etf" in ids
+    assert "corporate-events" in ids
     assert "daily-gold-picks" not in ids        # closed
     assert "chat" not in ids                    # closed
     assert ids[0] == "market-events"
+    assert ids[1] == "corporate-events"
 
 
 @pytest.mark.unit
 def test_default_user_sees_default_and_quota_modules():
     ids = _visible({"entitlements": []})
-    assert len(ids) == 16                       # 12 default + 4 quota
+    assert len(ids) == 17                       # 13 default + 4 quota
     for key in (
-        "market-events", "global-market-brief", "news-flash", "market-analysis", "market-risk",
+        "market-events", "corporate-events", "global-market-brief", "news-flash", "market-analysis", "market-risk",
         "market-regime", "limit-up-ladder", "spectrum", "watchlist",
         "user-profile", "kline-comparison", "history",
         "strategy-lab", "factor-backtest", "portfolio-research", "model-training",
@@ -61,7 +63,7 @@ def test_entitlements_unlock_subscribable_modules():
     ids = _visible({"entitlements": ["etf", "national-team"]})
     assert "etf" in ids
     assert "national-team" in ids
-    assert len(ids) == 18
+    assert len(ids) == 19
     # 未申请的仍然不可见
     assert "sector-concept" not in ids
     # admin_only 模块即使授权也不可见

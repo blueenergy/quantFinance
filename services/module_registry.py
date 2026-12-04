@@ -40,6 +40,7 @@ DEFAULT_STRATEGY_MODULES: Dict[str, str] = {
 # 运行期的权威来源是数据库，管理端改这里不影响已部署配置。
 DEFAULT_MODULE_CATALOG = [
     {"key": "market-events", "title": "📅 交易日历", "group": "overview", "order": 1, "description": "交易日、节假日与关键事件一览，帮助安排交易节奏。", "state": "default", "quota": None},
+    {"key": "corporate-events", "title": "📢 公司公告事件", "group": "overview", "order": 2, "description": "全市场公告的事件流：回购、增减持、重组、业绩预告、处罚、解禁等。", "state": "default", "quota": None},
     {"key": "global-market-brief", "title": "🌍 全球市场简报", "group": "overview", "order": 2, "description": "隔夜外盘、汇率与大宗商品的要点摘要。", "state": "default", "quota": None},
     {"key": "news-flash", "title": "📰 新闻快讯", "group": "overview", "order": 2, "description": "国际与国内财经新闻快讯，按主题分类。", "state": "default", "admin_only": False, "quota": None},
     {"key": "data-pulse", "title": "🛰️ 数据脉搏", "group": "overview", "order": 3, "description": "已并入管理后台「数据脉搏」（数据合约与评分自查）。", "state": "closed", "admin_only": True, "quota": None},

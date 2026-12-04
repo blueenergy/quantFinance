@@ -18,6 +18,7 @@ from services.module_registry import effective_module_keys
 # (tab_id, requires_vip_or_premium) — keep in sync with dashboard useNavigationShell baseTabs
 KNOWN_MAIN_TABS: List[tuple] = [
     ("market-events", False),
+    ("corporate-events", False),
     ("global-market-brief", False),
     ("news-flash", False),
     ("market-analysis", False),
