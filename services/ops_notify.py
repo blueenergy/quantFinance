@@ -45,7 +45,18 @@ def send_ops_alert(title: str, lines: list[str]) -> bool:
             headers={"Content-Type": "application/json"},
         )
         with urllib.request.urlopen(req, timeout=5) as resp:
-            return resp.status == 200
+            if resp.status != 200:
+                return False
+            body = resp.read().decode("utf-8", "replace")
+        try:
+            result = json.loads(body)
+        except json.JSONDecodeError:
+            log.warning("ops alert returned non-JSON: %s", body[:200])
+            return False
+        if result.get("errcode") != 0:
+            log.warning("ops alert rejected: %s", body[:200])
+            return False
+        return True
     except Exception as exc:  # noqa: BLE001 - notification must never break the job
         log.warning("ops alert send failed: %s", exc)
         return False
