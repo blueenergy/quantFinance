@@ -2,7 +2,8 @@
 Hermes 容器内可调用的 quant-api 工具端点（共享密钥，无用户 JWT）。
 
 搭配 docker-compose 中 QUANT_API_URL + HERMES_QUANT_INTERNAL_KEY。
-MCP 暴露面按 route tag 拆分为 wukong-quant-read 与 wukong-quant-actions。
+MCP 暴露面按 router + tag 拆分为 wukong-quant-read 与 wukong-quant-actions；
+internal_router 只挂主 API（llm-config / dsh-quota / dsh-audit）。
 
 端点一览：
   GET  /hermes-tools/ladder/daily          — 连板天梯
@@ -90,7 +91,9 @@ from services.ladder_daily import build_daily_ladder_payload
 MCP_READ_TAG = "Hermes quant read tools"
 MCP_ACTION_TAG = "Hermes quant action tools"
 
-router = APIRouter(prefix="/hermes-tools")
+read_router = APIRouter(prefix="/hermes-tools")
+action_router = APIRouter(prefix="/hermes-tools")
+internal_router = APIRouter(prefix="/hermes-tools")
 logger = logging.getLogger(__name__)
 MCP_ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("MCP_ACCESS_TOKEN_EXPIRE_MINUTES", "43200"))
 
@@ -150,7 +153,7 @@ def _norm_task_status(raw: Any) -> str:
 # 连板天梯
 # ---------------------------------------------------------------------------
 
-@router.get("/ladder/daily", operation_id="ladder_daily", tags=[MCP_READ_TAG])
+@read_router.get("/ladder/daily", operation_id="ladder_daily", tags=[MCP_READ_TAG])
 async def hermes_ladder_daily(
     date: Optional[str] = Query(None, description="YYYYMMDD，默认今天"),
     _: bool = Depends(require_hermes_quant_internal_key),
@@ -177,7 +180,7 @@ class DeepAnalysisRequest(BaseModel):
     force: bool = False  # True 时跳过当日幂等，强制新建任务
 
 
-@router.post("/analysis/deep", operation_id="submit_deep", tags=[MCP_ACTION_TAG])
+@action_router.post("/analysis/deep", operation_id="submit_deep", tags=[MCP_ACTION_TAG])
 async def hermes_submit_deep_analysis(
     body: DeepAnalysisRequest,
     x_user_token: Optional[str] = Header(None, alias="X-User-Token"),
@@ -223,7 +226,7 @@ async def hermes_submit_deep_analysis(
     }
 
 
-@router.post("/analysis/deep-and-wait", operation_id="deep_analysis", tags=[MCP_ACTION_TAG])
+@action_router.post("/analysis/deep-and-wait", operation_id="deep_analysis", tags=[MCP_ACTION_TAG])
 async def hermes_deep_analysis_wait(
     body: DeepAnalysisRequest,
     timeout: int = Query(180, ge=30, le=300, description="最长等待秒数，默认 180"),
@@ -306,7 +309,7 @@ async def hermes_deep_analysis_wait(
         }
 
 
-@router.get("/analysis/task/{task_id}", operation_id="task_status", tags=[MCP_ACTION_TAG])
+@action_router.get("/analysis/task/{task_id}", operation_id="task_status", tags=[MCP_ACTION_TAG])
 async def hermes_get_task_status(
     task_id: str,
     _: bool = Depends(require_hermes_quant_internal_key),
@@ -347,7 +350,7 @@ async def hermes_get_task_status(
     return resp
 
 
-@router.get("/analysis/history", operation_id="analysis_history", tags=[MCP_READ_TAG])
+@read_router.get("/analysis/history", operation_id="analysis_history", tags=[MCP_READ_TAG])
 async def hermes_get_analysis_history(
     symbol: str = Query(..., description="股票代码，例如 600519 或 600519.SH"),
     username: Optional[str] = Query(None, description="归属用户；留空则用 X-User-Token，未登录回退 hermes-system"),
@@ -376,7 +379,7 @@ async def hermes_get_analysis_history(
 # 涨停全景叙事
 # ---------------------------------------------------------------------------
 
-@router.get("/ladder/narrative", operation_id="ladder_narrative", tags=[MCP_READ_TAG])
+@read_router.get("/ladder/narrative", operation_id="ladder_narrative", tags=[MCP_READ_TAG])
 async def hermes_ladder_narrative(
     date: Optional[str] = Query(None, description="交易日 YYYYMMDD，默认最新有数据的交易日"),
     _: bool = Depends(require_hermes_quant_internal_key),
@@ -416,7 +419,7 @@ async def hermes_ladder_narrative(
 # AI 大盘分析（市场总结）
 # ---------------------------------------------------------------------------
 
-@router.get("/market/summary", operation_id="market_summary", tags=[MCP_READ_TAG])
+@read_router.get("/market/summary", operation_id="market_summary", tags=[MCP_READ_TAG])
 async def hermes_market_summary(
     date: Optional[str] = Query(None, description="日期 YYYY-MM-DD，默认最新交易日"),
     _: bool = Depends(require_hermes_quant_internal_key),
@@ -450,7 +453,7 @@ async def hermes_market_summary(
 # 阴阳谱（市场宽度）
 # ---------------------------------------------------------------------------
 
-@router.get("/market/spectrum", operation_id="market_spectrum", tags=[MCP_READ_TAG])
+@read_router.get("/market/spectrum", operation_id="market_spectrum", tags=[MCP_READ_TAG])
 async def hermes_market_spectrum(
     days: int = Query(120, ge=5, le=1000, description="回看自然日数，默认 120"),
     end_date: Optional[str] = Query(None, description="截止日 YYYYMMDD 或 YYYY-MM-DD，默认库内最新日"),
@@ -511,7 +514,7 @@ async def hermes_market_spectrum(
     return payload
 
 
-@router.get("/market/spectrum-minute", operation_id="market_spectrum_minute", tags=[MCP_READ_TAG])
+@read_router.get("/market/spectrum-minute", operation_id="market_spectrum_minute", tags=[MCP_READ_TAG])
 async def hermes_market_spectrum_minute(
     trade_date: Optional[str] = Query(None, description="交易日 YYYYMMDD，默认库内最新一天"),
     ma_period: int = Query(5, ge=2, le=30, description="均线周期；目前仅 5 有数据"),
@@ -580,7 +583,7 @@ _CAPE_FIELDS = (
 )
 
 
-@router.get("/market/index-kline", operation_id="index_kline", tags=[MCP_READ_TAG])
+@read_router.get("/market/index-kline", operation_id="index_kline", tags=[MCP_READ_TAG])
 async def hermes_index_kline(
     ts_codes: str = Query(_DEFAULT_INDEX_CODES, description="指数代码，逗号分隔，如 000300.SH,000905.SH"),
     days: int = Query(120, ge=10, le=1000, description="每个指数返回最近 N 个交易日"),
@@ -646,7 +649,7 @@ async def hermes_index_kline(
     }
 
 
-@router.get("/market/index-valuation", operation_id="index_valuation", tags=[MCP_READ_TAG])
+@read_router.get("/market/index-valuation", operation_id="index_valuation", tags=[MCP_READ_TAG])
 async def hermes_index_valuation(
     ts_codes: str = Query(_DEFAULT_VALUATION_CODES, description="指数代码，逗号分隔"),
     days: int = Query(120, ge=10, le=1000, description="每个指数返回最近 N 个交易日"),
@@ -711,7 +714,7 @@ async def hermes_index_valuation(
     }
 
 
-@router.get("/market/regime-breadth", operation_id="market_regime_breadth", tags=[MCP_READ_TAG])
+@read_router.get("/market/regime-breadth", operation_id="market_regime_breadth", tags=[MCP_READ_TAG])
 async def hermes_market_regime_breadth(
     days: int = Query(20, ge=10, le=120, description="广度/CAPE 各返回最近 N 个交易日"),
     index_code: str = Query("000300.SH", description="CAPE 指数代码，默认沪深300"),
@@ -770,7 +773,7 @@ async def hermes_market_regime_breadth(
     }
 
 
-@router.get("/market/stats-overview", operation_id="market_stats_overview", tags=[MCP_READ_TAG])
+@read_router.get("/market/stats-overview", operation_id="market_stats_overview", tags=[MCP_READ_TAG])
 async def hermes_market_stats_overview(
     days: int = Query(30, ge=20, le=120, description="两融/PE 序列最近 N 个交易日"),
     pe_index: Optional[str] = Query(None, description="PE 指数代码；缺省按全A→上证→沪深300→创业板回退"),
@@ -891,7 +894,7 @@ def _metric_definition_payload(name: Optional[str]) -> Dict[str, Any]:
     }
 
 
-@router.get("/metrics/definition", operation_id="metric_definition", tags=[MCP_READ_TAG])
+@read_router.get("/metrics/definition", operation_id="metric_definition", tags=[MCP_READ_TAG])
 async def hermes_metric_definition(
     name: Optional[str] = Query(
         None,
@@ -910,7 +913,7 @@ async def hermes_metric_definition(
     return _metric_definition_payload(name)
 
 
-@router.get("/market/chip-monitor", operation_id="chip_monitor_latest", tags=[MCP_READ_TAG])
+@read_router.get("/market/chip-monitor", operation_id="chip_monitor_latest", tags=[MCP_READ_TAG])
 async def hermes_chip_monitor_latest(
     symbols: Optional[str] = Query(None, description="只看指定代码，逗号分隔；缺省=自选+持仓"),
     history: int = Query(20, ge=20, le=120, description="每个代码取多少天历史"),
@@ -965,7 +968,7 @@ async def hermes_chip_monitor_latest(
     return result
 
 
-@router.get("/market/sector-concept-tree", operation_id="sector_concept_tree", tags=[MCP_READ_TAG])
+@read_router.get("/market/sector-concept-tree", operation_id="sector_concept_tree", tags=[MCP_READ_TAG])
 async def hermes_sector_concept_tree(
     mode: str = Query("auto", description="口径: auto / intraday / eod"),
     date: Optional[str] = Query(None, description="交易日 YYYYMMDD，默认最近"),
@@ -1036,7 +1039,7 @@ async def hermes_sector_concept_tree(
     }
 
 
-@router.get("/market/events-weekly", operation_id="market_events_weekly", tags=[MCP_READ_TAG])
+@read_router.get("/market/events-weekly", operation_id="market_events_weekly", tags=[MCP_READ_TAG])
 async def hermes_market_events_weekly(
     min_importance: int = Query(3, ge=1, le=4),
     _: bool = Depends(require_hermes_quant_internal_key),
@@ -1072,7 +1075,7 @@ async def hermes_market_events_weekly(
     }
 
 
-@router.get("/corporate/events", operation_id="corporate_events", tags=[MCP_READ_TAG])
+@read_router.get("/corporate/events", operation_id="corporate_events", tags=[MCP_READ_TAG])
 async def hermes_corporate_events(
     symbol: Optional[str] = Query(None, description="6 位代码或 ts_code，如 600114 / 600114.SH"),
     q: Optional[str] = Query(None, description="代码或名称/标题关键词，如 600114 / 东睦股份"),
@@ -1105,7 +1108,7 @@ async def hermes_corporate_events(
     return {"success": True, **payload}
 
 
-@router.get("/market/macro-fear", operation_id="macro_fear", tags=[MCP_READ_TAG])
+@read_router.get("/market/macro-fear", operation_id="macro_fear", tags=[MCP_READ_TAG])
 async def hermes_macro_fear(
     history_days: int = Query(60, ge=1, le=252),
     _: bool = Depends(require_hermes_quant_internal_key),
@@ -1126,7 +1129,7 @@ async def hermes_macro_fear(
 # 热股分析
 # ---------------------------------------------------------------------------
 
-@router.get("/market/hot-stock", operation_id="hot_stock", tags=[MCP_READ_TAG])
+@read_router.get("/market/hot-stock", operation_id="hot_stock", tags=[MCP_READ_TAG])
 async def hermes_hot_stock(
     source: str = Query("ths", description="数据源: ths（同花顺）或 dc（东方财富）"),
     _: bool = Depends(require_hermes_quant_internal_key),
@@ -1164,7 +1167,7 @@ async def hermes_hot_stock(
 # 全球市场简报
 # ---------------------------------------------------------------------------
 
-@router.get("/market/global", operation_id="global_market", tags=[MCP_READ_TAG])
+@read_router.get("/market/global", operation_id="global_market", tags=[MCP_READ_TAG])
 async def hermes_global_market(
     _: bool = Depends(require_hermes_quant_internal_key),
 ):
@@ -1191,7 +1194,7 @@ async def hermes_global_market(
 # 宏观 AI 分析
 # ---------------------------------------------------------------------------
 
-@router.get("/macro/analysis", operation_id="macro_analysis", tags=[MCP_READ_TAG])
+@read_router.get("/macro/analysis", operation_id="macro_analysis", tags=[MCP_READ_TAG])
 async def hermes_macro_analysis(
     scope: str = Query("china_macro", description="china_macro（中国宏观）或 us_macro（美国利率）"),
     _: bool = Depends(require_hermes_quant_internal_key),
@@ -1223,7 +1226,7 @@ async def hermes_macro_analysis(
 # 板块/概念 AI 分析
 # ---------------------------------------------------------------------------
 
-@router.get("/sector/latest", operation_id="sector_latest", tags=[MCP_READ_TAG])
+@read_router.get("/sector/latest", operation_id="sector_latest", tags=[MCP_READ_TAG])
 async def hermes_sector_latest(
     source: str = Query("dc", description="数据源: dc（东方财富，默认）或 ths（同花顺）"),
     _: bool = Depends(require_hermes_quant_internal_key),
@@ -1293,7 +1296,7 @@ async def hermes_sector_latest(
 # 财报猎手异动信号
 # ---------------------------------------------------------------------------
 
-@router.get("/earnings/signals", operation_id="earnings_signals", tags=[MCP_READ_TAG])
+@read_router.get("/earnings/signals", operation_id="earnings_signals", tags=[MCP_READ_TAG])
 async def hermes_earnings_signals(
     days: int = Query(7, ge=1, le=30, description="扫描最近 N 天的异动信号，默认 7 天"),
     _: bool = Depends(require_hermes_quant_internal_key),
@@ -1432,7 +1435,7 @@ def _stock_ranking_payload(
     }
 
 
-@router.get("/stock/ranking", operation_id="stock_ranking", tags=[MCP_READ_TAG])
+@read_router.get("/stock/ranking", operation_id="stock_ranking", tags=[MCP_READ_TAG])
 async def stock_ranking(
     index_code: str = Query("csi1000", description="指数: csi1000（唯一每日刷新）/hs300/a500/csi500/csi2000/star50（评分已冻结在 20261123）"),
     top: int = Query(20, ge=1, le=100, description="返回前 N 名，默认 20"),
@@ -3599,7 +3602,7 @@ def _stock_valuation_metrics_payload(
     }
 
 
-@router.get("/stock/valuation-metrics", operation_id="stock_valuation_metrics", tags=[MCP_READ_TAG])
+@read_router.get("/stock/valuation-metrics", operation_id="stock_valuation_metrics", tags=[MCP_READ_TAG])
 async def stock_valuation_metrics(
     symbol: str = Query(..., description="股票代码，如 688111.SH 或 688111"),
     _: bool = Depends(require_hermes_quant_internal_key),
@@ -3619,7 +3622,7 @@ async def stock_valuation_metrics(
         raise
 
 
-@router.get("/stock/earnings-consensus", operation_id="stock_earnings_consensus", tags=[MCP_READ_TAG])
+@read_router.get("/stock/earnings-consensus", operation_id="stock_earnings_consensus", tags=[MCP_READ_TAG])
 async def stock_earnings_consensus(
     symbol: str = Query(..., description="股票代码，如 688111.SH 或 688111"),
     lookback_days: int = Query(180, ge=30, le=730, description="回溯研报天数，默认 180"),
@@ -3634,7 +3637,7 @@ async def stock_earnings_consensus(
     return _stock_earnings_consensus_payload(symbol, lookback_days=lookback_days)
 
 
-@router.get("/stock/industry-comparison", operation_id="stock_industry_comparison", tags=[MCP_READ_TAG])
+@read_router.get("/stock/industry-comparison", operation_id="stock_industry_comparison", tags=[MCP_READ_TAG])
 async def stock_industry_comparison(
     symbol: str = Query(..., description="股票代码，如 688111.SH 或 688111"),
     level: str = Query("sw_l2", description="同业层级：sw_l2、sw_l1 或 industry；缺失时自动降级"),
@@ -3673,7 +3676,7 @@ async def stock_industry_comparison(
 # 单股量化评分详情
 # ---------------------------------------------------------------------------
 
-@router.get("/stock/score-detail", operation_id="stock_score_detail", tags=[MCP_READ_TAG])
+@read_router.get("/stock/score-detail", operation_id="stock_score_detail", tags=[MCP_READ_TAG])
 async def stock_score_detail(
     symbol: str = Query(..., description="股票代码，如 600519"),
     index_code: Optional[str] = Query(None, description="宽基 scope；不传则显式取该票全局最新"),
@@ -4171,7 +4174,7 @@ def _foreign_top10_floatholders_payload(
     }
 
 
-@router.get("/stock/foreign-top10-floatholders", operation_id="foreign_top10_floatholders", tags=[MCP_READ_TAG])
+@read_router.get("/stock/foreign-top10-floatholders", operation_id="foreign_top10_floatholders", tags=[MCP_READ_TAG])
 def foreign_top10_floatholders(
     period: str = Query(..., description="报告期 YYYYMMDD，例如 20260331"),
     holders: Optional[str] = Query(
@@ -4211,7 +4214,7 @@ class _UserLoginRequest(BaseModel):
     password: str
 
 
-@router.post("/user/login", operation_id="user_login", tags=[MCP_ACTION_TAG])
+@action_router.post("/user/login", operation_id="user_login", tags=[MCP_ACTION_TAG])
 async def user_login(
     req: _UserLoginRequest,
     _: bool = Depends(require_hermes_quant_internal_key),
@@ -4248,7 +4251,7 @@ async def user_login(
     }
 
 
-@router.get("/user/llm-config")
+@internal_router.get("/user/llm-config")
 def user_llm_config(
     username: str = Query(..., description="量化系统用户名"),
     _: bool = Depends(require_hermes_quant_internal_key),
@@ -4356,7 +4359,7 @@ def _dsh_usage(username: str):
     }
 
 
-@router.get("/user/dsh-limits")
+@internal_router.get("/user/dsh-limits")
 def dsh_limits(
     username: str = Query(..., description="量化系统用户名"),
     _: bool = Depends(require_hermes_quant_internal_key),
@@ -4378,7 +4381,7 @@ def dsh_limits(
     }
 
 
-@router.get("/user/dsh-quota")
+@internal_router.get("/user/dsh-quota")
 def dsh_quota(
     username: str = Query(..., description="量化系统用户名"),
     _: bool = Depends(require_hermes_quant_internal_key),
@@ -4390,7 +4393,7 @@ def dsh_quota(
     return status
 
 
-@router.post("/user/dsh-quota/consume")
+@internal_router.post("/user/dsh-quota/consume")
 def dsh_quota_consume(
     username: str = Query(..., description="量化系统用户名"),
     _: bool = Depends(require_hermes_quant_internal_key),
@@ -4423,7 +4426,7 @@ class DshAuditEvent(BaseModel):
     detail: Optional[dict] = None
 
 
-@router.post("/dsh/audit")
+@internal_router.post("/dsh/audit")
 def dsh_audit(
     payload: DshAuditEvent,
     _: bool = Depends(require_hermes_quant_internal_key),
@@ -4446,7 +4449,7 @@ def dsh_audit(
 # 用户账户信息
 # ---------------------------------------------------------------------------
 
-@router.get("/user/profile", operation_id="user_profile", tags=[MCP_READ_TAG])
+@read_router.get("/user/profile", operation_id="user_profile", tags=[MCP_READ_TAG])
 async def user_profile(
     user: dict = Depends(get_user_from_header_token),
     _: bool = Depends(require_hermes_quant_internal_key),
@@ -4473,7 +4476,7 @@ async def user_profile(
 # 用户组合快照（只读）
 # ---------------------------------------------------------------------------
 
-@router.get("/user/portfolio", operation_id="portfolio_snapshot", tags=[MCP_READ_TAG])
+@read_router.get("/user/portfolio", operation_id="portfolio_snapshot", tags=[MCP_READ_TAG])
 async def user_portfolio_snapshot(
     securities_account_id: Optional[str] = Query(
         None, description="可选账户 ID；不传则取该用户最近同步的账户"
@@ -4523,7 +4526,7 @@ async def user_portfolio_snapshot(
 # 用户自选股评分列表
 # ---------------------------------------------------------------------------
 
-@router.get("/user/watchlist", operation_id="user_watchlist_stocks", tags=[MCP_READ_TAG])
+@read_router.get("/user/watchlist", operation_id="user_watchlist_stocks", tags=[MCP_READ_TAG])
 async def user_watchlist_stocks(
     strategy: str = Query("balanced", description="评分策略：balanced / aggressive / conservative"),
     user: dict = Depends(get_user_from_header_token),
@@ -4605,7 +4608,7 @@ class _WatchlistSymbolRequest(BaseModel):
     symbol: str
 
 
-@router.post("/user/watchlist/add", operation_id="user_watchlist_add", tags=[MCP_ACTION_TAG])
+@action_router.post("/user/watchlist/add", operation_id="user_watchlist_add", tags=[MCP_ACTION_TAG])
 async def user_watchlist_add(
     req: _WatchlistSymbolRequest,
     user: dict = Depends(get_user_from_header_token),
@@ -4625,7 +4628,7 @@ async def user_watchlist_add(
     return {"success": True, "symbol": req.symbol, "action": "added"}
 
 
-@router.delete("/user/watchlist/remove/{symbol}", operation_id="user_watchlist_remove", tags=[MCP_ACTION_TAG])
+@action_router.delete("/user/watchlist/remove/{symbol}", operation_id="user_watchlist_remove", tags=[MCP_ACTION_TAG])
 async def user_watchlist_remove(
     symbol: str,
     user: dict = Depends(get_user_from_header_token),
@@ -4648,7 +4651,7 @@ async def user_watchlist_remove(
 # 自选股历史分析记录
 # ---------------------------------------------------------------------------
 
-@router.get("/user/watchlist/history", operation_id="user_watchlist_history", tags=[MCP_READ_TAG])
+@read_router.get("/user/watchlist/history", operation_id="user_watchlist_history", tags=[MCP_READ_TAG])
 async def user_watchlist_history(
     symbol: Optional[str] = Query(None, description="可选：筛选指定股票的历史分析，不填则返回所有自选股历史"),
     limit: int = Query(10, description="最多返回条数，默认 10，最大 50"),
@@ -4675,7 +4678,7 @@ async def user_watchlist_history(
 # 申万行业指数 PE/PB 历史分位
 # ---------------------------------------------------------------------------
 
-@router.get("/shenwan/pe-pb", operation_id="shenwan_index", tags=[MCP_READ_TAG])
+@read_router.get("/shenwan/pe-pb", operation_id="shenwan_index", tags=[MCP_READ_TAG])
 async def shenwan_pe_pb(
     ts_code: str = Query(..., description="申万行业指数 ts_code，如 801012.SI（采掘）、801010.SI（农林牧渔）"),
     _: bool = Depends(require_hermes_quant_internal_key),
@@ -4783,7 +4786,7 @@ async def shenwan_pe_pb(
 # 字段/算子白名单与筛选逻辑统一收敛到 services.screening（见 registry.py）。
 
 
-@router.get("/stock/screen", operation_id="stock_screen", tags=[MCP_READ_TAG])
+@read_router.get("/stock/screen", operation_id="stock_screen", tags=[MCP_READ_TAG])
 async def hermes_stock_screen(
     period: str = Query(..., description="目标报告期 YYYYMMDD，如 20260331；或 'latest' 自动取最近期"),
     filters: str = Query(..., description="过滤条件列表的 JSON 字符串，元素形如 {field, metric_type, op, value, base_period?}"),
@@ -4917,7 +4920,7 @@ class BacktestSweepRequest(BaseModel):
     regime_rule: Optional[str] = None
 
 
-@router.get("/backtest/strategies", operation_id="backtest_strategies", tags=[MCP_READ_TAG])
+@read_router.get("/backtest/strategies", operation_id="backtest_strategies", tags=[MCP_READ_TAG])
 async def hermes_backtest_strategies(
     x_user_token: str = Header(..., alias="X-User-Token"),
     _: bool = Depends(require_hermes_quant_internal_key),
@@ -4932,7 +4935,7 @@ async def hermes_backtest_strategies(
     return _build_backtest_strategies_payload(user)
 
 
-@router.post("/backtest/sweep", operation_id="submit_backtest_sweep", tags=[MCP_ACTION_TAG])
+@action_router.post("/backtest/sweep", operation_id="submit_backtest_sweep", tags=[MCP_ACTION_TAG])
 async def hermes_submit_backtest_sweep(
     body: BacktestSweepRequest,
     x_user_token: str = Header(..., alias="X-User-Token"),
@@ -4957,7 +4960,7 @@ async def hermes_submit_backtest_sweep(
     }
 
 
-@router.get("/backtest/sweep/{batch_id}", operation_id="backtest_sweep_status", tags=[MCP_ACTION_TAG])
+@action_router.get("/backtest/sweep/{batch_id}", operation_id="backtest_sweep_status", tags=[MCP_ACTION_TAG])
 async def hermes_backtest_sweep_status(
     batch_id: str,
     x_user_token: str = Header(..., alias="X-User-Token"),
@@ -4983,7 +4986,7 @@ async def hermes_backtest_sweep_status(
     }
 
 
-@router.post("/backtest/sweep-and-wait", operation_id="backtest_sweep_wait", tags=[MCP_ACTION_TAG])
+@action_router.post("/backtest/sweep-and-wait", operation_id="backtest_sweep_wait", tags=[MCP_ACTION_TAG])
 async def hermes_backtest_sweep_wait(
     body: BacktestSweepRequest,
     timeout: int = Query(180, ge=30, le=300, description="Max wait seconds; default 180"),
@@ -5358,7 +5361,7 @@ _PORTFOLIO_RESEARCH_JOB_PROJECTION = {
 }
 
 
-@router.get("/portfolio-research/jobs", operation_id="portfolio_research_jobs", tags=[MCP_READ_TAG])
+@read_router.get("/portfolio-research/jobs", operation_id="portfolio_research_jobs", tags=[MCP_READ_TAG])
 async def hermes_portfolio_research_jobs(
     limit: int = Query(10, ge=1, le=50, description="返回条数"),
     status: Optional[str] = Query(None, description="按状态过滤：pending / running / completed / failed"),
@@ -5389,7 +5392,7 @@ async def hermes_portfolio_research_jobs(
     }
 
 
-@router.get("/portfolio-research/result/{job_id}", operation_id="portfolio_research_result", tags=[MCP_READ_TAG])
+@read_router.get("/portfolio-research/result/{job_id}", operation_id="portfolio_research_result", tags=[MCP_READ_TAG])
 async def hermes_portfolio_research_result(
     job_id: str,
     include_rows: bool = Query(False, description="是否附带全量 combo 行（大网格很占上下文，默认关）"),
@@ -5598,7 +5601,7 @@ def _institutional_holdings_summary_payload(
     return payload
 
 
-@router.get(
+@read_router.get(
     "/institutional/holdings-summary",
     operation_id="institutional_holdings_summary",
     tags=[MCP_READ_TAG],

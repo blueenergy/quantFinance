@@ -101,7 +101,9 @@ from routers.assistant_bff import router as assistant_bff_router
 from routers.hermes_quant_tools import (
     MCP_ACTION_TAG,
     MCP_READ_TAG,
-    router as hermes_quant_tools_router,
+    action_router as hermes_action_router,
+    internal_router as hermes_internal_router,
+    read_router as hermes_read_router,
 )
 from routers.macro import router as macro_router
 from routers.kline_series import router as kline_series_router
@@ -265,12 +267,26 @@ app.include_router(shenwan_index_router, prefix="/api/shenwan-index", tags=["申
 app.include_router(market_trend_router, prefix="/api/market-trend", tags=["市场趋势全景"])
 app.include_router(market_intraday_router, prefix="/api/market-trend", tags=["盘中强弱"])
 app.include_router(assistant_bff_router, prefix="/api/assistant", tags=["助手BFF"])
-app.include_router(
-    hermes_quant_tools_router,
-    prefix="/api",
-    tags=["Hermes quant tools"],
-    dependencies=[Depends(_enforce_mcp_surface)],
-)
+def _include_hermes_routers(target: FastAPI, mode: str) -> None:
+    """Mount only the hermes-tools surface for this process mode.
+
+    read: read routes; actions: action routes; all: everything, including the
+    untagged internal routes used by the DSH gateway (llm-config, dsh-quota,
+    dsh-audit). The request-time guard stays as a fail-closed second layer.
+    """
+    deps = [Depends(_enforce_mcp_surface)]
+    common = {"prefix": "/api", "tags": ["Hermes quant tools"], "dependencies": deps}
+    if mode == "read":
+        target.include_router(hermes_read_router, **common)
+    elif mode == "actions":
+        target.include_router(hermes_action_router, **common)
+    else:
+        target.include_router(hermes_read_router, **common)
+        target.include_router(hermes_action_router, **common)
+        target.include_router(hermes_internal_router, **common)
+
+
+_include_hermes_routers(app, _MCP_SERVER_MODE if _MCP_ONLY_PROCESS else "all")
 app.include_router(macro_router, prefix="/api", tags=["宏观分析"])
 app.include_router(kline_series_router, prefix="/api", tags=["K线对比"])
 app.include_router(futures_router, prefix="/api", tags=["期货"])
