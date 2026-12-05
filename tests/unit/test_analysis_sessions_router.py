@@ -91,6 +91,8 @@ def test_list_only_current_user(monkeypatch):
         body = response.json()
         assert body["success"] is True
         assert [item["symbol"] for item in body["items"]] == ["600114.SH"]
+        assert body["items"][0]["is_head"] is True
+        assert body["items"][0]["thesis_status"] == "active"
     finally:
         main.app.dependency_overrides.clear()
 

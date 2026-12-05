@@ -27,6 +27,11 @@ _LIST_PROJECTION = {
     "horizon": 1,
     "verdict": 1,
     "confidence": 1,
+    "thesis_status": 1,
+    "valid_until": 1,
+    "next_check": 1,
+    "supersedes": 1,
+    "superseded_by": 1,
     "summary": 1,
     "created_at": 1,
     "imported_at": 1,
@@ -65,6 +70,11 @@ def _serialize(doc: Dict[str, Any], include_memo: bool = False) -> Dict[str, Any
         "horizon": doc.get("horizon"),
         "verdict": doc.get("verdict"),
         "confidence": doc.get("confidence"),
+        "thesis_status": doc.get("thesis_status") or "active",
+        "valid_until": doc.get("valid_until") or "",
+        "next_check": doc.get("next_check") or "",
+        "supersedes": doc.get("supersedes") or "",
+        "superseded_by": doc.get("superseded_by") or "",
         "summary": doc.get("summary"),
         "source": doc.get("source"),
         "created_at": _iso(doc.get("created_at")),
@@ -90,13 +100,24 @@ def list_analysis_sessions(
     symbol_filter = _symbol_filter(symbol)
     if symbol_filter is not None:
         query["symbol"] = symbol_filter
-    docs = (
+    docs = list(
         db["analysis_sessions"]
         .find(query, _LIST_PROJECTION)
         .sort("created_at", -1)
         .limit(limit)
     )
-    return {"success": True, "items": [_serialize(doc) for doc in docs]}
+    seen_symbols: set[str] = set()
+    items = []
+    for doc in docs:
+        item = _serialize(doc)
+        symbol = item.get("symbol") or ""
+        if symbol not in seen_symbols:
+            item["is_head"] = not item.get("superseded_by")
+            seen_symbols.add(symbol)
+        else:
+            item["is_head"] = False
+        items.append(item)
+    return {"success": True, "items": items}
 
 
 @router.get("/analysis-sessions/{session_id}")
