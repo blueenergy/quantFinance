@@ -38,7 +38,7 @@ def silence_http_debug_logs():
 
 silence_http_debug_logs()
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from routers.auth import router as auth_router
 from routers.user_watchlist import router as user_watchlist_router
@@ -172,6 +172,23 @@ _MCP_SERVER_ENABLED = os.getenv("ENABLE_MCP_SERVER", "false").strip().lower() in
 _MCP_SERVER_MODE = os.getenv("MCP_SERVER_MODE", "all").strip().lower()
 _MCP_ONLY_PROCESS = _MCP_SERVER_ENABLED and _MCP_SERVER_MODE in {"read", "actions"}
 
+
+def _enforce_mcp_surface(request: Request) -> None:
+    """MCP-only 进程只放行当前 mode 对应的 tag。
+
+    FastApiMCP 的 ``include_tags`` 只过滤 MCP 工具列表，不过滤 HTTP 路由；
+    没有这层 guard 时，read 实例仍能通过 REST 调用
+    ``/api/hermes-tools/analysis/deep``，以及无 tag 的
+    ``/api/hermes-tools/user/llm-config``（会返回明文 api_key）。
+    """
+    if not _MCP_ONLY_PROCESS:
+        return
+    route = request.scope.get("route")
+    tags = set(getattr(route, "tags", []) or [])
+    required = MCP_READ_TAG if _MCP_SERVER_MODE == "read" else MCP_ACTION_TAG
+    if required not in tags:
+        raise HTTPException(status_code=404, detail="Not Found")
+
 # 应用生产环境配置
 configure_production_app(app)
 
@@ -248,7 +265,12 @@ app.include_router(shenwan_index_router, prefix="/api/shenwan-index", tags=["申
 app.include_router(market_trend_router, prefix="/api/market-trend", tags=["市场趋势全景"])
 app.include_router(market_intraday_router, prefix="/api/market-trend", tags=["盘中强弱"])
 app.include_router(assistant_bff_router, prefix="/api/assistant", tags=["助手BFF"])
-app.include_router(hermes_quant_tools_router, prefix="/api", tags=["Hermes quant tools"])
+app.include_router(
+    hermes_quant_tools_router,
+    prefix="/api",
+    tags=["Hermes quant tools"],
+    dependencies=[Depends(_enforce_mcp_surface)],
+)
 app.include_router(macro_router, prefix="/api", tags=["宏观分析"])
 app.include_router(kline_series_router, prefix="/api", tags=["K线对比"])
 app.include_router(futures_router, prefix="/api", tags=["期货"])
