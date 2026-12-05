@@ -55,6 +55,7 @@ internal_router 只挂主 API（llm-config / dsh-quota / dsh-audit）。
 import asyncio
 import itertools
 import logging
+import math
 import os
 import re
 from datetime import datetime, timedelta
@@ -3600,6 +3601,231 @@ def _stock_valuation_metrics_payload(
             "financial_mainbz + stock_info; Hermes MCP read-only valuation metrics"
         ),
     }
+
+
+# ---------------------------------------------------------------------------
+# 单股日线 K 线（复权）
+# ---------------------------------------------------------------------------
+
+
+def _stock_kline_payload(
+    symbol: str,
+    days: int = 60,
+    end_date: Optional[str] = None,
+    adjust: str = "qfq",
+) -> Dict[str, Any]:
+    """Build an adjusted daily K-line payload for one stock.
+
+    Volume/amount stay raw; OHLC is adjusted at read time via
+    ``AdjustedPriceDataAccess``. The summary carries MAs/range/volume ratios so
+    agents don't hand-compute them. No minute bars, no price prediction.
+    """
+    from stock_data_access.prices import AdjustedPriceDataAccess, VALID_ADJUST, symbol_variants
+
+    raw_symbol = (symbol or "").strip().upper()
+    if not raw_symbol:
+        return {"success": False, "error": "symbol 不能为空"}
+    if adjust not in VALID_ADJUST:
+        return {"success": False, "error": f"adjust 须为 {', '.join(VALID_ADJUST)}"}
+    try:
+        days = int(days)
+    except (TypeError, ValueError):
+        return {"success": False, "error": "days 须为整数"}
+    if days < 20 or days > 250:
+        return {"success": False, "error": "days 须在 20–250 之间"}
+
+    end = (end_date or "").replace("-", "").strip()
+    if end:
+        try:
+            datetime.strptime(end, "%Y%m%d")
+        except ValueError:
+            return {"success": False, "error": "end_date 须为 YYYYMMDD 或 YYYY-MM-DD"}
+    is_historical = bool(end)
+
+    data_db = get_data_db()
+    price_coll = data_db["volume_price"]
+    resolved_symbol = None
+    latest_for_symbol = None
+    for candidate in symbol_variants(raw_symbol):
+        query: Dict[str, Any] = {"symbol": candidate}
+        if end:
+            query["trade_date"] = {"$lte": end}
+        doc = price_coll.find_one(
+            query,
+            {"_id": 0, "trade_date": 1},
+            sort=[("trade_date", -1)],
+        )
+        if doc and doc.get("trade_date"):
+            resolved_symbol = candidate
+            latest_for_symbol = str(doc["trade_date"])
+            break
+    if not resolved_symbol or not latest_for_symbol:
+        return {"success": False, "error": f"未找到 {raw_symbol} 的日线数据"}
+
+    end = end or latest_for_symbol
+    end_dt = datetime.strptime(end, "%Y%m%d")
+    start = (end_dt - timedelta(days=days * 2 + 15)).strftime("%Y%m%d")
+
+    try:
+        df = AdjustedPriceDataAccess(db=data_db).load_adjusted_ohlc(
+            resolved_symbol, start, end, adjust=adjust
+        )
+    except Exception as exc:
+        logger.exception("stock_kline failed symbol=%s", raw_symbol)
+        return {"success": False, "error": f"读取日线失败: {exc}"}
+    if df is None or df.empty:
+        return {"success": False, "error": f"未找到 {raw_symbol} 的日线数据"}
+
+    # Keep one extra trading day so return_20d/return_60d use exact intervals;
+    # the extra oldest row is not included in the output rows.
+    df = df.sort_index().tail(days + 1)
+
+    def _num(value: Any) -> Optional[float]:
+        if value is None:
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return number if math.isfinite(number) else None
+
+    rows: List[Dict[str, Any]] = []
+    prev_close: Optional[float] = None
+    for idx, row in df.iterrows():
+        if hasattr(idx, "strftime"):
+            trade_date = idx.strftime("%Y%m%d")
+        else:
+            trade_date = str(idx)[:10].replace("-", "")
+        close = _num(row.get("close"))
+        pre_close = _num(row.get("pre_close"))
+        base = pre_close if pre_close and pre_close > 0 else prev_close
+        pct_chg = None
+        if close is not None and base and base > 0:
+            pct_chg = round((close / base - 1.0) * 100, 3)
+        rows.append(
+            {
+                "trade_date": trade_date,
+                "open": _num(row.get("open")),
+                "high": _num(row.get("high")),
+                "low": _num(row.get("low")),
+                "close": close,
+                "pre_close": pre_close,
+                "volume": _num(row.get("volume")),
+                "amount": _num(row.get("amount")),
+                "pct_chg": pct_chg,
+            }
+        )
+        if close is not None:
+            prev_close = close
+
+    output_rows = rows[-days:]
+    closes = [row["close"] for row in output_rows if row["close"] is not None]
+    volumes = [row["volume"] for row in output_rows if row["volume"] is not None]
+    highs = [row["high"] for row in output_rows if row["high"] is not None]
+    lows = [row["low"] for row in output_rows if row["low"] is not None]
+
+    def _ma(period: int) -> Optional[float]:
+        if len(closes) < period:
+            return None
+        return round(sum(closes[-period:]) / period, 4)
+
+    def _return(period: int) -> Optional[float]:
+        if len(rows) < period + 1:
+            return None
+        start_close = rows[-(period + 1)]["close"]
+        end_close = rows[-1]["close"]
+        if not start_close or start_close <= 0 or end_close is None:
+            return None
+        return round((end_close / start_close - 1.0) * 100, 3)
+
+    range_high = max(highs) if highs else None
+    range_low = min(lows) if lows else None
+    latest_close = closes[-1] if closes else None
+    drawdown = None
+    if latest_close is not None and range_high and range_high > 0:
+        drawdown = round((latest_close / range_high - 1.0) * 100, 3)
+
+    vol_ratio = None
+    if len(volumes) >= 20:
+        avg5 = sum(volumes[-5:]) / 5
+        avg20 = sum(volumes[-20:]) / 20
+        if avg20 > 0:
+            vol_ratio = round(avg5 / avg20, 3)
+
+    as_of = output_rows[-1]["trade_date"] if output_rows else None
+    latest_trade_date = None
+    stale_days = None
+    try:
+        latest_trade_date = latest_sse_open_day(
+            data_db["trade_calendar"], datetime.now().strftime("%Y%m%d")
+        )
+        if as_of and latest_trade_date:
+            stale_days = (
+                datetime.strptime(latest_trade_date, "%Y%m%d")
+                - datetime.strptime(as_of, "%Y%m%d")
+            ).days
+    except Exception:
+        pass
+
+    adj_coverage = df.attrs.get("adj_coverage")
+    try:
+        adj_coverage = float(adj_coverage) if adj_coverage is not None else None
+    except (TypeError, ValueError):
+        adj_coverage = None
+
+    return {
+        "success": True,
+        "symbol": raw_symbol,
+        "resolved_symbol": resolved_symbol,
+        "adjust": adjust,
+        "adj_degraded": bool(df.attrs.get("adj_degraded", False)),
+        "adj_coverage": adj_coverage,
+        "as_of": as_of,
+        "latest_trade_date": latest_trade_date,
+        "stale_days": stale_days,
+        "is_historical": is_historical,
+        "count": len(output_rows),
+        "summary": {
+            "latest_close": latest_close,
+            "latest_pct_chg": output_rows[-1]["pct_chg"] if output_rows else None,
+            "ma5": _ma(5),
+            "ma10": _ma(10),
+            "ma20": _ma(20),
+            "ma60": _ma(60),
+            "range_high": range_high,
+            "range_low": range_low,
+            "range_days": len(output_rows),
+            "drawdown_from_range_high_pct": drawdown,
+            "return_20d_pct": _return(20),
+            "return_60d_pct": _return(60),
+            "vol_ratio_5_20": vol_ratio,
+        },
+        "rows": output_rows,
+        "source": (
+            "quant_data.volume_price + stock_adj_factor; adjusted at read time; "
+            "volume/amount raw"
+        ),
+    }
+
+
+@read_router.get("/stock/kline", operation_id="stock_kline", tags=[MCP_READ_TAG])
+async def stock_kline(
+    symbol: str = Query(..., description="股票代码，如 600519 或 600519.SH"),
+    days: int = Query(60, ge=20, le=250, description="最近 N 个交易日，默认 60"),
+    end_date: Optional[str] = Query(
+        None, description="截止日 YYYYMMDD 或 YYYY-MM-DD；默认该股最新日"
+    ),
+    adjust: str = Query("qfq", description="复权口径：qfq / hfq / none"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """
+    获取单股最近 N 个交易日的复权日线 + 技术摘要。
+
+    返回 adjusted OHLCV（volume/amount 仍为原始口径）、MA5/10/20/60、
+    区间高低/回撤、20/60 日收益、5/20 日量比，以及 as_of / stale_days。
+    不返回分钟线；不做技术指标预测。复权因子缺失时 adj_degraded=true。
+    """
+    return _stock_kline_payload(symbol=symbol, days=days, end_date=end_date, adjust=adjust)
 
 
 @read_router.get("/stock/valuation-metrics", operation_id="stock_valuation_metrics", tags=[MCP_READ_TAG])
