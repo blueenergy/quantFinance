@@ -8,11 +8,12 @@ The code is stored as a SHA-256 hash, is single-use, and expires in 60s.
 from __future__ import annotations
 
 import hashlib
+import os
 import secrets
 from datetime import datetime, timedelta
 from typing import Any, Dict
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 
 from auth import get_current_active_user, require_hermes_quant_internal_key
@@ -41,6 +42,31 @@ def _ensure_index() -> None:
     except Exception:
         # The exchange query still enforces expiry; the TTL index is cleanup.
         pass
+
+
+@router.get("/system/dsh-url")
+def get_dsh_url(
+    request: Request,
+    current_user: Dict[str, Any] = Depends(get_current_active_user),
+):
+    """Return the DSH gateway URL appropriate for the caller's host.
+
+    Local dashboard users get 127.0.0.1:3090; remote users (MacBook/tailnet)
+    must not be sent a loopback URL.
+    """
+    host = (
+        request.headers.get("x-forwarded-host")
+        or request.headers.get("host")
+        or ""
+    ).split(":")[0].strip().lower()
+    local_hosts = {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
+    if host in local_hosts:
+        url = os.getenv("DSH_LOCAL_URL", "http://127.0.0.1:3090/")
+    else:
+        url = os.getenv(
+            "DSH_PUBLIC_URL", "https://quantworks.tail6f0fc3.ts.net/"
+        )
+    return {"success": True, "dsh_url": url.rstrip("/") + "/", "host": host}
 
 
 @router.post("/sso/dsh-code")

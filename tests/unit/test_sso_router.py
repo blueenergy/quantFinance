@@ -66,6 +66,21 @@ def test_code_is_single_use(monkeypatch):
         main.app.dependency_overrides.clear()
 
 
+def test_dsh_url_local_vs_remote(monkeypatch):
+    client, _ = _client(monkeypatch)
+    try:
+        local = client.get("/api/system/dsh-url", headers={"host": "localhost"})
+        assert local.status_code == 200
+        assert local.json()["dsh_url"] == "http://127.0.0.1:3090/"
+
+        remote = client.get("/api/system/dsh-url", headers={"host": "macbook.example"})
+        assert remote.status_code == 200
+        assert remote.json()["dsh_url"].startswith("https://")
+        assert "127.0.0.1" not in remote.json()["dsh_url"]
+    finally:
+        main.app.dependency_overrides.clear()
+
+
 def test_expired_and_unknown_codes_fail(monkeypatch):
     client, fake = _client(monkeypatch)
     try:
