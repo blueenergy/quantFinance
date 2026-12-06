@@ -53,6 +53,7 @@ from routers.daily_gold import router as daily_gold_router
 from routers.admin import router as admin_router
 from routers.analysis import router as analysis_router
 from routers.analysis_sessions import router as analysis_sessions_router
+from routers.sso import router as sso_router
 from routers.records import router as records_router
 from routers.stock_ranking import router as stock_ranking_router
 from routers import index_data
@@ -213,6 +214,7 @@ app.include_router(admin_router, prefix="/api/admin", tags=["管理员"])
 app.include_router(entitlements_matrix_router, prefix="/api/admin", tags=["权限与导航配置"])
 app.include_router(analysis_router, prefix="/api", tags=["AI分析"])
 app.include_router(analysis_sessions_router, prefix="/api", tags=["DSH 对话分析"])
+app.include_router(sso_router, prefix="/api", tags=["DSH SSO"])
 app.include_router(records_router, prefix="/api", tags=["记录查询"])
 app.include_router(stock_ranking_router, prefix="/api", tags=["股票排名"])
 app.include_router(index_data.router, prefix="/api/index", tags=["指数数据"])
