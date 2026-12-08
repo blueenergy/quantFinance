@@ -248,6 +248,18 @@ def test_alpha158_requests_do_not_have_to_name_a_warmup(monkeypatch):
     assert params["warmup_days"] == 60
 
 
+def test_create_accepts_alpha101_requests(monkeypatch):
+    """Alpha101 names are numeric strings; the worker maps them to alpha101.<n>."""
+    collections = _collections()
+
+    params = _create(
+        collections, monkeypatch, factor_set="alpha101", factors=["1", "101"]
+    )["data"]["params"]
+
+    assert params["factor_set"] == "alpha101"
+    assert params["factors"] == ["1", "101"]
+
+
 def test_list_jobs_is_scoped_to_the_caller(monkeypatch):
     jobs = [
         {"job_id": "a", "user_id": "user-1", "status": "completed", "created_at": "2026-01-02", "report": "big"},

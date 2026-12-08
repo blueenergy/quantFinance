@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 # keeps its memory estimate — and therefore the guard against OOMing the pod on
 # a 158-factor run — switched on. An unrecognised code silently skips it.
 UniverseIndex = Literal["hs300", "a500", "csi1000", "csi2000"]
-FactorSet = Literal["alpha8", "alpha158"]
+FactorSet = Literal["alpha8", "alpha158", "alpha101"]
 
 
 class CreateFactorBacktestJobRequest(BaseModel):
