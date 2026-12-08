@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi import FastAPI
@@ -38,11 +38,16 @@ class _FakeCollection:
             et = doc.get("event_time")
             gte = (query or {}).get("event_time", {}).get("$gte")
             lte = (query or {}).get("event_time", {}).get("$lte")
+            pub_gte = (query or {}).get("published_at", {}).get("$gte")
             if gte and et < gte:
                 continue
             if lte and et > lte:
                 continue
+            if pub_gte and (doc.get("published_at") or datetime.min.replace(tzinfo=timezone.utc)) < pub_gte:
+                continue
             if doc.get("importance", 0) < (query or {}).get("importance", {}).get("$gte", 0):
+                continue
+            if "source" in (query or {}) and doc.get("source") != query["source"]:
                 continue
             if "region" in (query or {}) and doc.get("region") != query["region"]:
                 continue
@@ -60,6 +65,9 @@ class _FakeCollection:
 
     def count_documents(self, query):
         return sum(1 for _ in self.find(query))
+
+    def distinct(self, field):
+        return sorted({doc.get(field) for doc in self.docs})
 
     def find_one(self, query=None, sort=None):
         rows = list(self.find(query or {}))
@@ -152,3 +160,66 @@ def test_enqueue_briefs_requires_auth(monkeypatch):
     assert tasks.inserted
     assert tasks.inserted[0]["type"] == "market_events_brief"
     assert tasks.inserted[0].get("user_id") == "u1" or tasks.inserted[0].get("username") == "alice"
+
+
+def test_outcome_audit_report(monkeypatch):
+    now = datetime(2026, 12, 8, 9, 0, tzinfo=timezone.utc)
+    news = _FakeCollection(
+        [
+            {
+                "source": "CNBC",
+                "title": "Fed holds rates",
+                "published_at": now - timedelta(hours=1),
+            },
+            {
+                "source": "BBC",
+                "title": "Older headline",
+                "published_at": now - timedelta(hours=25),
+            },
+        ]
+    )
+    events = _FakeCollection(
+        [
+            {
+                "identity_key": "no-match",
+                "title": "美国CPI",
+                "event_time": now - timedelta(hours=6),
+                "status": "happened",
+                "category": "macro_data",
+                "importance": 4,
+                "outcome_match_status": "no_match",
+                "outcome_attempt_count": 2,
+                "outcome_news": [],
+            },
+            {
+                "identity_key": "matched",
+                "title": "FOMC",
+                "event_time": now - timedelta(hours=3),
+                "status": "happened",
+                "category": "central_bank",
+                "importance": 4,
+                "outcome_match_status": "matched",
+                "outcome_news": [{"title": "美联储维持利率不变"}],
+            },
+            {
+                "identity_key": "upcoming",
+                "title": "未来事件",
+                "event_time": now + timedelta(hours=2),
+                "status": "scheduled",
+                "category": "macro_data",
+                "importance": 3,
+            },
+        ]
+    )
+    monkeypatch.setattr(
+        me, "get_data_db", lambda: {"news_articles": news, "market_events": events}
+    )
+
+    report = me.query_market_event_outcome_audit(days=1, event_window_days=3, sample_limit=5)
+
+    assert report["news_articles"]["total"] == 2
+    assert report["news_articles"]["recent"] == 1
+    assert report["news_articles"]["by_source"]["CNBC"]["recent"] == 1
+    assert report["market_events"]["by_outcome_status"]["matched"] == 1
+    assert report["market_events"]["by_outcome_status"]["no_match"] == 1
+    assert report["market_events"]["matched_samples"][0]["identity_key"] == "matched"

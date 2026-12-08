@@ -4,6 +4,7 @@ Market events calendar API — read scheduled macro/corporate events from quant_
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 import re
 from typing import Any, Dict, List, Optional
@@ -128,6 +129,118 @@ def query_market_events(
         "count": len(events),
         "events": events,
     }
+
+
+def _outcome_sample(doc: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "identity_key": doc.get("identity_key"),
+        "title": doc.get("title"),
+        "event_time": _dt_to_utc_iso(doc.get("event_time")),
+        "category": doc.get("category"),
+        "importance": doc.get("importance"),
+        "metric_code": doc.get("metric_code"),
+        "outcome_match_status": doc.get("outcome_match_status"),
+        "outcome_attempt_count": doc.get("outcome_attempt_count"),
+        "outcome_titles": [
+            item.get("title")
+            for item in (doc.get("outcome_news") or [])[:3]
+            if isinstance(item, dict) and item.get("title")
+        ],
+    }
+
+
+def query_market_event_outcome_audit(
+    *,
+    days: int = 1,
+    event_window_days: int = 3,
+    sample_limit: int = 5,
+) -> Dict[str, Any]:
+    """Read-only coverage audit for event outcome news."""
+    now = datetime.now(timezone.utc)
+    news_cutoff = now - timedelta(days=days)
+    event_cutoff = now - timedelta(days=event_window_days)
+    data_db = get_data_db()
+
+    news_col = data_db["news_articles"]
+    news_total = news_col.count_documents({})
+    news_recent = news_col.count_documents({"published_at": {"$gte": news_cutoff}})
+    sources = sorted(news_col.distinct("source"), key=lambda source: str(source or ""))
+    by_source = {
+        (source or "(empty)"): {
+            "total": news_col.count_documents({"source": source}),
+            "recent": news_col.count_documents(
+                {"source": source, "published_at": {"$gte": news_cutoff}}
+            ),
+        }
+        for source in sources
+    }
+    oldest = news_col.find_one({}, sort=[("published_at", 1)])
+    newest = news_col.find_one({}, sort=[("published_at", -1)])
+
+    events = list(
+        data_db["market_events"]
+        .find({"event_time": {"$gte": event_cutoff}})
+        .sort("event_time", 1)
+        .limit(2000)
+    )
+    by_status = Counter(event.get("status") or "unknown" for event in events)
+    by_category = Counter(event.get("category") or "unknown" for event in events)
+    by_importance = Counter(str(event.get("importance") or "unknown") for event in events)
+    by_outcome_status = Counter(
+        event.get("outcome_match_status") or "untouched" for event in events
+    )
+    past_events = [
+        event for event in events if (event.get("status") or "") == "happened"
+    ]
+    no_match_samples = [
+        _outcome_sample(event)
+        for event in reversed(past_events)
+        if event.get("outcome_match_status") == "no_match"
+    ][:sample_limit]
+    matched_samples = [
+        _outcome_sample(event)
+        for event in reversed(past_events)
+        if event.get("outcome_news")
+    ][:sample_limit]
+
+    return {
+        "generated_at": _dt_to_utc_iso(now),
+        "window": {
+            "news_days": days,
+            "event_days": event_window_days,
+            "news_cutoff": _dt_to_utc_iso(news_cutoff),
+            "event_cutoff": _dt_to_utc_iso(event_cutoff),
+        },
+        "news_articles": {
+            "total": news_total,
+            "recent": news_recent,
+            "oldest_published_at": _dt_to_utc_iso((oldest or {}).get("published_at")),
+            "newest_published_at": _dt_to_utc_iso((newest or {}).get("published_at")),
+            "by_source": by_source,
+        },
+        "market_events": {
+            "total": len(events),
+            "by_status": dict(by_status),
+            "by_category": dict(by_category),
+            "by_importance": dict(by_importance),
+            "by_outcome_status": dict(by_outcome_status),
+            "no_match_samples": no_match_samples,
+            "matched_samples": matched_samples,
+        },
+    }
+
+
+@router.get("/events/outcome-audit")
+async def market_event_outcome_audit(
+    days: int = Query(1, ge=1, le=30),
+    event_window_days: int = Query(3, ge=1, le=14),
+    sample_limit: int = Query(5, ge=1, le=20),
+) -> Dict[str, Any]:
+    return query_market_event_outcome_audit(
+        days=days,
+        event_window_days=event_window_days,
+        sample_limit=sample_limit,
+    )
 
 
 @router.get("/events/status")
