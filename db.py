@@ -324,6 +324,8 @@ def get_data_db():
         "industry_limitup_stats": data_db["industry_limitup_stats"],
         # Cached international headlines for global analysis/data pulse
         "international_news_cache": data_db["international_news_cache"],
+        # Append-only headlines used for post-event matching
+        "news_articles": data_db["news_articles"],
         "market_events": data_db["market_events"],
         # All-market corporate announcements + keyword event tags (data engine)
         "corporate_announcements": data_db["corporate_announcements"],
