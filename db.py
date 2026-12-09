@@ -56,6 +56,7 @@ def get_db_collections() -> Dict[str, Collection]:
         "users": db["users"],
         "login_logs": db["login_logs"],
         "admin_logs": db["admin_logs"],
+        "user_notify_bindings": db["user_notify_bindings"],
         "user_watchlists": db["user_watchlists"],
         "watchlist_strategies": db["watchlist_strategies"],
         "securities_accounts": db["securities_accounts"],

@@ -44,6 +44,7 @@ from routers.auth import router as auth_router
 from routers.user_watchlist import router as user_watchlist_router
 from routers.theme_lag_validation_subscription import router as theme_lag_validation_subscription_router
 from routers.user_config import router as user_config_router
+from routers.user_notify import user_router as user_notify_router, admin_router as user_notify_admin_router
 from routers.stock import router as stock_router
 from routers.stock_workbench import router as stock_workbench_router
 from routers.fund_inventory import router as fund_inventory_router
@@ -201,6 +202,7 @@ app.include_router(auth_router, prefix="/api/auth", tags=["认证"])
 app.include_router(user_watchlist_router, prefix="/api/user", tags=["自选股"])
 app.include_router(theme_lag_validation_subscription_router, prefix="/api/user", tags=["主题补涨验证订阅"])
 app.include_router(user_config_router, prefix="/api/user", tags=["用户配置"])
+app.include_router(user_notify_router, prefix="/api/user", tags=["通知绑定"])
 app.include_router(navigation_user_router, prefix="/api/user", tags=["主导航"])
 app.include_router(stock_router, prefix="/api/stock", tags=["股票"])
 app.include_router(stock_workbench_router, prefix="/api/stock", tags=["股票工作台"])
@@ -209,6 +211,7 @@ app.include_router(fund_copywork_router, prefix="/api", tags=["公募抄作业"]
 app.include_router(market_router, prefix="/api", tags=["市场分析"])
 app.include_router(daily_gold_router, prefix="/api", tags=["每日金股"])
 app.include_router(admin_router, prefix="/api/admin", tags=["管理员"])
+app.include_router(user_notify_admin_router, prefix="/api/admin", tags=["通知绑定（管理）"])
 # Admin 权限相关：权益矩阵
 app.include_router(entitlements_matrix_router, prefix="/api/admin", tags=["权限与导航配置"])
 app.include_router(analysis_router, prefix="/api", tags=["AI分析"])
