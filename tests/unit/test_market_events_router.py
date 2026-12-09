@@ -163,7 +163,9 @@ def test_enqueue_briefs_requires_auth(monkeypatch):
 
 
 def test_outcome_audit_report(monkeypatch):
-    now = datetime(2026, 12, 8, 9, 0, tzinfo=timezone.utc)
+    # Anchor on the real clock: query_market_event_outcome_audit() windows by
+    # datetime.now(), so a hard-coded date turns stale after a day.
+    now = datetime.now(timezone.utc)
     news = _FakeCollection(
         [
             {
