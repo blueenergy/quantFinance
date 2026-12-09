@@ -295,7 +295,6 @@ def get_data_db():
         "hk_stock_info": data_db["hk_stock_info"],
         "us_stock_info": data_db["us_stock_info"],
         "stock_basic": data_db["stock_basic"],
-        "sw_index_member": data_db["sw_index_member"],
         "sw_daily": data_db["sw_daily"],
         "sw_weekly": data_db["sw_weekly"],
         "sw_monthly": data_db["sw_monthly"],

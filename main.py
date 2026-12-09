@@ -63,7 +63,6 @@ from routers.trade_execution import router as trade_execution_router
 from routers.worker_monitor import router as worker_monitor_router
 from routers.notification import router as notification_router
 from routers.trader import router as trader_router
-from routers.worker_data import router as worker_data_router
 from routers.analysis_details import router as analysis_details_router
 from routers.trading_manual import router as trading_manual_router
 from routers.backtest import router as backtest_router
@@ -224,7 +223,6 @@ app.include_router(trader_router, prefix="/api", tags=["交易管理"])
 app.include_router(trade_execution_router, prefix="/api", tags=["交易执行"])
 app.include_router(worker_monitor_router, prefix="/api", tags=["Worker监控"])
 app.include_router(notification_router, prefix="/api", tags=["通知提醒"])
-app.include_router(worker_data_router, prefix="/api", tags=["Worker数据"])
 app.include_router(analysis_details_router, prefix="/api/analysis", tags=["全量分析数据"])
 app.include_router(trading_manual_router, prefix="/api", tags=["交易操作手册"])
 app.include_router(backtest_router, prefix="/api", tags=["回测系统"])
