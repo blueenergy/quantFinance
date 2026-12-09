@@ -1,9 +1,9 @@
-"""Per-user notification bindings (Feishu first).
+"""Per-user notification bindings (Feishu / email).
 
 The binding is the source of truth for outbound notifications: the host-side
-DSH watcher resolves ``username -> open_id`` here and never falls back to the
-owner's account. App credentials stay in deployment config; this collection
-only stores the non-secret recipient binding.
+DSH watcher resolves ``username -> recipient`` here and never falls back to
+the owner's account. App credentials stay in deployment config; this
+collection only stores the non-secret recipient binding.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ user_router = APIRouter()
 admin_router = APIRouter()
 
 BEIJING_TZ = timezone(timedelta(hours=8))
-SUPPORTED_CHANNELS = {"feishu"}
+SUPPORTED_CHANNELS = {"feishu", "email"}
 
 # app_key -> non-secret metadata. Never put app_secret in the database.
 NOTIFY_APPS = {
@@ -34,7 +34,13 @@ NOTIFY_APPS = {
             "name": "量化助手",
             "app_id": "cli_aa672f2ca4615d00",
         }
-    }
+    },
+    "email": {
+        "smtp": {
+            "name": "邮件",
+            "app_id": "",
+        }
+    },
 }
 
 
@@ -62,11 +68,12 @@ APP_REGISTRY = _load_app_registry()
 bindings_collection = get_db_collections()["user_notify_bindings"]
 
 _OPEN_ID_RE = re.compile(r"^ou_[A-Za-z0-9_-]{8,80}$")
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _METHODS = {"manual", "dm", "email"}
 
 
 class NotifyBindingUpsert(BaseModel):
-    app_key: str = "advisor"
+    app_key: Optional[str] = None
     external_id: str
     union_id: Optional[str] = None
     method: Optional[str] = "manual"
@@ -92,6 +99,19 @@ def _mask_open_id(external_id: str) -> str:
     return external_id[:8] + "…" + external_id[-4:]
 
 
+def _mask_email(external_id: str) -> str:
+    local, _, domain = external_id.partition("@")
+    if not domain:
+        return external_id[:2] + "***"
+    return f"{local[:2]}***@{domain}"
+
+
+def _mask_external_id(channel: str, external_id: str) -> str:
+    if channel == "email":
+        return _mask_email(external_id)
+    return _mask_open_id(external_id)
+
+
 def _iso(value):
     if not isinstance(value, datetime):
         return value
@@ -107,7 +127,7 @@ def _serialize(doc: dict, mask: bool) -> dict:
         "channel": doc.get("channel"),
         "app_key": doc.get("app_key"),
         "app_name": app.get("name", doc.get("app_key")),
-        "external_id": _mask_open_id(external_id) if mask else external_id,
+        "external_id": _mask_external_id(doc.get("channel"), external_id) if mask else external_id,
         "union_id": doc.get("union_id"),
         "status": doc.get("status", "active"),
         "method": doc.get("method"),
@@ -180,13 +200,19 @@ def admin_upsert_user_binding(
     request: NotifyBindingUpsert,
     admin_user: dict = Depends(get_current_admin_user),
 ):
-    """Admin onboarding: bind a verified open_id to a quant user."""
+    """Admin onboarding: bind a verified open_id or email to a quant user."""
     if channel not in SUPPORTED_CHANNELS:
         raise HTTPException(status_code=400, detail="Unsupported channel")
-    _app_meta(channel, request.app_key)
+    app_key = (request.app_key or ("advisor" if channel == "feishu" else "smtp")).strip()
+    _app_meta(channel, app_key)
     external_id = (request.external_id or "").strip()
-    if not _OPEN_ID_RE.fullmatch(external_id):
-        raise HTTPException(status_code=400, detail="external_id must be a Feishu open_id (ou_...)")
+    if channel == "feishu":
+        if not _OPEN_ID_RE.fullmatch(external_id):
+            raise HTTPException(status_code=400, detail="external_id must be a Feishu open_id (ou_...)")
+    elif channel == "email":
+        external_id = external_id.lower()
+        if not _EMAIL_RE.fullmatch(external_id):
+            raise HTTPException(status_code=400, detail="external_id must be an email address")
     method = (request.method or "manual").strip().lower()
     if method not in _METHODS:
         raise HTTPException(status_code=400, detail="method must be manual, dm or email")
@@ -198,7 +224,7 @@ def admin_upsert_user_binding(
 
     now = datetime.utcnow()
     bindings_collection.update_one(
-        {"user_id": oid, "channel": channel, "app_key": request.app_key},
+        {"user_id": oid, "channel": channel, "app_key": app_key},
         {
             "$set": {
                 "username": user.get("username"),
@@ -215,13 +241,13 @@ def admin_upsert_user_binding(
             "$setOnInsert": {
                 "user_id": oid,
                 "channel": channel,
-                "app_key": request.app_key,
+                "app_key": app_key,
                 "created_at": now,
             },
         },
         upsert=True,
     )
-    doc = bindings_collection.find_one({"user_id": oid, "channel": channel, "app_key": request.app_key})
+    doc = bindings_collection.find_one({"user_id": oid, "channel": channel, "app_key": app_key})
     return {"success": True, "binding": _serialize(doc, mask=False)}
 
 

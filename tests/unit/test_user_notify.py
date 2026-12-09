@@ -196,3 +196,70 @@ def test_admin_revokes_binding(monkeypatch):
     assert response.status_code == 200
     assert bindings.docs[0]["status"] == "revoked"
     assert bindings.docs[0]["revoked_by"] == "admin:admin"
+
+
+def test_admin_upsert_email_binding(monkeypatch):
+    bindings = FakeBindings()
+    _patch(monkeypatch, bindings, users=[{"_id": USER_ID, "username": "blue_energy"}])
+    client = _client(_user(ADMIN_ID, "shuyolin", True))
+
+    response = client.put(
+        f"/api/admin/users/{USER_ID}/notify-bindings/email",
+        json={"app_key": "smtp", "external_id": "Blue_Energy@163.com"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert len(bindings.docs) == 1
+    assert bindings.docs[0]["channel"] == "email"
+    assert bindings.docs[0]["app_key"] == "smtp"
+    assert bindings.docs[0]["external_id"] == "blue_energy@163.com"
+    assert bindings.docs[0]["status"] == "active"
+
+
+def test_admin_email_binding_defaults_app_key(monkeypatch):
+    bindings = FakeBindings()
+    _patch(monkeypatch, bindings, users=[{"_id": USER_ID, "username": "blue_energy"}])
+
+    response = _client(_user(ADMIN_ID, "shuyolin", True)).put(
+        f"/api/admin/users/{USER_ID}/notify-bindings/email",
+        json={"external_id": "blue_energy@163.com"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert bindings.docs[0]["app_key"] == "smtp"
+
+
+def test_admin_rejects_invalid_email(monkeypatch):
+    bindings = FakeBindings()
+    _patch(monkeypatch, bindings, users=[{"_id": USER_ID, "username": "blue_energy"}])
+
+    response = _client(_user(ADMIN_ID, "admin", True)).put(
+        f"/api/admin/users/{USER_ID}/notify-bindings/email",
+        json={"external_id": "not-an-email"},
+    )
+
+    assert response.status_code == 400
+
+
+def test_user_lists_email_binding_masked(monkeypatch):
+    bindings = FakeBindings(
+        [
+            {
+                "user_id": USER_ID,
+                "username": "blue_energy",
+                "channel": "email",
+                "app_key": "smtp",
+                "external_id": "blue_energy@163.com",
+                "status": "active",
+            }
+        ]
+    )
+    _patch(monkeypatch, bindings)
+
+    response = _client(_user()).get("/api/user/notify-bindings")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["bindings"][0]["channel"] == "email"
+    assert body["bindings"][0]["app_name"] == "邮件"
+    assert body["bindings"][0]["external_id"] == "bl***@163.com"
