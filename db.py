@@ -232,6 +232,10 @@ def get_data_db():
     """Get quant_data database collections (raw external data)."""
     return {
         "hot_stock_raw": data_db["hot_stock_raw"],
+        # Sentiment board (written by quant-data-engine/tools/sentiment_demo.py)
+        "stock_comment_daily": data_db["stock_comment_daily"],
+        "stock_comment_detail_daily": data_db["stock_comment_detail_daily"],
+        "sentiment_docs_raw": data_db["sentiment_docs_raw"],
         # Market data
         "volume_price": data_db["volume_price"],
         "hk_volume_price": data_db["hk_volume_price"],

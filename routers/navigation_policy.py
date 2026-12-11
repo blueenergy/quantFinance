@@ -30,6 +30,7 @@ KNOWN_MAIN_TABS: List[tuple] = [
     ("market-trend", False),
     ("market-intraday", False),
     ("national-team", True),
+    ("sentiment-board", False),
     ("china-macro", False),
     ("us-rates", False),
     ("x-influencer-voices", False),

@@ -28,7 +28,7 @@ def test_catalog_has_expected_counts():
     counts = {}
     for doc in modules.values():
         counts[doc["state"]] = counts.get(doc["state"], 0) + 1
-    assert counts == {"default": 13, "quota": 4, "subscribable": 34, "closed": 6}
+    assert counts == {"default": 13, "quota": 4, "subscribable": 35, "closed": 6}
 
 
 def test_default_and_quota_are_visible_without_entitlements():
@@ -62,7 +62,7 @@ def test_missing_entitlements_field_is_safe():
 def test_catalog_for_user_hides_closed():
     catalog = mr.catalog_for_user({"entitlements": []})
     assert all(item["key"] not in {"chat", "x-influencer-voices", "backtest"} for item in catalog)
-    assert len(catalog) == 51                    # 57 - 6 closed
+    assert len(catalog) == 52                    # 58 - 6 closed
 
 
 # ── 策略闸门 ──────────────────────────────────────────────────────────

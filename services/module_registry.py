@@ -53,6 +53,7 @@ DEFAULT_MODULE_CATALOG = [
     {"key": "market-trend", "title": "🧭 趋势全景", "group": "market", "order": 10, "description": "指数与板块的中短期趋势刻画。", "state": "subscribable", "quota": None},
     {"key": "market-intraday", "title": "⚡ 盘中强弱", "group": "market", "order": 11, "description": "分时强弱对比，观察当日风格与资金方向。", "state": "subscribable", "quota": None},
     {"key": "national-team", "title": "🏛️ 国家队动向", "group": "market", "order": 12, "description": "国家队 ETF 申赎与持仓变化追踪。", "state": "subscribable", "quota": None},
+    {"key": "sentiment-board", "title": "🌡️ 舆情面板", "group": "market", "order": 12, "description": "东财千股千评的聚合关注度、机构参与度与新闻关键词；仅描述，不构成交易信号。", "state": "subscribable", "quota": None},
     {"key": "china-macro", "title": "🇨🇳 中国宏观", "group": "macro", "order": 13, "description": "国内宏观指标与政策要点。", "state": "subscribable", "quota": None},
     {"key": "us-rates", "title": "🇺🇸 美国利率", "group": "macro", "order": 14, "description": "美债收益率与加息预期跟踪。", "state": "subscribable", "quota": None},
     {"key": "x-influencer-voices", "title": "🐦 X大V情报", "group": "market", "order": 15, "description": "X 平台大 V 观点情报（已退役）。", "state": "closed", "quota": None},
