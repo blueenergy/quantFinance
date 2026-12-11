@@ -159,6 +159,25 @@ def test_cancelled_events_are_hidden_by_default(monkeypatch):
     assert resp_all["count"] == 2
 
 
+def test_serialize_event_normalizes_variant_event_times():
+    """variants[] must carry ISO strings so the dashboard renders them like rows."""
+    doc = {
+        "_id": "cluster",
+        "title": "12月一年期贷款市场报价利率(LPR)",
+        "event_time": datetime(2026, 12, 21, 1, 0, tzinfo=timezone.utc),
+        "variants": [
+            {
+                "title": "12月五年期贷款市场报价利率(LPR)",
+                "event_time": datetime(2026, 12, 21, 1, 0),
+                "metrics": {"actual": "3.60"},
+            }
+        ],
+    }
+    out = me._serialize_event(doc)
+    assert out["variants"][0]["event_time"] == "2026-12-21T01:00:00+00:00"
+    assert out["variants"][0]["title"] == "12月五年期贷款市场报价利率(LPR)"
+
+
 def test_serialize_event_marks_naive_mongo_datetime_as_utc():
     """PyMongo returns naive UTC; without +00:00 browsers in CST mis-parse as local."""
     doc = {

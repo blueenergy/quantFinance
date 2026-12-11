@@ -53,6 +53,9 @@ def _serialize_event(doc: Dict[str, Any]) -> Dict[str, Any]:
     brief_post = out.get("llm_brief_post")
     if isinstance(brief_post, dict) and "updated_at" in brief_post:
         brief_post["updated_at"] = _dt_to_utc_iso(brief_post.get("updated_at"))
+    for variant in out.get("variants") or []:
+        if isinstance(variant, dict) and "event_time" in variant:
+            variant["event_time"] = _dt_to_utc_iso(variant.get("event_time"))
     return out
 
 
