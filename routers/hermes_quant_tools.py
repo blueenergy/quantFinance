@@ -16,6 +16,8 @@ internal_router 只挂主 API（llm-config / dsh-quota / dsh-audit）。
   GET  /hermes-tools/market/regime-breadth  — A股广度 + CAPE + 最新解读
   GET  /hermes-tools/market/stats-overview  — 两融 + 指数 PE + ETF 渗透率
   GET  /hermes-tools/metrics/definition     — 指标口径注册表（按规范名/别名）
+  GET  /hermes-tools/data-catalog/search    — 数据资产目录搜索（集合用途/字段/来源）
+  GET  /hermes-tools/data-catalog/entry     — 单个集合的完整目录条目
   GET  /hermes-tools/market/chip-monitor    — 自选+持仓筹码结构
   GET  /hermes-tools/market/sector-concept-tree — 热点题材树
   GET  /hermes-tools/market/events-weekly  — 市场事件日历（未来两周）
@@ -893,6 +895,234 @@ def _metric_definition_payload(name: Optional[str]) -> Dict[str, Any]:
         "matched_by": matched_by,
         "metric": metric,
     }
+
+
+_DATA_CATALOG_SEARCH_FIELDS = (
+    "key",
+    "database",
+    "collection",
+    "title",
+    "description",
+    "used_for",
+    "domain",
+    "layer",
+    "status",
+    "owner",
+    "grain",
+    "retention",
+    "sensitivity",
+    "reviewed",
+)
+
+
+def _data_catalog_summary(entry: Dict[str, Any]) -> Dict[str, Any]:
+    fields = entry.get("fields") or []
+    payload = {
+        field: entry.get(field)
+        for field in _DATA_CATALOG_SEARCH_FIELDS
+    }
+    payload["field_count"] = len(fields) if isinstance(fields, list) else 0
+    return payload
+
+
+def _data_catalog_matches(entry: Dict[str, Any], needle: str) -> bool:
+    fields = entry.get("fields") or []
+    field_names = " ".join(
+        str(field.get("name") or "")
+        for field in fields
+        if isinstance(field, dict)
+    )
+    owner = entry.get("owner") if isinstance(entry.get("owner"), dict) else {}
+    haystack = " ".join(
+        str(part or "")
+        for part in (
+            entry.get("key"),
+            entry.get("title"),
+            entry.get("description"),
+            entry.get("used_for"),
+            entry.get("domain"),
+            entry.get("layer"),
+            entry.get("status"),
+            owner.get("repo"),
+            field_names,
+        )
+    ).lower()
+    return needle.lower() in haystack
+
+
+def _data_catalog_search_payload(
+    *,
+    q: Optional[str] = None,
+    database: Optional[str] = None,
+    status: Optional[str] = None,
+    limit: int = 20,
+    include_admin_only: bool = False,
+) -> Dict[str, Any]:
+    from stock_data_access.collections_catalog import (
+        load_collections_catalog,
+        load_collections_registry,
+    )
+
+    registry = load_collections_registry()
+    entries = load_collections_catalog()
+    if database:
+        entries = [entry for entry in entries if entry.get("database") == database]
+    if status:
+        wanted = {part.strip() for part in str(status).split(",") if part.strip()}
+        entries = [entry for entry in entries if entry.get("status") in wanted]
+    if not include_admin_only:
+        entries = [
+            entry for entry in entries
+            if entry.get("sensitivity") != "admin_only"
+        ]
+    if q:
+        entries = [entry for entry in entries if _data_catalog_matches(entry, str(q))]
+
+    return {
+        "success": True,
+        "registry": {
+            "schema_version": registry.get("schema_version"),
+            "updated": registry.get("updated"),
+        },
+        "total": len(entries),
+        "limit": limit,
+        "items": [_data_catalog_summary(entry) for entry in entries[:limit]],
+    }
+
+
+def _data_catalog_entry_payload(
+    key_or_name: str,
+    *,
+    include_admin_only: bool = False,
+    include_runtime: bool = True,
+) -> Dict[str, Any]:
+    from stock_data_access.collections_catalog import resolve_collection
+    from stock_data_access.metrics_catalog import find_metric
+    from stock_data_access.pipeline_catalog import load_pipeline_catalog
+
+    try:
+        entry = resolve_collection(key_or_name)
+    except KeyError as exc:
+        return {"success": False, "error": str(exc)}
+
+    if entry.get("sensitivity") == "admin_only" and not include_admin_only:
+        return {
+            "success": False,
+            "error": "collection is admin_only; pass include_admin_only=true",
+        }
+
+    producer = entry.get("producer") or {}
+    links = entry.get("links") or {}
+    pipeline_ids = sorted(
+        set(list(producer.get("pipelines") or []) + list(links.get("pipelines") or []))
+    )
+    metric_names = sorted(set(links.get("metrics") or []))
+    pipeline_index = {row["id"]: row for row in load_pipeline_catalog()}
+
+    pipelines = []
+    for pipeline_id in pipeline_ids:
+        row = pipeline_index.get(pipeline_id)
+        if row is None:
+            pipelines.append({"id": pipeline_id, "missing": True})
+        else:
+            pipelines.append(
+                {
+                    "id": pipeline_id,
+                    "label": row.get("label"),
+                    "group": row.get("group"),
+                    "schedule_hint": row.get("schedule_hint"),
+                    "freshness": row.get("freshness"),
+                }
+            )
+
+    metrics = []
+    for name in metric_names:
+        row = find_metric(name)
+        if row is None:
+            metrics.append({"name": name, "missing": True})
+        else:
+            metrics.append(
+                {
+                    "name": row.get("name"),
+                    "display_name": row.get("display_name"),
+                    "category": row.get("category"),
+                    "status": row.get("status"),
+                    "unit": row.get("unit"),
+                    "definition": row.get("definition"),
+                }
+            )
+
+    runtime = None
+    if include_runtime:
+        try:
+            from routers.data_catalog import _latest_snapshot, _snapshot_summary
+
+            runtime = _snapshot_summary(_latest_snapshot(entry["key"]))
+        except Exception:  # noqa: BLE001 - runtime is optional
+            runtime = None
+
+    return {
+        "success": True,
+        "entry": entry,
+        "pipelines": pipelines,
+        "metrics": metrics,
+        "runtime": runtime,
+    }
+
+
+@read_router.get("/data-catalog/search", operation_id="data_catalog_search", tags=[MCP_READ_TAG])
+async def hermes_data_catalog_search(
+    q: Optional[str] = Query(
+        None,
+        description="关键词：集合名/标题/用途/字段名/所有者；缺省返回目录清单",
+    ),
+    database: Optional[str] = Query(
+        None,
+        description="quant_data / quant_realtime / quant_ml",
+    ),
+    status: Optional[str] = Query(
+        None,
+        description="active/frozen/deprecated/experiment/cleanup_candidate/unreviewed，逗号分隔",
+    ),
+    limit: int = Query(20, ge=1, le=100),
+    include_admin_only: bool = Query(False),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """搜索系统数据资产目录：集合用途、来源、消费方、粒度与生命周期。
+
+    何时用：用户问「系统里有哪些数据 / 这个集合是干什么的 / 哪个集合存资金流」，
+    或需要先确认某个任务/页面背后的集合名。
+    何时不用：需要具体行情数值时用对应的 market/stock 工具；本工具只返回元数据。
+    """
+    return _data_catalog_search_payload(
+        q=q,
+        database=database,
+        status=status,
+        limit=limit,
+        include_admin_only=include_admin_only,
+    )
+
+
+@read_router.get("/data-catalog/entry", operation_id="data_catalog_entry", tags=[MCP_READ_TAG])
+async def hermes_data_catalog_entry(
+    key: str = Query(
+        ...,
+        description="完整 key（如 quant_data.volume_price）或唯一集合名",
+    ),
+    include_admin_only: bool = Query(False),
+    include_runtime: bool = Query(True, description="是否附带夜间快照的运行态"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """读取单个数据集合的完整目录条目：字段、口径坑、生产管线、消费方与运行态。
+
+    何时用：需要解释字段含义/单位/PIT 口径，或回答「这个集合能不能删/谁在用」。
+    何时不用：只需要列表时用 data_catalog_search；需要行情数值时用行情工具。
+    """
+    return _data_catalog_entry_payload(
+        key,
+        include_admin_only=include_admin_only,
+        include_runtime=include_runtime,
+    )
 
 
 @read_router.get("/metrics/definition", operation_id="metric_definition", tags=[MCP_READ_TAG])

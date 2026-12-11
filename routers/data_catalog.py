@@ -11,6 +11,7 @@ endpoint already reads it when present and returns ``runtime=None`` otherwise.
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
@@ -18,6 +19,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 
 from auth import get_current_active_user, get_current_admin_user
 from db import client, data_db, ml_db, realtime_db, db as finance_db
+from services.data_catalog_governance import build_cleanup_candidates
 from services.module_registry import require_module
 from stock_data_access.collections_catalog import (
     COLLECTIONS_CATALOG_ENV_VAR,
@@ -41,6 +43,8 @@ CATALOG_DATABASES = {
 }
 SNAPSHOT_COLLECTION = "data_catalog_snapshots"
 EXPERIMENT_EXPIRING_DAYS = 7
+CLEANUP_CACHE_SECONDS = 300
+_cleanup_cache: Dict[str, Any] = {"expires_at": 0.0, "payload": None}
 
 
 def _require_catalog_access(
@@ -285,6 +289,20 @@ def _experiment_rows() -> List[Dict[str, Any]]:
     return out
 
 
+def _cleanup_payload() -> Dict[str, Any]:
+    now = time.time()
+    if (
+        _cleanup_cache.get("payload") is not None
+        and float(_cleanup_cache.get("expires_at") or 0) > now
+    ):
+        return _cleanup_cache["payload"]
+    payload = build_cleanup_candidates(databases=CATALOG_DATABASES)
+    _cleanup_cache.update(
+        {"payload": payload, "expires_at": now + CLEANUP_CACHE_SECONDS}
+    )
+    return payload
+
+
 def _database_summaries() -> List[Dict[str, Any]]:
     registry = load_collections_registry()
     entries = load_collections_catalog()
@@ -452,6 +470,7 @@ def catalog_governance(
         "missing_collections": missing,
         "status_counts": status_counts,
         "review_counts": review_counts,
+        "cleanup_candidates": _cleanup_payload(),
         "experiments": _experiment_rows(),
         "databases": [
             {
