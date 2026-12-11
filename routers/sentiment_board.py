@@ -325,12 +325,14 @@ def query_sentiment_board_narrative(*, date: Optional[str] = None) -> Dict[str, 
 async def get_irm_qa_summary(
     date: Optional[str] = Query(None, description="Trade date YYYYMMDD；默认最新"),
     scope: str = Query("all", description="all / holdings / watchlist"),
+    symbol: Optional[str] = Query(None, description="单只股票代码"),
     limit: int = Query(50, ge=1, le=200),
 ) -> Dict[str, Any]:
-    return query_irm_qa_summary(date=date, scope=scope, limit=limit)
+    return query_irm_qa_summary(date=date, scope=scope, symbol=symbol, limit=limit)
 
 
-def query_irm_qa_summary(*, date: Optional[str] = None, scope: str = "all", limit: int = 50) -> Dict[str, Any]:
+def query_irm_qa_summary(*, date: Optional[str] = None, scope: str = "all",
+                         symbol: Optional[str] = None, limit: int = 50) -> Dict[str, Any]:
     analyzer = get_analyzer_db()
     col = analyzer["irm_qa_analysis"]
 
@@ -345,6 +347,8 @@ def query_irm_qa_summary(*, date: Optional[str] = None, scope: str = "all", limi
         query["in_holdings"] = True
     elif scope == "watchlist":
         query["in_watchlist"] = True
+    if symbol:
+        query["ts_code"] = str(symbol).strip()
 
     docs = list(col.find(query, {"_id": 0}).sort("qa_count", -1).limit(limit))
     if not docs:
