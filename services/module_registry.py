@@ -97,6 +97,7 @@ DEFAULT_MODULE_CATALOG = [
     {"key": "kline-comparison", "title": "📈 走势对比", "group": "stock", "order": 53, "description": "多标的走势叠加对比。", "state": "default", "quota": None},
     {"key": "index-kline", "title": "📊 指数K线", "group": "stock", "order": 54, "description": "主要指数的 K 线与技术指标。", "state": "subscribable", "quota": None},
     {"key": "futures-kline", "title": "📉 期货K线", "group": "stock", "order": 55, "description": "股指期货等期货品种的 K 线。", "state": "subscribable", "quota": None},
+    {"key": "data-catalog", "title": "🗂️ 数据目录", "group": "system", "order": 56, "description": "系统数据资产目录：集合用途、字段、来源、消费方与生命周期。首版仅管理员内测。", "state": "subscribable", "admin_only": True, "quota": None},
 ]
 
 

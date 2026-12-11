@@ -70,6 +70,7 @@ KNOWN_MAIN_TABS: List[tuple] = [
     ("market-insights", False),
     ("securities", False),
     ("user-profile", False),
+    ("data-catalog", False),
     ("chat", False),
     ("kline-comparison", False),
     ("index-kline", False),
