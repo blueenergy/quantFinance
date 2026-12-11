@@ -60,6 +60,9 @@ class _FakeCollection:
             if "status" in (query or {}) and "$in" in query["status"]:
                 if doc.get("status") not in query["status"]["$in"]:
                     continue
+            if "status" in (query or {}) and "$ne" in query["status"]:
+                if doc.get("status") == query["status"]["$ne"]:
+                    continue
             rows.append(doc)
         return _FakeCursor(rows)
 
@@ -114,6 +117,46 @@ def test_list_market_events_filters(monkeypatch):
     resp = me.query_market_events(from_date="20260723", to_date="20260723", min_importance=3)
     assert resp["count"] == 1
     assert resp["events"][0]["title"] == "US CPI"
+
+
+def test_cancelled_events_are_hidden_by_default(monkeypatch):
+    """Retired rows (orphan sweep / manual curation) must not fill the calendar."""
+    now = datetime(2026, 7, 23, 1, 0, tzinfo=timezone.utc)
+    docs = [
+        {
+            "_id": "1",
+            "identity_key": "a",
+            "title": "Live event",
+            "event_time": now,
+            "region": "CN",
+            "category": "macro_data",
+            "importance": 4,
+            "status": "scheduled",
+            "sources": [],
+        },
+        {
+            "_id": "2",
+            "identity_key": "b",
+            "title": "Retired event",
+            "event_time": now,
+            "region": "CN",
+            "category": "macro_data",
+            "importance": 4,
+            "status": "cancelled",
+            "sources": [],
+        },
+    ]
+    fake = _FakeCollection(docs)
+    monkeypatch.setattr(me, "get_data_db", lambda: {"market_events": fake})
+
+    resp = me.query_market_events(from_date="20260723", to_date="20260723", min_importance=3)
+    assert resp["count"] == 1
+    assert resp["events"][0]["title"] == "Live event"
+
+    resp_all = me.query_market_events(
+        from_date="20260723", to_date="20260723", min_importance=3, include_cancelled=True
+    )
+    assert resp_all["count"] == 2
 
 
 def test_serialize_event_marks_naive_mongo_datetime_as_utc():

@@ -79,6 +79,7 @@ async def list_market_events(
     min_importance: int = Query(3, ge=1, le=4),
     category: Optional[str] = Query(None),
     symbol: Optional[str] = Query(None),
+    include_cancelled: bool = Query(False),
     limit: int = Query(500, ge=1, le=2000),
 ) -> Dict[str, Any]:
     return query_market_events(
@@ -88,6 +89,7 @@ async def list_market_events(
         min_importance=min_importance,
         category=category,
         symbol=symbol,
+        include_cancelled=include_cancelled,
         limit=limit,
     )
 
@@ -100,6 +102,7 @@ def query_market_events(
     min_importance: int = 3,
     category: Optional[str] = None,
     symbol: Optional[str] = None,
+    include_cancelled: bool = False,
     limit: int = 500,
 ) -> Dict[str, Any]:
     default_from, default_to = _default_from_to()
@@ -113,6 +116,10 @@ def query_market_events(
         },
         "importance": {"$gte": min_importance},
     }
+    if not include_cancelled:
+        # Retired rows (orphan sweep / manual curation) would otherwise keep
+        # occupying a ★4 slot in the calendar.
+        query["status"] = {"$ne": "cancelled"}
     if region:
         query["region"] = region.upper()
     if category:
