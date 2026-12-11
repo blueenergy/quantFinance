@@ -5,14 +5,16 @@ Manual trading operations API
 """
 
 from fastapi import APIRouter, HTTPException, Depends, Query
+from pydantic import BaseModel, Field
 from typing import Dict, Any, Optional
 from datetime import datetime, timezone
 from bson import ObjectId
 from bson.errors import InvalidId
-from db import get_db_collections
+from db import get_db_collections, get_data_db
 from auth import get_current_active_user
 from services.live_trade_signals import default_valid_until
 from services.trading_readiness import require_trading_ready
+from services.position_quotes import resolve_position_quotes, SHANGHAI_TZ
 from utils.stock_utils import serialize_doc
 from utils.symbol_utils import normalize_symbol
 import time
@@ -21,6 +23,27 @@ import uuid
 router = APIRouter()
 
 _TERMINAL_RETRY_STATUSES = frozenset({"cancelled", "canceled", "partial_cancelled"})
+
+
+class ManualExecutionRequest(BaseModel):
+    """A broker-side fill the user already executed outside the system."""
+
+    securities_account_id: str
+    symbol: str
+    action: str
+    filled_size: int = Field(gt=0, description="成交数量（股）")
+    filled_price: float = Field(gt=0, description="成交价格")
+    fee: float = Field(default=0.0, ge=0, description="佣金/印花税等合计费用")
+    traded_at: Optional[str] = Field(
+        default=None,
+        description="成交时间，ISO 格式（YYYY-MM-DDTHH:MM:SS）；缺省为当前时间",
+    )
+    note: str = ""
+    client_order_id: Optional[str] = Field(
+        default=None,
+        description="幂等键：同一笔重复提交时只记一次",
+    )
+
 _TERMINAL_RETRY_UNSET_FIELDS = {
     "qmt_order_id": "",
     "broker_order_id": "",
@@ -84,6 +107,339 @@ def _load_user_securities_account(
             return account
 
     raise HTTPException(status_code=404, detail="证券账户不存在或无权访问")
+
+
+def _parse_traded_at(value: Optional[str]) -> datetime:
+    """Parse the fill timestamp; a naive value is Shanghai wall-clock time."""
+    if not value:
+        return datetime.now(SHANGHAI_TZ)
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        text = str(value).strip()
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            raise HTTPException(status_code=400, detail="成交时间格式无效，应为 YYYY-MM-DDTHH:MM:SS")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=SHANGHAI_TZ)
+    return parsed.astimezone(SHANGHAI_TZ)
+
+
+def _position_value(pos: Dict[str, Any], quote: Dict[str, Any]) -> float:
+    price = float(quote.get("price") or pos.get("last_price") or 0)
+    quantity = float(pos.get("qty") or 0)
+    if price <= 0 or quantity <= 0:
+        return float(pos.get("market_value") or 0)
+    return price * quantity
+
+
+def _manual_position_query(user_id: str, securities_account_id: str, symbol: str) -> Dict[str, Any]:
+    base_symbol = symbol.split(".", 1)[0]
+    return {
+        "user_id": user_id,
+        "securities_account_id": securities_account_id,
+        "symbol": {"$in": [symbol, base_symbol]},
+    }
+
+
+def _apply_manual_fill_to_positions(
+    positions_coll,
+    *,
+    user_id: str,
+    securities_account_id: str,
+    symbol: str,
+    account: Dict[str, Any],
+    action: str,
+    filled_size: int,
+    filled_price: float,
+) -> Optional[Dict[str, Any]]:
+    """Adjust one position row; returns the resulting doc (None when flat)."""
+    query = _manual_position_query(user_id, securities_account_id, symbol)
+    pos = positions_coll.find_one(query)
+    today = datetime.now(SHANGHAI_TZ).strftime("%Y%m%d")
+    updated_ts = time.time()
+
+    if action == "buy":
+        old_qty = float((pos or {}).get("qty") or 0)
+        old_cost = float((pos or {}).get("avg_price") or (pos or {}).get("cost_price") or 0)
+        new_qty = old_qty + filled_size
+        new_cost = (old_cost * old_qty + filled_price * filled_size) / new_qty
+        if pos:
+            positions_coll.update_one(
+                {"_id": pos["_id"]},
+                {
+                    "$set": {
+                        "qty": new_qty,
+                        "avg_price": new_cost,
+                        "can_use_volume": new_qty,
+                        "updated_at": updated_ts,
+                        "manual_updated_at": updated_ts,
+                        "as_of_date": today,
+                        "source": pos.get("source") or "manual",
+                    }
+                },
+            )
+            return {**pos, "qty": new_qty, "avg_price": new_cost, "updated_at": updated_ts}
+        row = {
+            "user_id": user_id,
+            "securities_account_id": securities_account_id,
+            "account_id": account.get("account_id"),
+            "broker": account.get("broker"),
+            "symbol": symbol,
+            "qty": new_qty,
+            "avg_price": filled_price,
+            "can_use_volume": new_qty,
+            "frozen_volume": 0,
+            "last_price": filled_price,
+            "market_value": round(filled_price * new_qty, 2),
+            "source": "manual",
+            "as_of_date": today,
+            "updated_at": updated_ts,
+            "manual_updated_at": updated_ts,
+        }
+        result = positions_coll.insert_one(row)
+        row["_id"] = result.inserted_id
+        return row
+
+    if not pos:
+        raise HTTPException(status_code=400, detail="该账户没有这只股票的持仓，无法登记卖出")
+    old_qty = float(pos.get("qty") or 0)
+    if old_qty < filled_size:
+        raise HTTPException(
+            status_code=400,
+            detail=f"卖出数量 {filled_size} 超过持仓 {old_qty:.0f} 股",
+        )
+    new_qty = old_qty - filled_size
+    if new_qty <= 0:
+        positions_coll.delete_one({"_id": pos["_id"]})
+        return None
+    can_use = float(pos.get("can_use_volume") or 0)
+    positions_coll.update_one(
+        {"_id": pos["_id"]},
+        {
+            "$set": {
+                "qty": new_qty,
+                "can_use_volume": min(can_use, new_qty),
+                "updated_at": updated_ts,
+                "manual_updated_at": updated_ts,
+                "as_of_date": today,
+                "source": pos.get("source") or "manual",
+            }
+        },
+    )
+    return {**pos, "qty": new_qty, "updated_at": updated_ts}
+
+
+@router.post("/trade-executions/manual-entry", summary="登记一笔已成交的手工交易")
+def create_manual_execution(
+    payload: ManualExecutionRequest,
+    current_user: dict = Depends(get_current_active_user),
+):
+    """Record a fill that already happened at the broker.
+
+    The endpoint never places an order. It writes ``finance.trade_executions``
+    (the ledger behind the workbench's 明细 and 交易记录), adjusts the manual
+    book's ``trader_positions`` and recomputes the account cash / market value
+    from the latest quotes. Accounts synced by QMT are overwritten by the next
+    broker sync, but the execution record remains.
+    """
+    collections = get_db_collections()
+    data_collections = get_data_db()
+    user_id = str(current_user["id"])
+    account = _load_user_securities_account(
+        collections["securities_accounts"],
+        user_id=user_id,
+        securities_account_id=str(payload.securities_account_id or "").strip(),
+    )
+    securities_account_id = str(account["_id"])
+
+    action = str(payload.action or "").strip().lower()
+    if action not in {"buy", "sell"}:
+        raise HTTPException(status_code=400, detail="操作类型必须是 'buy' 或 'sell'")
+
+    symbol = normalize_symbol(str(payload.symbol or "").strip())
+    if not symbol:
+        raise HTTPException(status_code=400, detail="股票代码不能为空")
+    size = int(payload.filled_size)
+    price = float(payload.filled_price)
+    fee = float(payload.fee or 0)
+    amount = round(size * price, 2)
+    traded_at = _parse_traded_at(payload.traded_at)
+    traded_ts = traded_at.timestamp()
+    # Quotes are resolved against the current session, not the backdated
+    # trade date: the book's market value is today's, not the fill day's.
+    today_key = datetime.now(SHANGHAI_TZ).strftime("%Y%m%d")
+
+    executions = collections["trade_executions"]
+    positions_coll = collections["trader_positions"]
+    accounts_coll = collections["trader_accounts"]
+
+    client_order_id = str(payload.client_order_id or "").strip() or None
+    if client_order_id:
+        existing = executions.find_one({"user_id": user_id, "client_order_id": client_order_id})
+        if existing:
+            return {
+                "success": True,
+                "already_recorded": True,
+                "message": "该笔成交已登记过",
+                "order_id": existing.get("order_id"),
+                "execution": serialize_doc(existing),
+            }
+
+    account_doc = accounts_coll.find_one(
+        {"user_id": user_id, "securities_account_id": securities_account_id}
+    )
+    cash_delta = (-amount - fee) if action == "buy" else (amount - fee)
+    if action == "buy" and account_doc is not None:
+        snapshot_cash = float(account_doc.get("cash") or 0)
+        if snapshot_cash + cash_delta < -0.01:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"按最近快照可用资金 {snapshot_cash:.2f} 元不足以支付 "
+                    f"{amount + fee:.2f} 元；请先记录出入金或核对现金"
+                ),
+            )
+
+    # Validate the sell quantity before leaving an execution row behind.
+    if action == "sell":
+        pos = positions_coll.find_one(
+            _manual_position_query(user_id, securities_account_id, symbol)
+        )
+        if not pos:
+            raise HTTPException(status_code=400, detail="该账户没有这只股票的持仓，无法登记卖出")
+        if float(pos.get("qty") or 0) < size:
+            raise HTTPException(
+                status_code=400,
+                detail=f"卖出数量 {size} 超过持仓 {float(pos.get('qty') or 0):.0f} 股",
+            )
+
+    order_id = client_order_id or f"manual-entry-{int(traded_ts)}-{uuid.uuid4().hex[:8]}"
+    now_text = datetime.now(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    execution_doc = {
+        "order_id": order_id,
+        "client_order_id": client_order_id,
+        "symbol": symbol,
+        "action": action,
+        "side": "BUY" if action == "buy" else "SELL",
+        "size": size,
+        "target_price": price,
+        "filled_price": price,
+        "filled_size": size,
+        "filled_qty": size,
+        "amount": amount,
+        "commission": fee,
+        "total_fee": fee,
+        "status": "filled",
+        "timestamp": traded_ts,
+        "date": traded_at.strftime("%Y-%m-%d"),
+        "datetime": traded_at.strftime("%Y-%m-%d %H:%M:%S"),
+        "securities_account_id": securities_account_id,
+        "account_id": account.get("account_id"),
+        "broker": account.get("broker"),
+        "user_id": user_id,
+        "mode": "manual",
+        "strategy": "manual",
+        "source": "manual_entry",
+        "note": str(payload.note or ""),
+        "ingested_at": time.time(),
+        "ingest_source": "manual_entry",
+        "raw_status": "manual_entry",
+        "created_at": now_text,
+        "updated_at": now_text,
+        "position_applied": False,
+        "account_applied": False,
+    }
+    executions.insert_one(execution_doc)
+
+    updated_position = _apply_manual_fill_to_positions(
+        positions_coll,
+        user_id=user_id,
+        securities_account_id=securities_account_id,
+        symbol=symbol,
+        account=account,
+        action=action,
+        filled_size=size,
+        filled_price=price,
+    )
+    executions.update_one(
+        {"order_id": order_id, "user_id": user_id},
+        {"$set": {"position_applied": True, "updated_at": now_text}},
+    )
+
+    # Refresh the traded row's price/market value, then revalue the whole book.
+    positions = list(
+        positions_coll.find(
+            {"user_id": user_id, "securities_account_id": securities_account_id}
+        )
+    )
+    quotes = resolve_position_quotes(data_collections, positions, today=today_key)
+    for row in positions:
+        quote = quotes.get(str(row.get("symbol") or "")) or {}
+        quote_price = float(quote.get("price") or 0)
+        if quote_price <= 0:
+            continue
+        market_value = round(quote_price * float(row.get("qty") or 0), 2)
+        positions_coll.update_one(
+            {"_id": row["_id"]},
+            {"$set": {"last_price": quote_price, "market_value": market_value}},
+        )
+        row["last_price"] = quote_price
+        row["market_value"] = market_value
+
+    account_result = None
+    if account_doc is not None:
+        cash = round(float(account_doc.get("cash") or 0) + cash_delta, 2)
+        available = round(
+            float(account_doc.get("available_cash") or account_doc.get("cash") or 0)
+            + cash_delta,
+            2,
+        )
+        market_value = round(sum(_position_value(row, quotes.get(str(row.get("symbol") or "")) or {}) for row in positions), 2)
+        total_asset = round(cash + market_value, 2)
+        accounts_coll.update_one(
+            {"_id": account_doc["_id"]},
+            {
+                "$set": {
+                    "cash": cash,
+                    "available_cash": available,
+                    "buying_power": available,
+                    "market_value": market_value,
+                    "total_asset": total_asset,
+                    "cash_known": True,
+                    "manual_updated_at": time.time(),
+                    "updated_at": time.time(),
+                }
+            },
+        )
+        account_result = {
+            "cash": cash,
+            "available_cash": available,
+            "market_value": market_value,
+            "total_asset": total_asset,
+        }
+    executions.update_one(
+        {"order_id": order_id, "user_id": user_id},
+        {"$set": {"account_applied": bool(account_result)}},
+    )
+
+    execution_doc.update(
+        {
+            "position_applied": True,
+            "account_applied": bool(account_result),
+            "updated_at": now_text,
+        }
+    )
+    return {
+        "success": True,
+        "message": "手工成交已登记",
+        "order_id": order_id,
+        "execution": serialize_doc(execution_doc),
+        "position": serialize_doc(updated_position) if updated_position else None,
+        "account": account_result,
+    }
+
 
 
 @router.post("/trade-signals/manual-retry/{order_id}", summary="手动重试失败的交易信号")

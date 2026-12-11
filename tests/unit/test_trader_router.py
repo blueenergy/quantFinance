@@ -137,6 +137,9 @@ class FakeCollection:
                     # Check if doc value is IN the $in list
                     if doc[key] not in value["$in"]:
                         return False
+                elif "$lt" in value:
+                    if not str(doc[key]) < str(value["$lt"]):
+                        return False
                 else:
                     return False
             else:
@@ -887,6 +890,138 @@ class TestMultiAccountScoping:
         )
         assert response.status_code == 200
         assert response.json()["data"]["account_id"] == "62129066"
+
+
+@pytest.mark.unit
+def test_positions_use_market_quote_for_manual_book(monkeypatch):
+    from services.live_equity import SHANGHAI_TZ
+    from datetime import datetime
+
+    today = datetime.now(SHANGHAI_TZ).strftime("%Y%m%d")
+    positions_coll = FakeCollection(
+        [
+            {
+                "_id": ObjectId(),
+                "user_id": "user_123",
+                "securities_account_id": "sec-manual",
+                "symbol": "000951.SZ",
+                "qty": 5000,
+                "avg_price": 20.84,
+                "last_price": 18.79,
+                "market_value": 93950.0,
+                "synced_at": 1794415067.0,
+                "source": "manual",
+            }
+        ]
+    )
+    data = {
+        "stock_info": FakeCollection([]),
+        "volume_price_realtime_latest": FakeCollection(
+            [
+                {
+                    "symbol": "000951.SZ",
+                    "close": 19.07,
+                    "pre_close": 18.91,
+                    "trade_date": today,
+                    "snapshot_time": today + "1129",
+                }
+            ]
+        ),
+    }
+    monkeypatch.setattr(
+        trader, "get_db_collections", lambda: {"trader_positions": positions_coll}
+    )
+    monkeypatch.setattr(trader, "get_data_db", lambda: data)
+    app.dependency_overrides[get_current_active_user] = lambda: {"id": "user_123"}
+    try:
+        response = TestClient(app).get(
+            "/api/trader/positions",
+            params={"securities_account_id": "sec-manual"},
+        )
+        row = response.json()["data"][0]
+        assert row["current_price"] == 19.07
+        assert row["snapshot_price"] == 18.79
+        assert row["price_source"] == "realtime"
+        assert row["price_is_stale"] is False
+        assert row["daily_pnl_ratio"] == 0.85
+        assert row["market_value"] == 95350.0
+        assert row["unrealized_pnl"] == -8850.0
+    finally:
+        app.dependency_overrides = {}
+
+
+@pytest.mark.unit
+def test_manual_account_overview_is_revalued_with_market_quote(monkeypatch):
+    from services.live_equity import SHANGHAI_TZ
+    from datetime import datetime
+
+    today = datetime.now(SHANGHAI_TZ).strftime("%Y%m%d")
+    accounts_coll = FakeCollection(
+        [
+            {
+                "_id": ObjectId(),
+                "user_id": "user_123",
+                "securities_account_id": "sec-manual",
+                "account_id": "A123",
+                "broker": "BrokerA",
+                "source": "manual",
+                "cash": 61620.0,
+                "available_cash": 61620.0,
+                "market_value": 838163.0,
+                "total_asset": 899783.0,
+                "synced_at": 1794415067.0,
+            }
+        ]
+    )
+    positions_coll = FakeCollection(
+        [
+            {
+                "_id": ObjectId(),
+                "user_id": "user_123",
+                "securities_account_id": "sec-manual",
+                "symbol": "000951.SZ",
+                "qty": 5000,
+                "avg_price": 20.84,
+                "last_price": 18.79,
+                "market_value": 93950.0,
+                "synced_at": 1794415067.0,
+                "source": "manual",
+            }
+        ]
+    )
+    data = {
+        "volume_price_realtime_latest": FakeCollection(
+            [
+                {
+                    "symbol": "000951.SZ",
+                    "close": 19.07,
+                    "pre_close": 18.91,
+                    "trade_date": today,
+                    "snapshot_time": today + "1129",
+                }
+            ]
+        )
+    }
+    monkeypatch.setattr(
+        trader,
+        "get_db_collections",
+        lambda: {"trader_accounts": accounts_coll, "trader_positions": positions_coll},
+    )
+    monkeypatch.setattr(trader, "get_data_db", lambda: data)
+    app.dependency_overrides[get_current_active_user] = lambda: {"id": "user_123"}
+    try:
+        response = TestClient(app).get(
+            "/api/trader/account",
+            params={"securities_account_id": "sec-manual"},
+        )
+        payload = response.json()["data"]
+        assert payload["valuation_source"] == "market_quote"
+        assert payload["market_value"] == 95350.0
+        assert payload["total_assets"] == 156970.0
+        assert payload["daily_pnl"] == 800.0
+        assert payload["snapshot_market_value"] == 838163.0
+    finally:
+        app.dependency_overrides = {}
 
 
 @pytest.mark.unit

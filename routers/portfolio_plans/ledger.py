@@ -38,7 +38,9 @@ _INFLIGHT_SIGNAL_STATUSES = frozenset(
 # Execution sources that are manual by construction: a discretionary broker-side
 # fill recorded after the fact, or an in-app chase order. A record carrying one
 # of these never makes the strategy the owner of the shares.
-_MANUAL_EXECUTION_SOURCES = frozenset({"external_manual_record", "chase_manual"})
+_MANUAL_EXECUTION_SOURCES = frozenset(
+    {"external_manual_record", "chase_manual", "manual_entry"}
+)
 
 # Terminal statuses that prove no shares changed hands. Legacy broker rows (e.g.
 # a supervisor strategy's rejected single-stream order) must not donate their

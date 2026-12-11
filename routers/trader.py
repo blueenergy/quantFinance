@@ -32,6 +32,11 @@ from services.live_equity import (
 from services.trade_latency_metrics import build_trade_latency_rollup
 from services.trader_execution_upload import upsert_trader_execution
 from services.portfolio_live_snapshot import rebuild_live_snapshot_for_plan_guarded
+from services.position_quotes import (
+    SNAPSHOT_FRESH_SECONDS,
+    previous_daily_close,
+    resolve_position_quotes,
+)
 from services import trader_signal_reprice as signal_reprice
 
 router = APIRouter()
@@ -853,44 +858,30 @@ def _require_cash_flow_account(collections, user_id: str, securities_account_id:
     return str(sec_id)
 
 
-def _load_previous_close(data_collections, symbol: str, today_key: str) -> Optional[float]:
-    """Return the previous trading-day close for one symbol.
+def _positive_float(value: Any) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return number if number > 0 else 0.0
 
-    If today's daily row already landed, the row before it is the previous
-    close; otherwise the latest row is yesterday's close. Missing collections
-    or prices yield ``None`` so the UI can render ``—`` instead of a fake 0%.
+
+def _position_market_snapshot(
+    data_collections,
+    positions: List[Dict[str, Any]],
+    today_key: str,
+) -> Dict[str, Dict[str, Any]]:
+    """Resolve one display quote per position symbol."""
+    return resolve_position_quotes(data_collections, positions, today=today_key)
+
+
+def _load_previous_close(data_collections, symbol: str, today_key: str) -> Optional[float]:
+    """Return the latest daily close strictly before ``today_key``.
+
+    Kept as a thin wrapper for callers/tests that only need yesterday's close
+    without resolving a full position quote.
     """
-    base_symbol = symbol.split(".", 1)[0]
-    for collection_name, key in (
-        ("volume_price", "symbol"),
-        ("etf_daily", "ts_code"),
-        ("hk_volume_price", "symbol"),
-        ("us_volume_price", "symbol"),
-    ):
-        collection = data_collections.get(collection_name)
-        if collection is None:
-            continue
-        rows = list(collection.find({key: {"$in": [symbol, base_symbol]}}))
-        rows = [
-            row for row in rows
-            if str(row.get("trade_date") or "") <= today_key
-        ]
-        if not rows:
-            continue
-        rows.sort(key=lambda row: str(row.get("trade_date") or ""), reverse=True)
-        if str(rows[0].get("trade_date") or "") == today_key:
-            if len(rows) < 2:
-                continue
-            previous = rows[1]
-        else:
-            previous = rows[0]
-        try:
-            close = float(previous.get("close") or 0)
-        except (TypeError, ValueError):
-            continue
-        if close > 0:
-            return close
-    return None
+    return previous_daily_close(data_collections, symbol, today_key)
 
 
 @router.get("/trader/positions", summary="Get current positions")
@@ -960,15 +951,53 @@ def get_positions(
             # Transform field names to match frontend expectations and add stock names
             transformed_positions = []
             today_key = datetime.now(SHANGHAI_TZ).strftime("%Y%m%d")
+            quotes = _position_market_snapshot(data_collections, positions, today_key)
             for pos in positions:
                 symbol = pos.get("symbol", "")
-                current_price = float(pos.get("last_price") or 0)
-                prev_close = _load_previous_close(data_collections, symbol, today_key)
+                quote = quotes.get(symbol) or {}
+                snapshot_price = float(pos.get("last_price") or 0)
+                quote_price = _positive_float(quote.get("price"))
+                current_price = quote_price or snapshot_price
+                price_source = str(quote.get("source") or "snapshot")
+                price_is_stale = bool(quote.get("is_stale", True))
+                prev_close = quote.get("pre_close")
                 daily_pnl_ratio = (
-                    round((current_price - prev_close) / prev_close * 100, 2)
-                    if prev_close and current_price > 0
+                    round((current_price - float(prev_close)) / float(prev_close) * 100, 2)
+                    if prev_close
+                    and not price_is_stale
+                    and current_price > 0
                     else None
                 )
+
+                quantity = float(pos.get("qty") or 0)
+                cost_price = float(pos.get("avg_price") or 0.0)
+                if price_source == "qmt":
+                    market_value = pos.get("market_value", 0.0)
+                else:
+                    market_value = (
+                        round(current_price * quantity, 2)
+                        if current_price > 0
+                        else pos.get("market_value", 0.0)
+                    )
+                cost_total = cost_price * quantity
+                if price_source == "qmt":
+                    unrealized_pnl = (
+                        pos.get("unrealized_pnl")
+                        if pos.get("unrealized_pnl") is not None
+                        else (market_value - cost_total)
+                    )
+                    unrealized_pnl_pct = (
+                        pos.get("unrealized_pnl_pct")
+                        if pos.get("unrealized_pnl_pct") is not None
+                        else (unrealized_pnl / cost_total * 100 if cost_total else 0)
+                    )
+                elif cost_total and current_price > 0:
+                    unrealized_pnl = market_value - cost_total
+                    unrealized_pnl_pct = unrealized_pnl / cost_total * 100
+                else:
+                    unrealized_pnl = None
+                    unrealized_pnl_pct = None
+
                 transformed_pos = {
                     "symbol": symbol,
                     "stock_name": (
@@ -979,11 +1008,17 @@ def get_positions(
                     "quantity": pos.get("qty", 0),  # Map 'qty' to 'quantity'
                     "available_qty": pos.get("can_use_volume", 0),  # Map 'can_use_volume' to 'available_qty'
                     "frozen_qty": pos.get("frozen_volume", 0),  # Map 'frozen_volume' to 'frozen_qty'
-                    "cost_price": pos.get("avg_price", 0.0),  # Map 'avg_price' to 'cost_price'
-                    "current_price": current_price,  # Map 'last_price' to 'current_price'
+                    "cost_price": cost_price,  # Map 'avg_price' to 'cost_price'
+                    "current_price": current_price,
+                    "price_source": price_source,
+                    "price_as_of": quote.get("as_of"),
+                    "price_is_stale": price_is_stale,
+                    "snapshot_price": snapshot_price,
+                    "snapshot_synced_at": pos.get("synced_at"),
                     "prev_close": prev_close,
                     "daily_pnl_ratio": daily_pnl_ratio,
-                    "market_value": pos.get("market_value", 0.0),
+                    "market_value": market_value,
+                    "snapshot_market_value": pos.get("market_value", 0.0),
                     "on_road_volume": pos.get("on_road_volume", 0),
                     "timestamp": pos.get("timestamp"),
                     "updated_at": pos.get("updated_at"),
@@ -992,12 +1027,11 @@ def get_positions(
                     "securities_account_id": pos.get("securities_account_id"),
                     "user_id": pos.get("user_id"),
                     "synced_at": pos.get("synced_at"),
-                    # Calculate profit/loss fields
-                    "unrealized_pnl": pos.get("unrealized_pnl") if pos.get("unrealized_pnl") is not None else (pos.get("market_value", 0) - (pos.get("avg_price", 0) * pos.get("qty", 0))),
-                    "unrealized_pnl_pct": pos.get("unrealized_pnl_pct") if pos.get("unrealized_pnl_pct") is not None else ((pos.get("market_value", 0) - (pos.get("avg_price", 0) * pos.get("qty", 0))) / (pos.get("avg_price", 0) * pos.get("qty", 0)) * 100 if (pos.get("avg_price", 0) * pos.get("qty", 0)) != 0 else 0)
+                    "unrealized_pnl": unrealized_pnl,
+                    "unrealized_pnl_pct": unrealized_pnl_pct,
                 }
                 transformed_positions.append(transformed_pos)
-            
+
             positions = transformed_positions
         
         return {
@@ -1064,6 +1098,70 @@ def cleanup_positions(
         raise HTTPException(status_code=500, detail=f"Failed to cleanup positions: {str(e)}")
 
 
+def _revalue_stale_account(
+    account: Dict[str, Any],
+    positions: List[Dict[str, Any]],
+    quotes: Dict[str, Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Mark-to-market a stale account snapshot with the latest quotes.
+
+    A book whose broker/QMT sync has stopped keeps the cash and holdings from
+    the last sync day, so its ``market_value`` / ``total_asset`` freeze too.
+    Revaluing the holdings keeps the overview cards consistent with the
+    refreshed position table; the original snapshot stays on the response.
+    """
+    cash = float(account.get("cash") or 0)
+    market_value = 0.0
+    previous_market_value = 0.0
+    all_today = True
+    quote_stamps: List[str] = []
+    for pos in positions:
+        quantity = float(pos.get("qty") or 0)
+        if quantity <= 0:
+            continue
+        quote = quotes.get(str(pos.get("symbol") or "")) or {}
+        price = _positive_float(quote.get("price")) or float(pos.get("last_price") or 0)
+        if price <= 0:
+            # No usable quote: keep the stored snapshot value instead of
+            # dropping the holding from the account total.
+            market_value += float(pos.get("market_value") or 0)
+            all_today = False
+            continue
+        market_value += price * quantity
+        stamp = str(quote.get("as_of") or "")
+        if stamp:
+            quote_stamps.append(stamp)
+        if quote.get("is_stale", True) or not quote.get("pre_close"):
+            all_today = False
+        else:
+            previous_market_value += float(quote["pre_close"]) * quantity
+
+    market_value = round(market_value, 2)
+    total_assets = round(cash + market_value, 2)
+    daily_pnl = (
+        round(market_value - previous_market_value, 2)
+        if all_today and previous_market_value > 0
+        else None
+    )
+    previous_total = total_assets - daily_pnl if daily_pnl is not None else None
+    daily_pnl_ratio = (
+        round(daily_pnl / previous_total * 100, 2)
+        if daily_pnl is not None and previous_total
+        else None
+    )
+    return {
+        "total_assets": total_assets,
+        "market_value": market_value,
+        "daily_pnl": daily_pnl,
+        "daily_pnl_ratio": daily_pnl_ratio,
+        "valuation_source": "market_quote",
+        "quote_as_of": max(quote_stamps, default=""),
+        "snapshot_market_value": account.get("market_value", 0),
+        "snapshot_total_asset": account.get("total_asset", 0),
+        "snapshot_synced_at": account.get("synced_at"),
+    }
+
+
 @router.get("/trader/account", summary="Get account information")
 def get_account(
     securities_account_id: Optional[str] = Query(None, description="Filter by securities account ID"),
@@ -1087,13 +1185,13 @@ def get_account(
             query,
             sort=[("synced_at", -1)]
         )
-        
+
         if not account:
             return {
                 "success": True,
                 "data": None
             }
-        
+
         # Transform field names to match frontend expectations
         transformed_account = {
             "total_assets": account.get("total_asset", 0),  # Map 'total_asset' to 'total_assets'
@@ -1107,11 +1205,32 @@ def get_account(
             "account_type": account.get("account_type"),
             "account_id": account.get("account_id"),
             "broker": account.get("broker"),
+            "source": account.get("source"),
             "user_id": account.get("user_id"),
             "securities_account_id": account.get("securities_account_id"),
             "synced_at": account.get("synced_at")
         }
-        
+
+        if sec_id:
+            synced_at = float(account.get("synced_at") or 0)
+            snapshot_is_stale = (
+                synced_at <= 0 or time.time() - synced_at > SNAPSHOT_FRESH_SECONDS
+            )
+        else:
+            snapshot_is_stale = False
+        if sec_id and snapshot_is_stale:
+            data_collections = get_data_db()
+            positions = list(
+                collections["trader_positions"].find(
+                    {"user_id": user_id, "securities_account_id": str(sec_id)}
+                )
+            )
+            today_key = datetime.now(SHANGHAI_TZ).strftime("%Y%m%d")
+            quotes = _position_market_snapshot(data_collections, positions, today_key)
+            transformed_account.update(
+                _revalue_stale_account(account, positions, quotes)
+            )
+
         return {
             "success": True,
             "data": transformed_account
