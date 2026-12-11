@@ -982,6 +982,28 @@ def live_plan_auto_publish_task():
         _release_scheduler_job_lock(job_id)
 
 
+def data_catalog_snapshot_task():
+    """Refresh the Data Catalog display snapshot (02:30, outside trading hours)."""
+    from services.data_catalog_snapshot import run_snapshot
+
+    job_id = "data_catalog_snapshot"
+    if not _acquire_scheduler_job_lock(job_id, ttl_seconds=900):
+        return
+    try:
+        result = run_snapshot()
+        log.info(
+            "[DataCatalog] snapshot: total=%s ok=%s warn=%s error=%s",
+            result.get("total"),
+            result.get("ok"),
+            result.get("warn"),
+            result.get("error"),
+        )
+    except Exception as exc:  # noqa: BLE001 - never kill the scheduler thread
+        log.error("[DataCatalog] snapshot failed: %s", exc, exc_info=True)
+    finally:
+        _release_scheduler_job_lock(job_id)
+
+
 # Map of configurable tasks to logic（启用/停用请用 Admin 与 DB 中的 is_active，勿在此注释注册项）
 TASK_MAP = {
     'market_analysis_1000': generate_market_analysis_task,
@@ -1013,6 +1035,7 @@ TASK_MAP = {
     'national_team_alert': national_team_alert_task,
     'market_stress_alert': market_stress_alert_task,
     'live_plan_auto_publish': live_plan_auto_publish_task,
+    'data_catalog_snapshot': data_catalog_snapshot_task,
 }
 
 # Default trigger configurations
@@ -1205,6 +1228,13 @@ DEFAULT_SCHEDULES = {
         'hour': '9-15',
         'minute': '*',
         'day_of_week': 'mon-fri',
+        'is_active': True,
+    },
+    'data_catalog_snapshot': {
+        'name': "数据目录夜间快照 (02:30)",
+        'type': "cron",
+        'hour': 2,
+        'minute': 30,
         'is_active': True,
     },
 }

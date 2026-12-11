@@ -1,10 +1,17 @@
 """Unit tests for the read-only Data Catalog router (P0)."""
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import routers.data_catalog as data_catalog
 from auth import get_current_active_user
+
+
+@pytest.fixture(autouse=True)
+def _no_mongo(monkeypatch):
+    monkeypatch.setattr(data_catalog, "_latest_snapshot", lambda key: None)
+    monkeypatch.setattr(data_catalog, "_latest_snapshots", lambda keys: {})
 
 
 def _client(user):
@@ -32,8 +39,28 @@ def test_admin_can_list_and_filter(monkeypatch):
     assert any(item["key"] == "quant_data.volume_price" for item in body["items"])
 
 
+def test_list_attaches_runtime_summary(monkeypatch):
+    monkeypatch.setattr(
+        data_catalog,
+        "_latest_snapshots",
+        lambda keys: {
+            "quant_data.volume_price": {
+                "captured_at": "2026-12-11T18:30:00Z",
+                "doc_count": 123,
+                "data_size_bytes": 456,
+                "latest_date": "20261211",
+                "drift_status": "ok",
+            }
+        },
+    )
+    client = _client(_admin())
+    body = client.get("/api/data-catalog", params={"q": "volume_price"}).json()
+    item = next(row for row in body["items"] if row["key"] == "quant_data.volume_price")
+    assert item["runtime"]["doc_count"] == 123
+    assert body["meta"]["runtime_available"] is True
+
+
 def test_detail_resolves_catalog_entry_and_pipelines(monkeypatch):
-    monkeypatch.setattr(data_catalog, "_latest_snapshot", lambda key: None)
     client = _client(_admin())
 
     body = client.get("/api/data-catalog/quant_data/volume_price").json()

@@ -14,7 +14,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 
 from auth import get_current_active_user, get_current_admin_user
 from db import client, data_db, ml_db, realtime_db, db as finance_db
@@ -206,6 +206,49 @@ def _latest_snapshot(key: str) -> Optional[Dict[str, Any]]:
     return doc
 
 
+def _latest_snapshots(keys: List[str]) -> Dict[str, Dict[str, Any]]:
+    """Return the newest snapshot per key in one aggregation."""
+    if not keys:
+        return {}
+    try:
+        rows = list(
+            finance_db[SNAPSHOT_COLLECTION].aggregate(
+                [
+                    {"$match": {"key": {"$in": list(keys)}}},
+                    {"$sort": {"captured_at": -1}},
+                    {"$group": {"_id": "$key", "doc": {"$first": "$$ROOT"}}},
+                ]
+            )
+        )
+    except Exception:  # noqa: BLE001 - optional collection must not break P0
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        doc = dict(row.get("doc") or {})
+        doc["captured_at"] = _iso(doc.get("captured_at"))
+        out[str(row.get("_id"))] = doc
+    return out
+
+
+def _snapshot_summary(doc: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not doc:
+        return None
+    return {
+        field: doc.get(field)
+        for field in (
+            "captured_at",
+            "doc_count",
+            "data_size_bytes",
+            "storage_size_bytes",
+            "index_count",
+            "latest_date",
+            "latest_age_hours",
+            "drift_status",
+            "drift_reasons",
+        )
+    }
+
+
 def _experiment_rows() -> List[Dict[str, Any]]:
     now = datetime.now(timezone.utc)
     out: List[Dict[str, Any]] = []
@@ -285,15 +328,28 @@ def list_data_catalog(
         q=q,
     )
     registry = load_collections_registry()
-    items = [_entry_summary(entry) for entry in entries[offset : offset + limit]]
+    page_entries = entries[offset : offset + limit]
+    snapshots = _latest_snapshots([entry["key"] for entry in page_entries])
+    items = []
+    for entry in page_entries:
+        summary = _entry_summary(entry)
+        summary["runtime"] = _snapshot_summary(snapshots.get(entry["key"]))
+        items.append(summary)
+
+    runtime_times = [
+        row["captured_at"] for row in snapshots.values() if row.get("captured_at")
+    ]
     return {
         "success": True,
         "meta": {
             "schema_version": registry.get("schema_version"),
             "updated": registry.get("updated"),
             "catalog_size": len(load_collections_catalog()),
-            "runtime_available": False,
-            "runtime_note": "文档数/大小由 P1 夜间 collStats 快照提供，不承诺实时。",
+            "runtime_available": bool(snapshots),
+            "runtime_captured_at": max(runtime_times) if runtime_times else None,
+            "runtime_note": "文档数/大小/最新日期来自夜间快照，不承诺实时。"
+            if snapshots
+            else "P1 夜间快照尚未生成；当前不展示文档数/大小。",
         },
         "total": len(entries),
         "offset": offset,
@@ -407,6 +463,25 @@ def catalog_governance(
         ],
         "database_error": database_error,
         "catalog_errors": validate_collections_catalog(),
+    }
+
+
+@router.post("/refresh")
+def refresh_snapshot(
+    background_tasks: BackgroundTasks,
+    dry_run: bool = Query(False, description="只计算不写库"),
+    _: dict = Depends(get_current_admin_user),
+) -> Dict[str, Any]:
+    """Trigger the P1 snapshot job now (admin)."""
+    from services.data_catalog_snapshot import run_snapshot
+
+    if dry_run:
+        return {"success": True, "dry_run": True, "result": run_snapshot(dry_run=True)}
+    background_tasks.add_task(run_snapshot)
+    return {
+        "success": True,
+        "scheduled": True,
+        "message": "快照任务已提交后台执行；结果写入 finance.data_catalog_snapshots",
     }
 
 
