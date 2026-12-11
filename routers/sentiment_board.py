@@ -285,6 +285,24 @@ def query_sentiment_board_narrative(*, date: Optional[str] = None) -> Dict[str, 
                 "status": "pending",
                 "message": "AI 解读生成中，请稍后刷新",
             }
+
+        latest_task = task_col.find_one(
+            {"type": "sentiment_board_narrative", "params.trade_date": date},
+            sort=[("created_at", -1)],
+        )
+        if latest_task and latest_task.get("status") == "failed":
+            err = str(latest_task.get("error") or "")
+            if any(k in err for k in ("429", "402", "Insufficient Balance", "rate_limit", "额度", "余额")):
+                message = "AI 解读暂不可用：LLM 额度/余额不足，请充值或更换凭证后重试"
+            else:
+                message = "AI 解读生成失败，请稍后重试"
+            return {
+                "success": False,
+                "date": date,
+                "status": "failed",
+                "message": message,
+            }
+
         return {
             "success": False,
             "date": date,
