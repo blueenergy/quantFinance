@@ -223,6 +223,9 @@ def get_analyzer_db():
         "limit_up_daily_narrative": analyzer_db["limit_up_daily_narrative"],
         # Sentiment board AI read (written by quantAnalyzer)
         "sentiment_board_narrative": analyzer_db["sentiment_board_narrative"],
+        # IRM Q&A per-stock summaries (written by quantAnalyzer)
+        "irm_qa_analysis": analyzer_db["irm_qa_analysis"],
+        "irm_qa_summary_meta": analyzer_db["irm_qa_summary_meta"],
         # A-share multi-index IV snapshot + LLM interpretation (written by quantAnalyzer)
         "iv_analysis": analyzer_db["iv_analysis"],
         # Strategy Lab batch review output (written by quantAnalyzer)

@@ -319,3 +319,64 @@ def query_sentiment_board_narrative(*, date: Optional[str] = None) -> Dict[str, 
         "model": doc.get("model"),
         "created_at": _iso(doc.get("created_at")),
     }
+
+
+@router.get("/irm-qa-summary")
+async def get_irm_qa_summary(
+    date: Optional[str] = Query(None, description="Trade date YYYYMMDD；默认最新"),
+    scope: str = Query("all", description="all / holdings / watchlist"),
+    limit: int = Query(50, ge=1, le=200),
+) -> Dict[str, Any]:
+    return query_irm_qa_summary(date=date, scope=scope, limit=limit)
+
+
+def query_irm_qa_summary(*, date: Optional[str] = None, scope: str = "all", limit: int = 50) -> Dict[str, Any]:
+    analyzer = get_analyzer_db()
+    col = analyzer["irm_qa_analysis"]
+
+    if not date:
+        row = col.find_one({}, {"trade_date": 1}, sort=[("trade_date", -1)])
+        date = str((row or {}).get("trade_date") or "")
+    if not date:
+        date = _latest_trade_date(get_data_db()[COMMENT_COLLECTION])
+
+    query: Dict[str, Any] = {"trade_date": date}
+    if scope == "holdings":
+        query["in_holdings"] = True
+    elif scope == "watchlist":
+        query["in_watchlist"] = True
+
+    docs = list(col.find(query, {"_id": 0}).sort("qa_count", -1).limit(limit))
+    if not docs:
+        task_col = get_db_collections()["analysis_tasks"]
+        pending = task_col.find_one({
+            "type": "irm_qa_summary",
+            "params.trade_date": date,
+            "status": {"$in": ["pending", "processing"]},
+        })
+        if pending:
+            return {"success": False, "date": date, "status": "pending", "message": "AI 问答摘要生成中，请稍后刷新"}
+        latest = task_col.find_one(
+            {"type": "irm_qa_summary", "params.trade_date": date},
+            sort=[("created_at", -1)],
+        )
+        if latest and latest.get("status") == "failed":
+            err = str(latest.get("error") or "")
+            if any(k in err for k in ("429", "402", "Insufficient Balance", "rate_limit", "额度", "余额")):
+                message = "AI 问答摘要暂不可用：LLM 额度/余额不足"
+            else:
+                message = "AI 问答摘要生成失败，请稍后重试"
+            return {"success": False, "date": date, "status": "failed", "message": message}
+        return {"success": False, "date": date, "status": "not_found", "message": "暂无问答摘要"}
+
+    meta = analyzer["irm_qa_summary_meta"].find_one({"trade_date": date}, {"_id": 0})
+    if meta:
+        meta["created_at"] = _iso(meta.get("created_at"))
+    return {
+        "success": True,
+        "date": date,
+        "scope": scope,
+        "count": len(docs),
+        "summaries": docs,
+        "meta": meta,
+    }
