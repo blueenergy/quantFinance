@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Query
 
-from db import get_data_db
+from db import get_analyzer_db, get_data_db, get_db_collections
 
 router = APIRouter(prefix="/market", tags=["sentiment-board"])
 
@@ -251,3 +251,53 @@ async def get_sentiment_board(
 def clear_cache() -> None:
     _cache.clear()
     _cache_ts.clear()
+
+
+@router.get("/sentiment-board/narrative")
+async def get_sentiment_board_narrative(
+    date: Optional[str] = Query(None, description="Trade date YYYYMMDD；默认最新"),
+) -> Dict[str, Any]:
+    return query_sentiment_board_narrative(date=date)
+
+
+def query_sentiment_board_narrative(*, date: Optional[str] = None) -> Dict[str, Any]:
+    db = get_data_db()
+    latest = _latest_trade_date(db[COMMENT_COLLECTION])
+    if not latest:
+        return {
+            "success": False,
+            "error": "暂无千股千评数据（data engine 尚未运行 sentiment_demo）",
+        }
+    date = (date or latest).strip()
+
+    doc = get_analyzer_db()["sentiment_board_narrative"].find_one({"trade_date": date})
+    if not doc:
+        task_col = get_db_collections()["analysis_tasks"]
+        pending = task_col.find_one({
+            "type": "sentiment_board_narrative",
+            "params.trade_date": date,
+            "status": {"$in": ["pending", "processing"]},
+        })
+        if pending:
+            return {
+                "success": False,
+                "date": date,
+                "status": "pending",
+                "message": "AI 解读生成中，请稍后刷新",
+            }
+        return {
+            "success": False,
+            "date": date,
+            "status": "not_found",
+            "message": f"{date} 暂无 AI 解读；16:15 采集后自动生成",
+        }
+
+    return {
+        "success": True,
+        "date": doc.get("trade_date"),
+        "headline": doc.get("headline", ""),
+        "bullets": doc.get("bullets", []),
+        "caveat": doc.get("caveat", ""),
+        "model": doc.get("model"),
+        "created_at": _iso(doc.get("created_at")),
+    }
