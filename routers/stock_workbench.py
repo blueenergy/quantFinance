@@ -2025,6 +2025,156 @@ def _fund_inventory_section(symbol: str) -> Dict[str, Any]:
     }
 
 
+SUPPLY_CHAIN_SOURCE = "quant_data.supply_chain_edge/supply_chain_disclosure"
+SUPPLY_CHAIN_DISCLAIMER = (
+    "库内条数为数据商保留条数，不代表公司披露条数；"
+    "非上市对手方只能映射到股权关联方（PARENT），未解析名称以灰色标记。"
+)
+
+
+def _supply_chain_public_edge(doc: Dict[str, Any]) -> Dict[str, Any]:
+    codes = list(doc.get("cp_self_codes") or [])
+    affil_codes = list(doc.get("cp_affil_codes") or [])
+    return {
+        "name": doc.get("cp_name_raw"),
+        "name_norm": doc.get("cp_name_norm"),
+        "code": codes[0] if codes else None,
+        "codes": codes,
+        "affil_code": affil_codes[0] if affil_codes else None,
+        "affil_codes": affil_codes,
+        "entity_id": doc.get("cp_entity_id"),
+        "rel_type": doc.get("rel_type"),
+        "is_self_loop": bool(doc.get("is_self_loop")),
+        "rank": doc.get("rank"),
+        "amount_wan": doc.get("amount_wan"),
+        "pct": doc.get("pct"),
+        "flags": list(doc.get("quality_flags") or []),
+    }
+
+
+def _supply_chain_hhi(edges: List[Dict[str, Any]]) -> Optional[float]:
+    """HHI over the disclosed slice only, not a total-sales HHI.
+
+    Undefined for a single counterparty (it would always read 1.0).
+    """
+    weights = [float(edge["pct"]) for edge in edges if edge.get("pct")]
+    if len(weights) < 2:
+        return None
+    total = sum(weights)
+    if total <= 0:
+        return None
+    return round(sum((weight / total) ** 2 for weight in weights), 4)
+
+
+def _supply_chain_section(symbol: str, year: Optional[int] = None) -> Dict[str, Any]:
+    data = get_data_db()
+    candidates = _symbol_candidates(symbol)
+    focus = next((code for code in candidates if len(code) == 6 and code.isdigit()), None)
+
+    empty = {
+        "symbol": symbol,
+        "focus_code": focus,
+        "has_data": False,
+        "years": [],
+        "year": None,
+        "sup": [],
+        "cus": [],
+        "coverage": {"sup": None, "cus": None},
+        "trend": [],
+        "disclaimer": SUPPLY_CHAIN_DISCLAIMER,
+        "data_status": _section_status(
+            found=False,
+            expected_freshness="年报披露，年度更新；法定 4/30 截止，5 月起可采",
+            source=SUPPLY_CHAIN_SOURCE,
+        ),
+    }
+    if not focus:
+        return empty
+
+    edge_coll = data["supply_chain_edge"]
+    disc_coll = data["supply_chain_disclosure"]
+
+    years = sorted({int(value) for value in edge_coll.distinct("year", {"focus_code": focus})})
+    if not years:
+        return empty
+    selected = int(year) if year is not None and int(year) in years else years[-1]
+
+    raw_edges = list(
+        edge_coll.find(
+            {"focus_code": focus, "year": selected},
+            {
+                "_id": 0, "side": 1, "cp_name_raw": 1, "cp_name_norm": 1,
+                "cp_entity_id": 1, "cp_self_codes": 1, "cp_affil_codes": 1, "rel_type": 1,
+                "is_self_loop": 1, "rank": 1, "amount_wan": 1, "pct": 1,
+                "quality_flags": 1,
+            },
+        )
+    )
+
+    def _sort_key(edge: Dict[str, Any]) -> tuple:
+        rank = edge.get("rank")
+        return (rank is None, rank if rank is not None else 0, -(edge.get("amount_wan") or 0))
+
+    sup = [_supply_chain_public_edge(edge) for edge in sorted(
+        (edge for edge in raw_edges if edge.get("side") == "sup"), key=_sort_key)]
+    cus = [_supply_chain_public_edge(edge) for edge in sorted(
+        (edge for edge in raw_edges if edge.get("side") == "cus"), key=_sort_key)]
+
+    coverage: Dict[str, Any] = {"sup": None, "cus": None}
+    for doc in disc_coll.find({"focus_code": focus, "year": selected}, {"_id": 0}):
+        side = doc.get("side")
+        if side not in ("sup", "cus"):
+            continue
+        edges_for_side = sup if side == "sup" else cus
+        pcts = [edge["pct"] for edge in edges_for_side if edge.get("pct")]
+        coverage[side] = {
+            "n_disclosed": doc.get("n_disclosed"),
+            "n_with_amount": doc.get("n_with_amount"),
+            "pct_sum": doc.get("pct_sum"),
+            "hhi_within_disclosed": _supply_chain_hhi(edges_for_side),
+            "top1_pct": max(pcts) if pcts else None,
+            "src": doc.get("src"),
+        }
+
+    trend_map: Dict[int, Dict[str, Any]] = {}
+    for doc in disc_coll.find(
+        {"focus_code": focus},
+        {"_id": 0, "year": 1, "side": 1, "n_disclosed": 1, "pct_sum": 1},
+    ):
+        trend_year = int(doc.get("year") or 0)
+        if not trend_year:
+            continue
+        row = trend_map.setdefault(
+            trend_year,
+            {"year": trend_year, "sup_n": 0, "sup_pct_sum": None, "cus_n": 0, "cus_pct_sum": None},
+        )
+        if doc.get("side") == "sup":
+            row["sup_n"] = int(doc.get("n_disclosed") or 0)
+            row["sup_pct_sum"] = round(float(doc.get("pct_sum") or 0.0), 2)
+        elif doc.get("side") == "cus":
+            row["cus_n"] = int(doc.get("n_disclosed") or 0)
+            row["cus_pct_sum"] = round(float(doc.get("pct_sum") or 0.0), 2)
+
+    return {
+        "symbol": symbol,
+        "focus_code": focus,
+        "has_data": True,
+        "years": years,
+        "year": selected,
+        "sup": sup,
+        "cus": cus,
+        "coverage": coverage,
+        "trend": [trend_map[value] for value in sorted(trend_map)],
+        "disclaimer": SUPPLY_CHAIN_DISCLAIMER,
+        "data_status": _section_status(
+            found=True,
+            as_of=str(selected),
+            expected_freshness="年报披露，年度更新；法定 4/30 截止，5 月起可采",
+            source=SUPPLY_CHAIN_SOURCE,
+        ),
+    }
+
+
 @router.get("/{symbol}/workbench")
 def get_stock_workbench(
     symbol: str,
@@ -2266,6 +2416,19 @@ def get_stock_workbench_fund_inventory(
     return {
         "success": True,
         "data": _json_safe(_fund_inventory_section(symbol)),
+    }
+
+
+@router.get("/{symbol}/workbench/supply-chain")
+def get_stock_workbench_supply_chain(
+    symbol: str,
+    year: Optional[int] = Query(None, description="报告年度；不传则取该票最新一年"),
+    current_user: Dict[str, Any] = Depends(get_current_active_user),
+):
+    """Upstream/downstream supply-chain section for the single-stock workbench."""
+    return {
+        "success": True,
+        "data": _json_safe(_supply_chain_section(symbol, year)),
     }
 
 
