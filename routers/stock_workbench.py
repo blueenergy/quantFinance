@@ -2025,7 +2025,10 @@ def _fund_inventory_section(symbol: str) -> Dict[str, Any]:
     }
 
 
-SUPPLY_CHAIN_SOURCE = "quant_data.supply_chain_edge/supply_chain_disclosure"
+SUPPLY_CHAIN_SOURCE = (
+    "quant_data.supply_chain_edge/supply_chain_disclosure/"
+    "supply_chain_disclosure_annual"
+)
 SUPPLY_CHAIN_DISCLAIMER = (
     "库内条数为数据商保留条数，不代表公司披露条数；"
     "非上市对手方只能映射到股权关联方（PARENT），未解析名称以灰色标记。"
@@ -2081,6 +2084,8 @@ def _supply_chain_section(symbol: str, year: Optional[int] = None) -> Dict[str, 
         "cus": [],
         "coverage": {"sup": None, "cus": None},
         "trend": [],
+        "aggregate_only": False,
+        "annual": {},
         "disclaimer": SUPPLY_CHAIN_DISCLAIMER,
         "data_status": _section_status(
             found=False,
@@ -2093,8 +2098,16 @@ def _supply_chain_section(symbol: str, year: Optional[int] = None) -> Dict[str, 
 
     edge_coll = data["supply_chain_edge"]
     disc_coll = data["supply_chain_disclosure"]
+    annual_coll = data.get("supply_chain_disclosure_annual")
 
-    years = sorted({int(value) for value in edge_coll.distinct("year", {"focus_code": focus})})
+    edge_years = {int(value) for value in edge_coll.distinct("year", {"focus_code": focus})}
+    annual_years = set()
+    if annual_coll is not None:
+        annual_years = {
+            int(doc["year"])
+            for doc in annual_coll.find({"focus_code": focus}, {"year": 1})
+        }
+    years = sorted(edge_years | annual_years)
     if not years:
         return empty
     selected = int(year) if year is not None and int(year) in years else years[-1]
@@ -2120,23 +2133,71 @@ def _supply_chain_section(symbol: str, year: Optional[int] = None) -> Dict[str, 
     cus = [_supply_chain_public_edge(edge) for edge in sorted(
         (edge for edge in raw_edges if edge.get("side") == "cus"), key=_sort_key)]
 
-    coverage: Dict[str, Any] = {"sup": None, "cus": None}
+    annual_by_side: Dict[str, Dict[str, Any]] = {}
+    if annual_coll is not None:
+        for doc in annual_coll.find({"focus_code": focus, "year": selected}, {"_id": 0}):
+            side = doc.get("side")
+            if side in ("sup", "cus"):
+                annual_by_side[side] = doc
+
+    vendor_by_side: Dict[str, Dict[str, Any]] = {}
     for doc in disc_coll.find({"focus_code": focus, "year": selected}, {"_id": 0}):
         side = doc.get("side")
-        if side not in ("sup", "cus"):
+        if side in ("sup", "cus"):
+            vendor_by_side[side] = doc
+
+    coverage: Dict[str, Any] = {"sup": None, "cus": None}
+    for side in ("sup", "cus"):
+        vendor = vendor_by_side.get(side)
+        annual = annual_by_side.get(side)
+        if not vendor and not annual:
             continue
         edges_for_side = sup if side == "sup" else cus
         pcts = [edge["pct"] for edge in edges_for_side if edge.get("pct")]
+        annual_payload = None
+        if annual:
+            annual_payload = {
+                "n_disclosed": annual.get("n_disclosed"),
+                "n_named": annual.get("n_named"),
+                "disclosure_mode": annual.get("disclosure_mode"),
+                "top_total_amount": annual.get("top_total_amount"),
+                "top_total_pct": annual.get("top_total_pct"),
+                "related_party_pct": annual.get("related_party_pct"),
+                "report_class": annual.get("report_class"),
+                "src": annual.get("src"),
+            }
         coverage[side] = {
-            "n_disclosed": doc.get("n_disclosed"),
-            "n_with_amount": doc.get("n_with_amount"),
-            "pct_sum": doc.get("pct_sum"),
+            "n_disclosed": (vendor or {}).get("n_disclosed")
+            if vendor
+            else (annual or {}).get("n_disclosed"),
+            "n_with_amount": (vendor or {}).get("n_with_amount"),
+            "pct_sum": (vendor or {}).get("pct_sum")
+            if vendor
+            else (annual or {}).get("top_total_pct"),
             "hhi_within_disclosed": _supply_chain_hhi(edges_for_side),
             "top1_pct": max(pcts) if pcts else None,
-            "src": doc.get("src"),
+            "src": (vendor or {}).get("src") or (annual or {}).get("src"),
+            "annual": annual_payload,
         }
 
     trend_map: Dict[int, Dict[str, Any]] = {}
+
+    def _trend_row(year_value: int) -> Dict[str, Any]:
+        return trend_map.setdefault(
+            year_value,
+            {
+                "year": year_value,
+                "sup_n": 0,
+                "sup_pct_sum": None,
+                "cus_n": 0,
+                "cus_pct_sum": None,
+                "sup_src": None,
+                "cus_src": None,
+                "sup_mode": None,
+                "cus_mode": None,
+            },
+        )
+
     for doc in disc_coll.find(
         {"focus_code": focus},
         {"_id": 0, "year": 1, "side": 1, "n_disclosed": 1, "pct_sum": 1},
@@ -2144,30 +2205,60 @@ def _supply_chain_section(symbol: str, year: Optional[int] = None) -> Dict[str, 
         trend_year = int(doc.get("year") or 0)
         if not trend_year:
             continue
-        row = trend_map.setdefault(
-            trend_year,
-            {"year": trend_year, "sup_n": 0, "sup_pct_sum": None, "cus_n": 0, "cus_pct_sum": None},
-        )
-        if doc.get("side") == "sup":
+        row = _trend_row(trend_year)
+        side = doc.get("side")
+        if side == "sup":
             row["sup_n"] = int(doc.get("n_disclosed") or 0)
             row["sup_pct_sum"] = round(float(doc.get("pct_sum") or 0.0), 2)
-        elif doc.get("side") == "cus":
+            row["sup_src"] = "vendor"
+        elif side == "cus":
             row["cus_n"] = int(doc.get("n_disclosed") or 0)
             row["cus_pct_sum"] = round(float(doc.get("pct_sum") or 0.0), 2)
+            row["cus_src"] = "vendor"
+
+    if annual_coll is not None:
+        for doc in annual_coll.find(
+            {"focus_code": focus},
+            {"_id": 0, "year": 1, "side": 1, "n_disclosed": 1,
+             "top_total_pct": 1, "disclosure_mode": 1},
+        ):
+            trend_year = int(doc.get("year") or 0)
+            if not trend_year:
+                continue
+            row = _trend_row(trend_year)
+            side = doc.get("side")
+            if side == "sup" and row["sup_src"] is None:
+                row["sup_n"] = int(doc.get("n_disclosed") or 0)
+                row["sup_pct_sum"] = round(float(doc.get("top_total_pct") or 0.0), 2)
+                row["sup_src"] = "annual"
+                row["sup_mode"] = doc.get("disclosure_mode")
+            elif side == "cus" and row["cus_src"] is None:
+                row["cus_n"] = int(doc.get("n_disclosed") or 0)
+                row["cus_pct_sum"] = round(float(doc.get("top_total_pct") or 0.0), 2)
+                row["cus_src"] = "annual"
+                row["cus_mode"] = doc.get("disclosure_mode")
+
+    has_data = bool(raw_edges) or bool(annual_by_side)
+    aggregate_only = bool(annual_by_side) and not raw_edges
+    disclaimer = SUPPLY_CHAIN_DISCLAIMER
+    if annual_by_side:
+        disclaimer += " 年报合计口径（前五合计金额/占比）不含对手方名称。"
 
     return {
         "symbol": symbol,
         "focus_code": focus,
-        "has_data": True,
+        "has_data": has_data,
         "years": years,
         "year": selected,
         "sup": sup,
         "cus": cus,
         "coverage": coverage,
         "trend": [trend_map[value] for value in sorted(trend_map)],
-        "disclaimer": SUPPLY_CHAIN_DISCLAIMER,
+        "aggregate_only": aggregate_only,
+        "annual": annual_by_side,
+        "disclaimer": disclaimer,
         "data_status": _section_status(
-            found=True,
+            found=has_data,
             as_of=str(selected),
             expected_freshness="年报披露，年度更新；法定 4/30 截止，5 月起可采",
             source=SUPPLY_CHAIN_SOURCE,

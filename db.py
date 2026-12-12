@@ -315,6 +315,7 @@ def get_data_db():
         # Supply chain relations (written by quant-data-engine run_supply_chain_import)
         "supply_chain_edge": data_db["supply_chain_edge"],
         "supply_chain_disclosure": data_db["supply_chain_disclosure"],
+        "supply_chain_disclosure_annual": data_db["supply_chain_disclosure_annual"],
         "supply_chain_entity": data_db["supply_chain_entity"],
         # Industry chain graph (written by quant-industry-chain build)
         "chain_node": data_db["chain_node"],
