@@ -153,6 +153,20 @@ class CreateResearchJobRequest(BaseModel):
     universe_index: str = Field(default="csi1000")
     start_date: str
     end_date: str
+    evaluation_protocol: Literal["in_sample", "walk_forward", "oos_holdout"] = Field(
+        default="in_sample",
+        description=(
+            "Declared evaluation protocol. walk_forward means the model itself is "
+            "walk-forward; oos_holdout means this job's window starts strictly after "
+            "selection_end_date and the selection window is recorded in params."
+        ),
+    )
+    selection_start_date: Optional[str] = Field(
+        default=None, description="OOS holdout: start of the window used to select parameters"
+    )
+    selection_end_date: Optional[str] = Field(
+        default=None, description="OOS holdout: end of the window used to select parameters"
+    )
     score_column: str = Field(default="composite_growth_cycle_score")
     model_id: Optional[str] = Field(
         default=None,
@@ -248,6 +262,11 @@ class CreateResearchJobRequest(BaseModel):
     @classmethod
     def _optional_industry_blank(cls, value: Any) -> Any:
         return _blank_to_none(value)
+
+    @field_validator("selection_start_date", "selection_end_date", mode="before")
+    @classmethod
+    def _optional_selection_dates(cls, value: Any) -> Any:
+        return _strip_to_none(value)
 
     @field_validator("model_id", mode="before")
     @classmethod
@@ -407,6 +426,9 @@ class RerunResearchJobRequest(BaseModel):
     universe_index: Optional[str] = None
     start_date: Optional[str] = None
     end_date: Optional[str] = None
+    evaluation_protocol: Optional[Literal["in_sample", "walk_forward", "oos_holdout"]] = None
+    selection_start_date: Optional[str] = None
+    selection_end_date: Optional[str] = None
     score_column: Optional[str] = None
     model_id: Optional[str] = None
     prediction_kind: Optional[Literal["research", "shadow"]] = None
@@ -1193,6 +1215,196 @@ _ROW_IDENTITY_KEYS = (
     "max_industry_weight",
 )
 
+# Cluster diagnostics keep the candidate's structural setup fixed and average
+# over the axes that are most likely to produce a lone survivor (top_n and
+# trailing stop). This is the code version of "选簇不选最优行".
+_CLUSTER_CORE_KEYS = (
+    "score_variant",
+    "score_column",
+    "variant",
+    "construction_mode",
+    "max_industry_weight",
+    "rebalance_interval_days",
+    "horizon",
+    "rebalance_step",
+    "regime_mode",
+    "regime_rule",
+    "volatility_mode",
+    "target_vol_annual",
+    "volatility_column",
+    "selection_mode",
+    "threshold_lookback_days",
+    "max_positions",
+    "entry_stock_filter",
+    "path_gate",
+)
+_CLUSTER_SOFT_KEYS = ("top_n", "trailing_stop_pct", "holding_buffer_n")
+
+
+def _finite_number(value: Any) -> Optional[float]:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    return number
+
+
+def _quantile(values: List[float], q: float) -> Optional[float]:
+    if not values:
+        return None
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    position = (len(ordered) - 1) * q
+    lower = int(position)
+    upper = min(lower + 1, len(ordered) - 1)
+    weight = position - lower
+    return ordered[lower] * (1 - weight) + ordered[upper] * weight
+
+
+def _percentile_rank(value: Optional[float], values: List[float]) -> Optional[float]:
+    if value is None or not values:
+        return None
+    if len(values) < 2:
+        return 50.0
+    below = sum(1 for item in values if item < value)
+    equal = sum(1 for item in values if item == value)
+    return (below + (equal - 1) / 2) / (len(values) - 1) * 100
+
+
+def _cluster_core_values(row: Dict[str, Any]) -> Dict[str, Any]:
+    core: Dict[str, Any] = {}
+    for key in _CLUSTER_CORE_KEYS:
+        value = _normalize_row_value(row.get(key))
+        if value is not None:
+            core[key] = value
+    return core
+
+
+def _cluster_rows(rows: List[Dict[str, Any]], candidate: Dict[str, Any]) -> List[Dict[str, Any]]:
+    core = _cluster_core_values(candidate)
+    cluster = [
+        row
+        for row in rows
+        if all(_normalize_row_value(row.get(key)) == value for key, value in core.items())
+    ]
+    if not cluster:
+        cluster = [candidate]
+    return cluster
+
+
+def _build_research_scorecard(
+    job: Dict[str, Any], result: Dict[str, Any], rows: List[Dict[str, Any]]
+) -> Dict[str, Any]:
+    candidate = result.get("best_row") or {}
+    cluster_rows = _cluster_rows(rows, candidate)
+    all_excess = [
+        value
+        for value in (_finite_number(row.get("index_excess_cumulative_return")) for row in rows)
+        if value is not None
+    ]
+    cluster_excess = [
+        value
+        for value in (
+            _finite_number(row.get("index_excess_cumulative_return")) for row in cluster_rows
+        )
+        if value is not None
+    ]
+    cluster_mdd = [
+        value
+        for value in (_finite_number(row.get("max_drawdown")) for row in cluster_rows)
+        if value is not None
+    ]
+    cluster_ir = [
+        value
+        for value in (
+            _finite_number(row.get("index_information_ratio", row.get("information_ratio")))
+            for row in cluster_rows
+        )
+        if value is not None
+    ]
+    cluster_annualized_excess = []
+    for row in cluster_rows:
+        annualized = _finite_number(row.get("annualized_return"))
+        benchmark_annualized = _finite_number(row.get("annualized_index_benchmark_return"))
+        if annualized is not None and benchmark_annualized is not None:
+            cluster_annualized_excess.append(annualized - benchmark_annualized)
+    candidate_excess = _finite_number(candidate.get("index_excess_cumulative_return"))
+    candidate_annualized = _finite_number(candidate.get("annualized_return"))
+    candidate_benchmark_annualized = _finite_number(
+        candidate.get("annualized_index_benchmark_return")
+    )
+    excess_median = _quantile(cluster_excess, 0.5)
+    positive_ratio = (
+        sum(1 for value in cluster_excess if value > 0) / len(cluster_excess)
+        if cluster_excess
+        else None
+    )
+
+    total = int(result.get("row_count_total") or len(rows))
+    loaded = len(rows)
+    params = job.get("params") or {}
+    protocol = str(params.get("evaluation_protocol") or "").strip()
+    search_flag = "high" if total >= 50 else "medium" if total >= 10 else "low"
+
+    return {
+        "job_id": job.get("job_id"),
+        "result_id": result.get("result_id"),
+        "candidate": {
+            **{key: candidate.get(key) for key in _CLUSTER_CORE_KEYS + _CLUSTER_SOFT_KEYS},
+            "index_excess_cumulative_return": candidate_excess,
+            "annualized_excess": (
+                candidate_annualized - candidate_benchmark_annualized
+                if candidate_annualized is not None
+                and candidate_benchmark_annualized is not None
+                else None
+            ),
+            "max_drawdown": _finite_number(candidate.get("max_drawdown")),
+            "risk_adjusted_score": _finite_number(candidate.get("risk_adjusted_score")),
+        },
+        "cluster": {
+            "size": len(cluster_rows),
+            "metrics_rows": len(cluster_excess),
+            "stable": bool(
+                len(cluster_rows) >= 3
+                and positive_ratio is not None
+                and positive_ratio >= 0.6
+            ),
+            "excess_median": excess_median,
+            "excess_p25": _quantile(cluster_excess, 0.25),
+            "excess_p75": _quantile(cluster_excess, 0.75),
+            "annualized_excess_median": _quantile(cluster_annualized_excess, 0.5),
+            "excess_positive_ratio": positive_ratio,
+            "mdd_median": _quantile(cluster_mdd, 0.5),
+            "ir_median": _quantile(cluster_ir, 0.5),
+            "candidate_rank_pct": _percentile_rank(candidate_excess, all_excess),
+            "candidate_minus_cluster_median": (
+                candidate_excess - excess_median
+                if candidate_excess is not None and excess_median is not None
+                else None
+            ),
+            "core": _cluster_core_values(candidate),
+        },
+        "coverage": {
+            "rows": loaded,
+            "total": total,
+            "truncated": loaded < total,
+        },
+        "search_space": {
+            "row_count_total": total,
+            "flag": search_flag,
+        },
+        "evaluation": {
+            "protocol": protocol or None,
+            "declared": bool(protocol),
+            "selection_start_date": params.get("selection_start_date"),
+            "selection_end_date": params.get("selection_end_date"),
+            "rerun_of_job_id": job.get("rerun_of_job_id"),
+        },
+    }
+
 
 def _normalize_row_value(value: Any) -> Any:
     if value is None:
@@ -1794,6 +2006,39 @@ def _build_research_job_document(user_id: str, request: CreateResearchJobRequest
 
     now = datetime.utcnow()
     params = request.model_dump()
+    protocol = str(params.get("evaluation_protocol") or "in_sample")
+    params["evaluation_protocol"] = protocol
+    if protocol == "oos_holdout":
+        selection_start = (
+            _normalize_date(str(request.selection_start_date))
+            if request.selection_start_date
+            else ""
+        )
+        selection_end = (
+            _normalize_date(str(request.selection_end_date))
+            if request.selection_end_date
+            else ""
+        )
+        if not selection_start or not selection_end:
+            raise HTTPException(
+                status_code=422,
+                detail="oos_holdout requires selection_start_date and selection_end_date",
+            )
+        if selection_start > selection_end:
+            raise HTTPException(
+                status_code=400,
+                detail="selection_start_date must be <= selection_end_date",
+            )
+        if start_date <= selection_end:
+            raise HTTPException(
+                status_code=422,
+                detail="oos_holdout evaluation start_date must be after selection_end_date",
+            )
+        params["selection_start_date"] = selection_start
+        params["selection_end_date"] = selection_end
+    else:
+        params.pop("selection_start_date", None)
+        params.pop("selection_end_date", None)
     if model_id:
         # model_id is the single source of truth for the ranking column. Clear
         # rule-score inputs so a stale default cannot silently win downstream.
@@ -2066,6 +2311,33 @@ async def get_portfolio_research_results(job_id: str, current_user: dict = Depen
     if not result:
         raise HTTPException(status_code=404, detail="research result not found")
     return {"success": True, "data": _jsonable(result)}
+
+
+@router.get("/jobs/{job_id}/scorecard")
+async def get_portfolio_research_scorecard(
+    job_id: str, current_user: dict = Depends(get_current_user)
+):
+    """Cluster diagnostics for the job's best row.
+
+    Loads the full result rows (artifact first, Mongo preview fallback), fixes
+    the candidate's structural setup, and averages over top_n / trailing-stop
+    neighbours. The dashboard uses this to avoid treating a lone max-of-N row
+    as a deployable edge.
+    """
+
+    collections = get_trading_db_collections()
+    user_id = _current_user_id(current_user)
+    job = collections["portfolio_research_jobs"].find_one({"job_id": job_id, "user_id": user_id})
+    if not job:
+        raise HTTPException(status_code=404, detail="research job not found")
+    result = collections["portfolio_research_results"].find_one(
+        {"job_id": job_id, "user_id": user_id}
+    )
+    if not result:
+        raise HTTPException(status_code=404, detail="research result not found")
+    rows = _load_full_result_rows(result)
+    scorecard = _build_research_scorecard(job, result, rows)
+    return {"success": True, "data": _jsonable(scorecard)}
 
 
 @router.post("/results/{result_id}/live-preview")

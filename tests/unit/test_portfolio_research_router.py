@@ -154,6 +154,225 @@ def test_create_portfolio_research_job(monkeypatch):
     assert job["params"]["max_positions"] == 20
 
 
+def test_create_research_job_records_declared_oos_protocol(monkeypatch):
+    collections = _collections()
+    monkeypatch.setattr(portfolio_research, "get_trading_db_collections", lambda: collections)
+
+    response = asyncio.run(
+        portfolio_research.create_portfolio_research_job(
+            portfolio_research.CreateResearchJobRequest(
+                name="oos holdout",
+                universe_index="csi1000",
+                start_date="2025-01-01",
+                end_date="2025-12-31",
+                evaluation_protocol="oos_holdout",
+                selection_start_date="2023-01-01",
+                selection_end_date="2024-12-31",
+            ),
+            current_user={"id": "user-1"},
+        )
+    )
+
+    job = response["data"]
+    assert job["params"]["evaluation_protocol"] == "oos_holdout"
+    assert job["params"]["selection_start_date"] == "20230101"
+    assert job["params"]["selection_end_date"] == "20241231"
+
+
+def test_create_research_job_rejects_oos_window_overlap(monkeypatch):
+    collections = _collections()
+    monkeypatch.setattr(portfolio_research, "get_trading_db_collections", lambda: collections)
+
+    with pytest.raises(HTTPException) as excinfo:
+        asyncio.run(
+            portfolio_research.create_portfolio_research_job(
+                portfolio_research.CreateResearchJobRequest(
+                    name="overlap",
+                    universe_index="csi1000",
+                    start_date="2024-06-01",
+                    end_date="2025-12-31",
+                    evaluation_protocol="oos_holdout",
+                    selection_start_date="2023-01-01",
+                    selection_end_date="2024-12-31",
+                ),
+                current_user={"id": "user-1"},
+            )
+        )
+
+    assert excinfo.value.status_code == 422
+    assert "after selection_end_date" in str(excinfo.value.detail)
+
+
+def test_create_research_job_requires_oos_selection_window(monkeypatch):
+    collections = _collections()
+    monkeypatch.setattr(portfolio_research, "get_trading_db_collections", lambda: collections)
+
+    with pytest.raises(HTTPException) as excinfo:
+        asyncio.run(
+            portfolio_research.create_portfolio_research_job(
+                portfolio_research.CreateResearchJobRequest(
+                    name="missing selection window",
+                    universe_index="csi1000",
+                    start_date="2025-01-01",
+                    end_date="2025-12-31",
+                    evaluation_protocol="oos_holdout",
+                ),
+                current_user={"id": "user-1"},
+            )
+        )
+
+    assert excinfo.value.status_code == 422
+    assert "selection_start_date" in str(excinfo.value.detail)
+
+
+def test_rerun_preserves_declared_oos_protocol(monkeypatch):
+    collections = _collections()
+    monkeypatch.setattr(portfolio_research, "get_trading_db_collections", lambda: collections)
+    monkeypatch.setattr(portfolio_research, "get_db_collections", lambda: {"stock_scores": _Collection()})
+    collections["portfolio_research_jobs"].insert_one(
+        {
+            "job_id": "job-oos-source",
+            "user_id": "user-1",
+            "name": "oos source",
+            "universe_index": "csi1000",
+            "start_date": "20250101",
+            "end_date": "20251231",
+            "params": {
+                "name": "oos source",
+                "universe_index": "csi1000",
+                "start_date": "20250101",
+                "end_date": "20251231",
+                "score_column": "composite_growth_cycle_score",
+                "growth_cycle_weights": ["30:70"],
+                "top_n_values": [10],
+                "horizon": 20,
+                "rebalance_interval_days": [20],
+                "evaluation_protocol": "oos_holdout",
+                "selection_start_date": "20230101",
+                "selection_end_date": "20241231",
+                "force": False,
+            },
+            "status": "completed",
+            "result_id": "result-oos-source",
+            "created_at": datetime(2026, 7, 5, 3, 30, 0),
+        }
+    )
+
+    response = asyncio.run(
+        portfolio_research.rerun_portfolio_research_job(
+            "job-oos-source",
+            request=None,
+            current_user={"id": "user-1"},
+        )
+    )
+
+    cloned = response["data"]
+    assert cloned["params"]["evaluation_protocol"] == "oos_holdout"
+    assert cloned["params"]["selection_start_date"] == "20230101"
+    assert cloned["params"]["selection_end_date"] == "20241231"
+
+
+def test_research_scorecard_reports_cluster_median(monkeypatch):
+    collections = _collections()
+    monkeypatch.setattr(portfolio_research, "get_trading_db_collections", lambda: collections)
+    candidate = {
+        "variant": "cap20",
+        "construction_mode": "industry_capped",
+        "max_industry_weight": 0.2,
+        "rebalance_interval_days": 20,
+        "horizon": 20,
+        "regime_mode": "off",
+        "top_n": 10,
+        "trailing_stop_pct": None,
+        "index_excess_cumulative_return": 0.3,
+        "annualized_return": 0.2,
+        "annualized_index_benchmark_return": 0.05,
+        "max_drawdown": -0.2,
+        "index_information_ratio": 0.7,
+        "risk_adjusted_score": 0.8,
+    }
+    cluster_neighbours = [
+        {
+            **candidate,
+            "top_n": 20,
+            "index_excess_cumulative_return": 0.2,
+            "annualized_return": 0.18,
+            "max_drawdown": -0.22,
+            "index_information_ratio": 0.6,
+        },
+        {
+            **candidate,
+            "top_n": 10,
+            "trailing_stop_pct": 0.15,
+            "index_excess_cumulative_return": 0.1,
+            "annualized_return": 0.15,
+            "max_drawdown": -0.18,
+            "index_information_ratio": 0.5,
+        },
+        {
+            **candidate,
+            "top_n": 20,
+            "trailing_stop_pct": 0.15,
+            "index_excess_cumulative_return": 0.05,
+            "annualized_return": 0.12,
+            "max_drawdown": -0.16,
+            "index_information_ratio": 0.4,
+        },
+    ]
+    other_cluster = {
+        **candidate,
+        "variant": "neutral",
+        "construction_mode": "top_n",
+        "max_industry_weight": None,
+        "index_excess_cumulative_return": -0.1,
+    }
+    rows = [candidate, *cluster_neighbours, other_cluster]
+    collections["portfolio_research_jobs"].insert_one(
+        {
+            "job_id": "job-scorecard",
+            "user_id": "user-1",
+            "name": "scorecard",
+            "params": {
+                "evaluation_protocol": "oos_holdout",
+                "selection_start_date": "20230101",
+                "selection_end_date": "20241231",
+            },
+            "status": "completed",
+            "result_id": "result-scorecard",
+        }
+    )
+    collections["portfolio_research_results"].insert_one(
+        {
+            "result_id": "result-scorecard",
+            "job_id": "job-scorecard",
+            "user_id": "user-1",
+            "row_count_total": len(rows),
+            "rows": rows,
+            "best_row": candidate,
+        }
+    )
+
+    response = asyncio.run(
+        portfolio_research.get_portfolio_research_scorecard(
+            "job-scorecard", current_user={"id": "user-1"}
+        )
+    )
+    scorecard = response["data"]
+
+    assert scorecard["cluster"]["size"] == 4
+    assert scorecard["cluster"]["stable"] is True
+    assert scorecard["cluster"]["excess_median"] == pytest.approx(0.15)
+    assert scorecard["cluster"]["annualized_excess_median"] == pytest.approx(0.115)
+    assert scorecard["cluster"]["excess_p25"] == pytest.approx(0.0875)
+    assert scorecard["cluster"]["excess_positive_ratio"] == pytest.approx(1.0)
+    assert scorecard["cluster"]["candidate_rank_pct"] == pytest.approx(100.0)
+    assert scorecard["cluster"]["candidate_minus_cluster_median"] == pytest.approx(0.15)
+    assert scorecard["coverage"] == {"rows": 5, "total": 5, "truncated": False}
+    assert scorecard["search_space"] == {"row_count_total": 5, "flag": "low"}
+    assert scorecard["evaluation"]["protocol"] == "oos_holdout"
+    assert scorecard["evaluation"]["declared"] is True
+
+
 @pytest.mark.unit
 def test_research_selection_models_defaults_and_dynamic_validation():
     create_defaults = portfolio_research.CreateResearchJobRequest(
