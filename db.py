@@ -241,6 +241,8 @@ def get_data_db():
         "stock_comment_daily": data_db["stock_comment_daily"],
         "stock_comment_detail_daily": data_db["stock_comment_detail_daily"],
         "sentiment_docs_raw": data_db["sentiment_docs_raw"],
+        # Investor Q&A raw layer (read by sentiment_board raw fallback)
+        "irm_qa": data_db["irm_qa"],
         # Market data
         "volume_price": data_db["volume_price"],
         "hk_volume_price": data_db["hk_volume_price"],
