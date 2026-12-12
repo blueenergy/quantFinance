@@ -87,16 +87,25 @@ from services.backtest_batch_service import (
     refresh_batch_summary,
 )
 from services.holder_taxonomy import ALL_CATEGORIES, parse_categories
+from services.portfolio_research_tools import (
+    PortfolioResearchPlan,
+    build_portfolio_research_options,
+    portfolio_research_status as get_portfolio_research_status,
+    prepare_portfolio_research as prepare_portfolio_research_action,
+    submit_portfolio_research as submit_portfolio_research_action,
+)
 from services.score_dates import pinned_index_score_date
 from services.institutional_holdings import build_institutional_holdings_summary
 from services.ladder_daily import build_daily_ladder_payload
 
 MCP_READ_TAG = "Hermes quant read tools"
 MCP_ACTION_TAG = "Hermes quant action tools"
+MCP_RESEARCH_TAG = "Hermes quant research tools"
 
 read_router = APIRouter(prefix="/hermes-tools")
 action_router = APIRouter(prefix="/hermes-tools")
 internal_router = APIRouter(prefix="/hermes-tools")
+research_router = APIRouter(prefix="/hermes-tools")
 logger = logging.getLogger(__name__)
 MCP_ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("MCP_ACCESS_TOKEN_EXPIRE_MINUTES", "43200"))
 
@@ -5307,12 +5316,12 @@ async def hermes_stock_screen(
 
 def _require_mcp_user_token(x_user_token: Optional[str]) -> Dict[str, Any]:
     if not x_user_token:
-        raise HTTPException(status_code=401, detail="X-User-Token is required for backtest sweep tools")
+        raise HTTPException(status_code=401, detail="X-User-Token is required for user-scoped MCP tools")
     user = get_user_from_header_token(x_user_token=x_user_token)
     if user.get("id") == "hermes-system":
         raise HTTPException(
             status_code=401,
-            detail="Valid user token required; hermes-system fallback is not allowed for backtest tools",
+            detail="Valid user token required; hermes-system fallback is not allowed for user-scoped MCP tools",
         )
     return user
 
@@ -5922,6 +5931,90 @@ async def hermes_portfolio_research_result(
     if include_rows:
         payload["rows"] = [_compact_row(row) for row in rows]
     return payload
+
+
+@read_router.get(
+    "/portfolio-research/options",
+    operation_id="portfolio_research_options",
+    tags=[MCP_READ_TAG],
+)
+async def hermes_portfolio_research_options(
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """返回 DSH 组合回测 v1 的可选股票池、评分列、regime 规则、默认值与周额度。
+
+    何时用：用户第一次要做组合回测，或不确定 score_column/top_n/active_caps 时。
+    何时不用：已经有明确 spec 时直接 prepare；复盘用 portfolio_research_result。
+    """
+    user = _require_mcp_user_token(x_user_token)
+    return build_portfolio_research_options(user)
+
+
+@read_router.get(
+    "/portfolio-research/status/{job_id}",
+    operation_id="portfolio_research_status",
+    tags=[MCP_READ_TAG],
+)
+async def hermes_portfolio_research_status(
+    job_id: str,
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """查询单个组合研究任务的排队/运行进度与结果摘要。
+
+    何时用：submit_portfolio_research 之后轮询；job 完成后再调
+    portfolio_research_result 做按轴归因。
+    """
+    user = _require_mcp_user_token(x_user_token)
+    return get_portfolio_research_status(user, job_id)
+
+
+class SubmitPortfolioResearchRequest(BaseModel):
+    prepare_id: str = Field(..., min_length=8, description="prepare_portfolio_research 返回的 id")
+    confirmed: bool = Field(
+        default=False,
+        description="必须在用户明确确认后传 true；服务端拒绝未确认提交",
+    )
+
+
+@research_router.post(
+    "/portfolio-research/prepare",
+    operation_id="prepare_portfolio_research",
+    tags=[MCP_RESEARCH_TAG],
+)
+async def prepare_portfolio_research_endpoint(
+    plan: PortfolioResearchPlan,
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """校验组合回测计划并返回 prepare_id；不创建任务。
+
+    这是两段式确认的第一段：把返回的 spec、estimated_rows、warnings、
+    quota 展示给用户，等用户明确说「跑/确认」后才 submit。
+    """
+    user = _require_mcp_user_token(x_user_token)
+    return prepare_portfolio_research_action(user, plan)
+
+
+@research_router.post(
+    "/portfolio-research/submit",
+    operation_id="submit_portfolio_research",
+    tags=[MCP_RESEARCH_TAG],
+)
+async def submit_portfolio_research_endpoint(
+    payload: SubmitPortfolioResearchRequest,
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """消费 prepare_id 并创建组合研究任务；单次使用、绑定当前用户。
+
+    不要在没有用户明确确认时调用；服务端也会拒绝 confirmed != true。
+    """
+    user = _require_mcp_user_token(x_user_token)
+    return submit_portfolio_research_action(
+        user, payload.prepare_id, payload.confirmed
+    )
 
 
 # ---------------------------------------------------------------------------

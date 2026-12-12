@@ -40,6 +40,7 @@ silence_http_debug_logs()
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from routers.auth import router as auth_router
 from routers.user_watchlist import router as user_watchlist_router
 from routers.theme_lag_validation_subscription import router as theme_lag_validation_subscription_router
@@ -106,9 +107,11 @@ from routers.assistant_bff import router as assistant_bff_router
 from routers.hermes_quant_tools import (
     MCP_ACTION_TAG,
     MCP_READ_TAG,
+    MCP_RESEARCH_TAG,
     action_router as hermes_action_router,
     internal_router as hermes_internal_router,
     read_router as hermes_read_router,
+    research_router as hermes_research_router,
 )
 from routers.macro import router as macro_router
 from routers.kline_series import router as kline_series_router
@@ -177,7 +180,11 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 _MCP_SERVER_ENABLED = os.getenv("ENABLE_MCP_SERVER", "false").strip().lower() in ("1", "true", "yes", "on")
 _MCP_SERVER_MODE = os.getenv("MCP_SERVER_MODE", "all").strip().lower()
-_MCP_ONLY_PROCESS = _MCP_SERVER_ENABLED and _MCP_SERVER_MODE in {"read", "actions"}
+_MCP_ONLY_PROCESS = _MCP_SERVER_ENABLED and _MCP_SERVER_MODE in {
+    "read",
+    "actions",
+    "research",
+}
 
 
 def _enforce_mcp_surface(request: Request) -> None:
@@ -192,9 +199,48 @@ def _enforce_mcp_surface(request: Request) -> None:
         return
     route = request.scope.get("route")
     tags = set(getattr(route, "tags", []) or [])
-    required = MCP_READ_TAG if _MCP_SERVER_MODE == "read" else MCP_ACTION_TAG
-    if required not in tags:
+    required_by_mode = {
+        "read": MCP_READ_TAG,
+        "actions": MCP_ACTION_TAG,
+        "research": MCP_RESEARCH_TAG,
+    }
+    required = required_by_mode.get(_MCP_SERVER_MODE)
+    if required is None or required not in tags:
         raise HTTPException(status_code=404, detail="Not Found")
+
+
+_RESEARCH_MCP_ALLOWED_PATHS = {
+    "/api/hermes-tools/portfolio-research/prepare",
+    "/api/hermes-tools/portfolio-research/submit",
+}
+
+
+@app.middleware("http")
+async def _enforce_mcp_only_surface(request: Request, call_next):
+    """Keep MCP-only processes off the regular REST API.
+
+    ``main.app`` mounts every regular router on every process. The hermes-tools
+    guard only covers hermes routes, so without a path allowlist 3002/3003/3004
+    would also serve the full API (including `/api/portfolio-research/jobs`
+    and live-preview activation). A tenant's X-User-Token is itself a valid
+    Bearer JWT, so this is reachable, not theoretical.
+
+    - read/actions: MCP transport + any hermes-tools path (the tag guard still
+      runs and rejects routes from the other surface);
+    - research: MCP transport + only the two prepare/submit paths;
+    - /health stays open for container healthchecks.
+    """
+    if not _MCP_ONLY_PROCESS:
+        return await call_next(request)
+    path = request.url.path
+    if path == "/health" or path == "/api/mcp" or path.startswith("/api/mcp/"):
+        return await call_next(request)
+    if _MCP_SERVER_MODE == "research":
+        if path in _RESEARCH_MCP_ALLOWED_PATHS:
+            return await call_next(request)
+    elif path.startswith("/api/hermes-tools/"):
+        return await call_next(request)
+    return JSONResponse(status_code=404, content={"detail": "Not Found"})
 
 # 应用生产环境配置
 configure_production_app(app)
@@ -291,10 +337,13 @@ def _include_hermes_routers(target: FastAPI, mode: str) -> None:
         target.include_router(hermes_read_router, **common)
     elif mode == "actions":
         target.include_router(hermes_action_router, **common)
+    elif mode == "research":
+        target.include_router(hermes_research_router, **common)
     else:
         target.include_router(hermes_read_router, **common)
         target.include_router(hermes_action_router, **common)
         target.include_router(hermes_internal_router, **common)
+        target.include_router(hermes_research_router, **common)
 
 
 _include_hermes_routers(app, _MCP_SERVER_MODE if _MCP_ONLY_PROCESS else "all")
@@ -372,6 +421,13 @@ if _MCP_SERVER_ENABLED:
             tags=[MCP_ACTION_TAG],
             mount_path="/api/mcp",
         )
+    elif _mcp_mode == "research":
+        _mount_mcp_server(
+            name="wukong-quant-research-actions",
+            description="Narrow, two-stage research actions (prepare + submit) for DSH tenants",
+            tags=[MCP_RESEARCH_TAG],
+            mount_path="/api/mcp",
+        )
     else:
         _mount_mcp_server(
             name="wukong-quant-read",
@@ -388,7 +444,7 @@ if _MCP_SERVER_ENABLED:
         # Backward-compatible combined endpoint for local/dev deployments.
         _mount_mcp_server(
             name="wukong-quant",
-            description="A-share quantitative finance tools (read + actions)",
-            tags=[MCP_READ_TAG, MCP_ACTION_TAG],
+            description="A-share quantitative finance tools (read + actions + research)",
+            tags=[MCP_READ_TAG, MCP_ACTION_TAG, MCP_RESEARCH_TAG],
             mount_path="/api/mcp",
         )

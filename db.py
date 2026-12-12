@@ -164,6 +164,8 @@ def get_trading_db_collections() -> Dict[str, Collection]:
         "portfolio_research_jobs": trading_db["portfolio_research_jobs"],
         "portfolio_research_results": trading_db["portfolio_research_results"],
         "portfolio_research_reviews": trading_db["portfolio_research_reviews"],
+        # DSH prepare/submit hand-off: short-lived, single-use specs.
+        "research_preparations": trading_db["research_preparations"],
         # Factor backtest queue: enqueued here, drained by the
         # quant-factor-researcher worker, which also publishes factor_catalog.
         "factor_backtest_jobs": trading_db["factor_backtest_jobs"],
