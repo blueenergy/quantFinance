@@ -320,6 +320,52 @@ def _serialize_corporate(doc: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _attach_pdf_evidence(docs: List[Dict[str, Any]]) -> None:
+    """Attach CNINFO PDF/detail links to Eastmoney event rows.
+
+    Read-time lookup only: ``corporate_announcements`` stays the event layer,
+    ``announcements`` stays the official raw layer.  Match on
+    ``(ts_code, ann_date, title_norm)`` first, then ``(ts_code, title_norm)``.
+    """
+    codes = {d.get("ts_code") for d in docs if d.get("ts_code")}
+    dates = {d.get("ann_date") for d in docs if d.get("ann_date")}
+    if not codes or not dates:
+        return
+    try:
+        raw_docs = list(
+            get_data_db()["announcements"].find(
+                {"ts_code": {"$in": list(codes)}, "ann_date": {"$in": list(dates)}},
+                {"_id": 0, "ts_code": 1, "ann_date": 1, "title_norm": 1,
+                 "url": 1, "detail_url": 1},
+            )
+        )
+    except Exception:
+        return
+
+    exact: Dict[tuple, Dict[str, Any]] = {}
+    loose: Dict[tuple, Dict[str, Any]] = {}
+    for row in raw_docs:
+        title_norm = str(row.get("title_norm") or "")
+        if not title_norm:
+            continue
+        exact[(row.get("ts_code"), row.get("ann_date"), title_norm)] = row
+        loose.setdefault((row.get("ts_code"), title_norm), row)
+
+    for doc in docs:
+        if doc.get("pdf_url"):
+            continue
+        title_norm = str(doc.get("title_norm") or "")
+        if not title_norm:
+            continue
+        hit = exact.get((doc.get("ts_code"), doc.get("ann_date"), title_norm))
+        if not hit:
+            hit = loose.get((doc.get("ts_code"), title_norm))
+        if hit:
+            doc["pdf_url"] = str(hit.get("url") or "")
+            doc["pdf_detail_url"] = str(hit.get("detail_url") or "")
+            doc["pdf_source"] = "cninfo"
+
+
 def query_corporate_events(
     *,
     from_date: Optional[str] = None,
@@ -373,7 +419,9 @@ def query_corporate_events(
         .sort([("ann_date", -1), ("importance", -1), ("_id", -1)])
         .limit(limit)
     )
-    events = [_serialize_corporate(doc) for doc in cursor]
+    docs = list(cursor)
+    _attach_pdf_evidence(docs)
+    events = [_serialize_corporate(doc) for doc in docs]
     return {
         "from": from_s,
         "to": to_s,

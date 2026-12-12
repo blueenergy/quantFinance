@@ -243,6 +243,8 @@ def get_data_db():
         "sentiment_docs_raw": data_db["sentiment_docs_raw"],
         # Investor Q&A raw layer (read by sentiment_board raw fallback)
         "irm_qa": data_db["irm_qa"],
+        # CNINFO announcement raw layer (PDF evidence lookup for corporate events)
+        "announcements": data_db["announcements"],
         # Market data
         "volume_price": data_db["volume_price"],
         "hk_volume_price": data_db["hk_volume_price"],
