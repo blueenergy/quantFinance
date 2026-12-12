@@ -46,6 +46,7 @@ from routers.theme_lag_validation_subscription import router as theme_lag_valida
 from routers.user_config import router as user_config_router
 from routers.user_notify import user_router as user_notify_router, admin_router as user_notify_admin_router
 from routers.stock import router as stock_router
+from routers.industry_chain import router as industry_chain_router
 from routers.stock_workbench import router as stock_workbench_router
 from routers.fund_inventory import router as fund_inventory_router
 from routers.fund_copywork import router as fund_copywork_router
@@ -207,6 +208,7 @@ app.include_router(user_config_router, prefix="/api/user", tags=["用户配置"]
 app.include_router(user_notify_router, prefix="/api/user", tags=["通知绑定"])
 app.include_router(navigation_user_router, prefix="/api/user", tags=["主导航"])
 app.include_router(stock_router, prefix="/api/stock", tags=["股票"])
+app.include_router(industry_chain_router, prefix="/api/chain", tags=["产业链"])
 app.include_router(stock_workbench_router, prefix="/api/stock", tags=["股票工作台"])
 app.include_router(fund_inventory_router, prefix="/api", tags=["公募库存"])
 app.include_router(fund_copywork_router, prefix="/api", tags=["公募抄作业"])

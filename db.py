@@ -316,6 +316,10 @@ def get_data_db():
         "supply_chain_edge": data_db["supply_chain_edge"],
         "supply_chain_disclosure": data_db["supply_chain_disclosure"],
         "supply_chain_entity": data_db["supply_chain_entity"],
+        # Industry chain graph (written by quant-industry-chain build)
+        "chain_node": data_db["chain_node"],
+        "chain_edge": data_db["chain_edge"],
+        "company_product": data_db["company_product"],
         # Financial statements
         "financial_daily_basic": data_db["financial_daily_basic"],
         "financial_income": data_db["financial_income"],
