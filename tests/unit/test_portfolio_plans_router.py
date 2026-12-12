@@ -4639,6 +4639,143 @@ def test_list_portfolios_includes_live_and_paper_lineages(monkeypatch):
     assert paper["param_summary"] == "csi500 · Top30 · 10d · industry_capped"
 
 
+def test_list_portfolios_exposes_research_backtest_for_latest_preset(monkeypatch):
+    cols = _collections()
+    fin = _finance_collections()
+    data = _data_collections()
+    cols["portfolio_trade_plans"] = _Collection(
+        [
+            {
+                "plan_id": "paper-a",
+                "record_kind": "trade_plan",
+                "strategy_template_id": "st-paper",
+                "user_id": "user-1",
+                "base_date": "20250118",
+                "status": "executed_paper",
+                "params_hash": "hx-paper",
+                "preset_id": "research-preset",
+                "strategy_name": "ResearchCombo",
+                "params_snapshot": {"top_n": 20, "rebalance_days": 20, "construction_mode": "industry_neutral", "universe_index": "csi1000"},
+            },
+            {
+                "plan_id": "paper-b",
+                "record_kind": "trade_plan",
+                "strategy_template_id": "st-paper",
+                "user_id": "user-1",
+                "base_date": "20250122",
+                "status": "partially_executed",
+                "params_hash": "hx-paper",
+                "strategy_name": "ResearchCombo",
+                "params_snapshot": {"top_n": 20, "rebalance_days": 20, "construction_mode": "industry_neutral", "universe_index": "csi1000"},
+            },
+        ]
+    )
+    cols["portfolio_strategy_param_presets"] = _Collection(
+        [
+            {
+                "preset_id": "research-preset",
+                "strategy_template_id": "st-paper",
+                "user_id": "user-1",
+                "status": "draft",
+                "source": "portfolio_research_activation",
+                "research_job_id": "job-1",
+                "research_result_id": "result-1",
+                "backtest_summary": {
+                    "combo_key": "combo-1",
+                    "cumulative_return": 0.3684,
+                    "annualized_return": 0.0907,
+                    "max_drawdown": -0.1859,
+                    "sharpe": 0.5431,
+                    "index_excess_cumulative_return": 0.4108,
+                    "unrelated_field": "ignored",
+                },
+            }
+        ]
+    )
+    cols["portfolio_research_jobs"] = _Collection(
+        [
+            {
+                "job_id": "job-1",
+                "name": "csi1000 model research",
+                "status": "completed",
+                "start_date": "20230101",
+                "end_date": "20261108",
+                "result_id": "result-1",
+                "artifact": {"html_path": "job-1_result-1.html"},
+            }
+        ]
+    )
+    _patch_lineage_live_env(monkeypatch, cols, fin, data)
+
+    resp = asyncio.run(portfolio_plans.list_portfolios(current_user={"id": "user-1"}))
+    ports = resp["data"]["portfolios"]
+    paper = next(row for row in ports if row["params_hash"] == "hx-paper")
+
+    # The newest plan has no preset; the older sibling still supplies the
+    # lineage's preset and its research record.
+    assert paper["preset_id"] == "research-preset"
+    research = paper["research"]
+    assert research["job_id"] == "job-1"
+    assert research["job_name"] == "csi1000 model research"
+    assert research["job_status"] == "completed"
+    assert research["start_date"] == "20230101"
+    assert research["end_date"] == "20261108"
+    assert research["job_missing"] is False
+    assert research["metrics"]["cumulative_return"] == 0.3684
+    assert research["metrics"]["annualized_return"] == 0.0907
+    assert "unrelated_field" not in research["metrics"]
+
+
+def test_list_portfolios_keeps_research_metrics_when_job_was_deleted(monkeypatch):
+    cols = _collections()
+    fin = _finance_collections()
+    data = _data_collections()
+    cols["portfolio_trade_plans"] = _Collection(
+        [
+            {
+                "plan_id": "paper-a",
+                "record_kind": "trade_plan",
+                "strategy_template_id": "st-paper",
+                "user_id": "user-1",
+                "base_date": "20250118",
+                "status": "executed_paper",
+                "params_hash": "hx-paper",
+                "preset_id": "deleted-job-preset",
+                "strategy_name": "DeletedReportCombo",
+                "params_snapshot": {"top_n": 10, "rebalance_days": 10, "construction_mode": "top_n"},
+            },
+        ]
+    )
+    cols["portfolio_strategy_param_presets"] = _Collection(
+        [
+            {
+                "preset_id": "deleted-job-preset",
+                "strategy_template_id": "st-paper",
+                "user_id": "user-1",
+                "status": "draft",
+                "source": "portfolio_research",
+                "research_job_id": "job-deleted",
+                "backtest_summary": {"cumulative_return": 0.5},
+                "data_window": {"start_date": "20240101", "end_date": "20250101"},
+            }
+        ]
+    )
+    _patch_lineage_live_env(monkeypatch, cols, fin, data)
+
+    resp = asyncio.run(portfolio_plans.list_portfolios(current_user={"id": "user-1"}))
+    paper = next(
+        row for row in resp["data"]["portfolios"] if row["params_hash"] == "hx-paper"
+    )
+    research = paper["research"]
+
+    # The summary stays visible, but the dead job id is not handed to the
+    # frontend as a clickable link.
+    assert research["job_id"] is None
+    assert research["job_missing"] is True
+    assert research["start_date"] == "20240101"
+    assert research["metrics"]["cumulative_return"] == 0.5
+
+
 def test_list_portfolios_skips_cancelled_and_ledger_event_latest_plans(monkeypatch):
     # An abandoned off-cycle plan (e.g. a cancelled liquidation dated in the
     # future) or an external manual ledger record must not become the portfolio

@@ -5423,6 +5423,164 @@ def _latest_display_plan(
     ) if candidates else plans[0]
 
 
+RESEARCH_BACKTEST_METRIC_KEYS = (
+    "cumulative_return",
+    "annualized_return",
+    "max_drawdown",
+    "sharpe",
+    "calmar",
+    "index_excess_cumulative_return",
+    "excess_cumulative_return",
+    "benchmark_cumulative_return",
+    "annualized_index_benchmark_return",
+    "information_ratio",
+    "index_information_ratio",
+    "hit_rate",
+    "excess_hit_rate",
+    "index_excess_hit_rate",
+    "periods",
+    "span_years",
+    "top_n",
+    "rebalance_interval_days",
+    "construction_mode",
+    "score_variant",
+    "regime_mode",
+    "max_industry_weight",
+)
+
+
+def _latest_lineage_preset_id(plans: List[Dict[str, Any]]) -> str:
+    """Newest plan's preset_id for a lineage; falls back to older plans.
+
+    A plan without a preset (hand-built or pre-preset) must not hide the preset
+    carried by its siblings.
+    """
+    ordered = sorted(
+        plans,
+        key=lambda row: (str(row.get("base_date") or ""), str(row.get("created_at") or "")),
+        reverse=True,
+    )
+    for row in ordered:
+        preset_id = str(row.get("preset_id") or "")
+        if preset_id:
+            return preset_id
+    return ""
+
+
+def _portfolio_research_index(
+    trading_collections: Dict[str, Any],
+    preset_ids: List[str],
+) -> Dict[str, Dict[str, Any]]:
+    """Bulk-map preset_id -> research backtest reference for the overview.
+
+    The chain is plan.preset_id -> preset.research_job_id / backtest_summary.
+    Only presets with an explicit research job are included; seed/shadow
+    presets without one keep the overview clean. One query per collection.
+    """
+    if not preset_ids:
+        return {}
+    presets_coll = trading_collections.get("portfolio_strategy_param_presets")
+    if presets_coll is None:
+        return {}
+    presets = list(
+        presets_coll.find(
+            {"preset_id": {"$in": sorted(set(preset_ids))}},
+            {
+                "_id": 0,
+                "preset_id": 1,
+                "source": 1,
+                "status": 1,
+                "research_job_id": 1,
+                "research_result_id": 1,
+                "latest_research_job_id": 1,
+                "latest_research_result_id": 1,
+                "backtest_summary": 1,
+                "data_window": 1,
+            },
+        )
+    )
+    job_ids = sorted(
+        {
+            str(value)
+            for preset in presets
+            for value in (
+                preset.get("research_job_id"),
+                preset.get("latest_research_job_id"),
+            )
+            if value
+        }
+    )
+    jobs_coll = trading_collections.get("portfolio_research_jobs")
+    jobs_by_id: Dict[str, Dict[str, Any]] = {}
+    if job_ids and jobs_coll is not None:
+        for job in jobs_coll.find(
+            {"job_id": {"$in": job_ids}},
+            {
+                "_id": 0,
+                "job_id": 1,
+                "name": 1,
+                "status": 1,
+                "start_date": 1,
+                "end_date": 1,
+                "result_id": 1,
+                "artifact.html_path": 1,
+            },
+        ):
+            job_id = str(job.get("job_id") or "")
+            if job_id:
+                jobs_by_id[job_id] = job
+
+    by_preset: Dict[str, Dict[str, Any]] = {}
+    for preset in presets:
+        preset_id = str(preset.get("preset_id") or "")
+        if not preset_id:
+            continue
+        job_id = str(preset.get("research_job_id") or "")
+        result_id = str(preset.get("research_result_id") or "")
+        job = jobs_by_id.get(job_id) if job_id else None
+        if job is None:
+            # A deleted original report should not hide a newer evidence job.
+            latest_job_id = str(preset.get("latest_research_job_id") or "")
+            if latest_job_id:
+                job_id = latest_job_id
+                result_id = str(preset.get("latest_research_result_id") or result_id)
+                job = jobs_by_id.get(job_id)
+        if not job_id:
+            continue
+
+        summary = preset.get("backtest_summary")
+        if not isinstance(summary, dict):
+            summary = {}
+        metrics = {
+            key: summary.get(key)
+            for key in RESEARCH_BACKTEST_METRIC_KEYS
+            if summary.get(key) is not None
+        }
+        if job is None and not metrics:
+            continue
+
+        data_window = preset.get("data_window") or {}
+        if not isinstance(data_window, dict):
+            data_window = {}
+        by_preset[preset_id] = {
+            "preset_id": preset_id,
+            "source": preset.get("source"),
+            "preset_status": preset.get("status"),
+            "job_id": str(job.get("job_id") or "") if job else None,
+            "job_name": job.get("name") if job else None,
+            "job_status": job.get("status") if job else None,
+            "result_id": str(job.get("result_id") or result_id) if job else None,
+            "job_missing": bool(job_id and job is None),
+            "start_date": (job.get("start_date") if job else None)
+            or data_window.get("start_date"),
+            "end_date": (job.get("end_date") if job else None)
+            or data_window.get("end_date"),
+            "metrics": metrics,
+            "combo_key": summary.get("combo_key"),
+        }
+    return by_preset
+
+
 def _list_portfolios_payload(
     trading_collections: Dict[str, Any],
     finance_collections: Dict[str, Any],
@@ -5436,6 +5594,7 @@ def _list_portfolios_payload(
                 "plan_id": 1,
                 "strategy_template_id": 1,
                 "params_hash": 1,
+                "preset_id": 1,
                 "base_date": 1,
                 "strategy_name": 1,
                 "status": 1,
@@ -5462,6 +5621,16 @@ def _list_portfolios_payload(
             plan_group_by_id[str(plan.get("plan_id"))] = key
     if not groups:
         return []
+
+    preset_id_by_group: Dict[tuple, str] = {}
+    for key, lineage_rows in groups.items():
+        preset_id = _latest_lineage_preset_id(lineage_rows)
+        if preset_id:
+            preset_id_by_group[key] = preset_id
+    research_by_preset = _portfolio_research_index(
+        trading_collections,
+        list(preset_id_by_group.values()),
+    )
 
     strategy_template_ids = sorted({key[0] for key in groups})
     params_hashes = sorted({key[1] for key in groups})
@@ -5572,6 +5741,8 @@ def _list_portfolios_payload(
                 "rebalance_days": params.get("rebalance_days"),
                 "construction_mode": params.get("construction_mode"),
                 "model_id": params.get("model_id"),
+                "preset_id": preset_id_by_group.get(key),
+                "research": research_by_preset.get(preset_id_by_group.get(key, "")),
                 # Why this lineage exists: written by hand into
                 # portfolio_lineage_controls, not derived from params.
                 "narrative": lineage_control.get("narrative") or None,

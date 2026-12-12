@@ -72,7 +72,7 @@
 | 方法 | 路径 | 作用 |
 |---|---|---|
 | GET | `/portfolio/plans` (list) | 列出所有 lineage（含 `execution_venue`） |
-| GET | `/portfolio-plans/portfolios` | 轻量 lineage 列表（身份 + venue；无 paper 摘要） |
+| GET | `/portfolio-plans/portfolios` | 轻量 lineage 列表（身份 + venue + 参数来源的回测摘要/研究 job；无 paper 摘要） |
 | GET | `/portfolio-plans/plans/{plan_id}/portfolio-summary` | 延迟加载纸面快照、持仓数、权益、审批策略 |
 | GET | `/portfolio/live-portfolios` | 仅 `execution_venue == 'live'` 的组合 |
 | GET | `/plans/{plan_id}/bench` | 今日阵容（持仓首发）+ 替补席 |
