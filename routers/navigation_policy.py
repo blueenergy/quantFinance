@@ -41,6 +41,7 @@ KNOWN_MAIN_TABS: List[tuple] = [
     ("etf", True),
     ("earnings-hunter", True),
     ("shenwan-index", True),
+    ("industry-chain", True),
     ("history", False),
     ("stock-workbench", False),
     ("fund-inventory", False),

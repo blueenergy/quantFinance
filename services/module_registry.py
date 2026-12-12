@@ -64,6 +64,7 @@ DEFAULT_MODULE_CATALOG = [
     {"key": "etf", "title": "💰 ETF淘金", "group": "stock", "order": 20, "description": "ETF 份额、资金流与轮动机会。", "state": "subscribable", "quota": None},
     {"key": "earnings-hunter", "title": "🎯 财报猎手", "group": "stock", "order": 21, "description": "财报季的业绩超预期与预告信号。", "state": "subscribable", "quota": None},
     {"key": "shenwan-index", "title": "📊 申万行业研究", "group": "stock", "order": 22, "description": "申万一级/二级行业表现与轮动。", "state": "subscribable", "quota": None},
+    {"key": "industry-chain", "title": "🕸️ 产业链图谱", "group": "stock", "order": 22.5, "description": "产品级产业链图谱：节点层级、上下游投入关系与公司映射。", "state": "subscribable", "quota": None},
     {"key": "history", "title": "🔍 个股深度分析", "group": "stock", "order": 23, "description": "单只个股的历史行情与多维数据回看。", "state": "default", "quota": None},
     {"key": "stock-workbench", "title": "🔬 个股工作台", "group": "stock", "order": 24, "description": "把一只股票的价量、资金与基本面集中呈现。", "state": "subscribable", "quota": None},
     {"key": "fund-inventory", "title": "🗃️ 公募库存", "group": "screening", "order": 25, "description": "公募基金的持仓与调仓观察。", "state": "subscribable", "quota": None},

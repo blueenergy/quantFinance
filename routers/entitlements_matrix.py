@@ -59,6 +59,7 @@ _NAV_ROWS: List[Tuple[str, str, int]] = [
     ("etf", "💰 ETF淘金", 40),
     ("earnings-hunter", "🎯 财报猎手", 50),
     ("shenwan-index", "📊 申万行业指数", 55),
+    ("industry-chain", "🕸️ 产业链图谱", 56),
     ("stock-workbench", "🔬 个股工作台", 58),
     ("fund-inventory", "公募库存", 59),
     ("fund-copywork", "抄作业", 60),
