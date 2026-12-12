@@ -476,6 +476,44 @@ def test_list_portfolio_research_jobs_includes_timing_and_progress_fields(monkey
     assert job["progress_message"] == "loading stock scores"
 
 
+def test_list_portfolio_research_jobs_exposes_row_count_total(monkeypatch):
+    collections = _collections()
+    monkeypatch.setattr(portfolio_research, "get_trading_db_collections", lambda: collections)
+    monkeypatch.setattr(portfolio_research, "get_db_collections", lambda: {"stock_scores": _Collection()})
+    now = datetime(2026, 7, 5, 3, 30, 0)
+    collections["portfolio_research_jobs"].insert_one(
+        {
+            "job_id": "job-with-result",
+            "user_id": "user-1",
+            "name": "job with result",
+            "status": "completed",
+            "created_at": now,
+            "result_id": "result-1",
+        }
+    )
+    collections["portfolio_research_results"].insert_one(
+        {
+            "result_id": "result-1",
+            "job_id": "job-with-result",
+            "user_id": "user-1",
+            "row_count_total": 324,
+            "best_row": {"risk_adjusted_score": 1.2},
+        }
+    )
+
+    response = asyncio.run(
+        portfolio_research.list_portfolio_research_jobs(
+            status=None,
+            universe_index=None,
+            growth_cycle_weight=None,
+            limit=50,
+            current_user={"id": "user-1"},
+        )
+    )
+
+    assert response["data"][0]["row_count_total"] == 324
+
+
 @pytest.mark.unit
 def test_list_portfolio_research_jobs_filters_by_universe_and_growth_cycle_weight(monkeypatch):
     collections = _collections()

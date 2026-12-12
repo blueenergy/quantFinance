@@ -609,6 +609,7 @@ def _job_summary(job: Dict[str, Any], result: Optional[Dict[str, Any]] = None, s
     row["data_watermark"] = _normalized_watermark(job, result, stock_scores)
     if result:
         row["best_row"] = result.get("best_row")
+        row["row_count_total"] = result.get("row_count_total")
         row["candidate_strategy_config"] = result.get("candidate_strategy_config")
         row["published_preset_id"] = result.get("published_preset_id")
         row["published_status"] = result.get("published_status")
@@ -648,6 +649,7 @@ RESEARCH_RESULT_SUMMARY_PROJECTION = {
     "result_id": 1,
     "job_id": 1,
     "best_row": 1,
+    "row_count_total": 1,
     "candidate_strategy_config": 1,
     "published_preset_id": 1,
     "published_status": 1,
