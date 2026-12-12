@@ -21,6 +21,23 @@ router = APIRouter(prefix="/market", tags=["market-events"])
 
 _SH_TZ = ZoneInfo("Asia/Shanghai")
 
+# Mirrors quant_data_engine.market_events.normalizer — the API does not depend
+# on the engine package, so the two rules are kept in sync by hand.
+_PLACEHOLDER_RE = re.compile(r"[（(]\s*(?:预计|拟于|拟定|拟于|暂定|待定|初步|预计于)[^）)]*[）)]")
+_SYNTHETIC_TIMES = {"00:00", "12:02"}
+
+
+def _is_placeholder(title: Any) -> bool:
+    return bool(_PLACEHOLDER_RE.search(str(title or "")))
+
+
+def _has_synthetic_time(value: Any) -> bool:
+    if not isinstance(value, datetime):
+        return False
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(_SH_TZ).strftime("%H:%M") in _SYNTHETIC_TIMES
+
 
 class EnqueueBriefsRequest(BaseModel):
     min_importance: int = Field(4, ge=1, le=4)
@@ -56,6 +73,13 @@ def _serialize_event(doc: Dict[str, Any]) -> Dict[str, Any]:
     for variant in out.get("variants") or []:
         if isinstance(variant, dict) and "event_time" in variant:
             variant["event_time"] = _dt_to_utc_iso(variant.get("event_time"))
+    # Derived live rather than read from the document: rows written before the
+    # flags existed have no is_placeholder / time_is_default field, and the
+    # dashboard needs the answer for every row it renders.
+    out["is_placeholder"] = bool(doc.get("is_placeholder")) or _is_placeholder(doc.get("title"))
+    out["time_is_default"] = bool(doc.get("time_is_default")) or _has_synthetic_time(
+        doc.get("event_time")
+    )
     return out
 
 

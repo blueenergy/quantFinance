@@ -287,3 +287,28 @@ def test_outcome_audit_report(monkeypatch):
     assert report["market_events"]["by_outcome_status"]["matched"] == 1
     assert report["market_events"]["by_outcome_status"]["no_match"] == 1
     assert report["market_events"]["matched_samples"][0]["identity_key"] == "matched"
+
+
+def test_serialize_event_derives_placeholder_and_synthetic_time():
+    """Rows written before the flags existed still need the answer."""
+    doc = {
+        "_id": "x",
+        "title": "中共中央政治局会议（预计12月上旬召开）",
+        "event_time": datetime(2026, 12, 15, 4, 2),  # 12:02 CST — source default
+        "region": "CN",
+    }
+    out = me._serialize_event(doc)
+    assert out["is_placeholder"] is True
+    assert out["time_is_default"] is True
+
+
+def test_serialize_event_keeps_plain_titles_unflagged():
+    doc = {
+        "_id": "y",
+        "title": "英伟达财务团队预计将于周三提交季度财报文件（Form 10-Q）",
+        "event_time": datetime(2026, 12, 15, 13, 30),  # 21:30 CST — real time
+        "region": "US",
+    }
+    out = me._serialize_event(doc)
+    assert out["is_placeholder"] is False
+    assert out["time_is_default"] is False
