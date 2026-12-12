@@ -5563,6 +5563,141 @@ def test_list_portfolios_includes_param_summary_and_paper_holdings(monkeypatch):
     assert summary["paper_execution_mode"] == "manual_review"
 
 
+def test_list_portfolio_cards_batches_paper_and_live_summaries(monkeypatch):
+    cols = _collections()
+    fin = _finance_collections()
+    data = _data_collections()
+    cols["portfolio_trade_plans"] = _Collection(
+        [
+            {
+                "plan_id": "paper-a",
+                "record_kind": "trade_plan",
+                "plan_type": "rebalance",
+                "strategy_template_id": "st-paper",
+                "user_id": "user-1",
+                "base_date": "20250118",
+                "status": "executed_paper",
+                "params_hash": "hx-paper",
+                "strategy_name": "PaperCombo",
+                "params_snapshot": {"top_n": 20, "initial_capital": 1_000_000},
+            },
+            {
+                "plan_id": "live-a",
+                "record_kind": "trade_plan",
+                "plan_type": "rebalance",
+                "strategy_template_id": "st-live",
+                "user_id": "user-1",
+                "base_date": "20250118",
+                "status": "executed_paper",
+                "params_hash": "hx-live",
+                "strategy_name": "LiveCombo",
+                "params_snapshot": {"top_n": 10, "initial_capital": 1_000_000},
+            },
+        ]
+    )
+    cols["portfolio_paper_equity"].docs = [
+        {
+            "strategy_template_id": "st-paper",
+            "params_hash": "hx-paper",
+            "plan_id": "paper-a",
+            "user_id": "user-1",
+            "date": "20250118",
+            "equity": 1_000_000,
+            "cash": 200_000,
+            "market_value": 800_000,
+            "updated_at": "2025-01-18T09:00:00",
+        },
+        {
+            "strategy_template_id": "st-paper",
+            "params_hash": "hx-paper",
+            "plan_id": "paper-a",
+            "user_id": "user-1",
+            "date": "20250119",
+            "equity": 1_012_000,
+            "cash": 200_000,
+            "market_value": 812_000,
+            "updated_at": "2025-01-19T09:00:00",
+        },
+    ]
+    cols["portfolio_paper_positions"].docs = [
+        {
+            "strategy_template_id": "st-paper",
+            "params_hash": "hx-paper",
+            "plan_id": "paper-a",
+            "user_id": "user-1",
+            "as_of_date": "20250119",
+            "positions": [
+                {"symbol": "000001.SZ", "shares": 100},
+                {"symbol": "600000.SH", "shares": 0},
+            ],
+        },
+    ]
+    cols["portfolio_live_equity"].docs = [
+        {
+            "plan_id": "live-a",
+            "user_id": "user-1",
+            "date": "20250118",
+            "equity": 1_000_000,
+            "cash": 100_000,
+            "market_value": 900_000,
+            "updated_at": "2025-01-18T09:00:00",
+        },
+        {
+            "plan_id": "live-a",
+            "user_id": "user-1",
+            "date": "20250119",
+            "equity": 1_020_000,
+            "cash": 100_000,
+            "market_value": 920_000,
+            "updated_at": "2025-01-19T09:00:00",
+        },
+    ]
+    cols["portfolio_live_snapshots"].docs = [
+        {
+            "strategy_template_id": "st-live",
+            "params_hash": "hx-live",
+            "user_id": "user-1",
+            "positions": [
+                {"symbol": "000001.SZ", "shares": 100},
+                {"symbol": "600000.SH", "shares": 0},
+            ],
+            "book_equity": {"initial_capital": 1_000_000, "cash": 100_000},
+        },
+    ]
+    fin["trade_signals"].docs = [
+        {
+            "order_id": "live-order",
+            "user_id": "user-1",
+            "mode": "live",
+            "plan_id": "live-a",
+            "securities_account_id": "acct-1",
+        },
+    ]
+    _patch_lineage_live_env(monkeypatch, cols, fin, data)
+
+    resp = asyncio.run(portfolio_plans.list_portfolio_cards(current_user={"id": "user-1"}))
+    cards = {row["params_hash"]: row for row in resp["data"]["cards"]}
+
+    paper = cards["hx-paper"]
+    assert paper["execution_venue"] == "paper"
+    assert paper["as_of_date"] == "20250119"
+    assert paper["equity"] == 1_012_000
+    assert paper["market_value"] == 812_000
+    assert paper["holding_count"] == 1
+    assert paper["equity_source"] == "portfolio_paper_equity"
+    assert paper["initial_capital"] == 1_000_000
+    assert [row["equity"] for row in paper["equity_rows"]] == [1_000_000, 1_012_000]
+
+    live = cards["hx-live"]
+    assert live["execution_venue"] == "live"
+    assert live["as_of_date"] == "20250119"
+    assert live["equity"] == 1_020_000
+    assert live["market_value"] == 920_000
+    assert live["holding_count"] == 1
+    assert live["equity_source"] == "portfolio_live_equity_legacy"
+    assert [row["equity"] for row in live["equity_rows"]] == [1_000_000, 1_020_000]
+
+
 def test_lineage_paper_positions_returns_latest_snapshot(monkeypatch):
     cols = _collections()
     fin = _finance_collections()

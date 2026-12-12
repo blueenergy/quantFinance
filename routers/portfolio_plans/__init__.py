@@ -6560,11 +6560,13 @@ from . import paper as _paper  # noqa: E402
 from . import views as _views  # noqa: E402
 from . import ledger as _ledger  # noqa: E402
 from . import publishing as _publishing  # noqa: E402
+from . import cards as _cards  # noqa: E402
 
 router.include_router(_paper.router)
 router.include_router(_views.router)
 router.include_router(_ledger.router)
 router.include_router(_publishing.router)
+router.include_router(_cards.router)
 
 # Backward-compat re-exports: unit tests and tools reference these paper-domain
 # symbols through the ``portfolio_plans`` package namespace.
@@ -6584,6 +6586,7 @@ get_portfolio_plan_live_executions = _views.get_portfolio_plan_live_executions
 get_portfolio_plan_live_equity = _views.get_portfolio_plan_live_equity
 get_portfolio_plan_live_realtime_equity = _views.get_portfolio_plan_live_realtime_equity
 list_portfolios = _views.list_portfolios
+list_portfolio_cards = _cards.list_portfolio_cards
 get_portfolio_plan_summary = _views.get_portfolio_plan_summary
 list_live_portfolios = _views.list_live_portfolios
 get_portfolio_plan_lineage_timeline = _views.get_portfolio_plan_lineage_timeline
