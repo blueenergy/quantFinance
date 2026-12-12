@@ -11,7 +11,7 @@ The board is descriptive only. It is not a trading signal.
 from __future__ import annotations
 
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Query
@@ -331,6 +331,38 @@ async def get_irm_qa_summary(
     return query_irm_qa_summary(date=date, scope=scope, symbol=symbol, limit=limit)
 
 
+def _query_irm_qa_raw(symbol: str, date: str, days: int = 7) -> Optional[Dict[str, Any]]:
+    """Fallback: recent raw Q&A for a symbol without an LLM summary."""
+    try:
+        end = datetime.strptime(date, "%Y%m%d")
+    except (TypeError, ValueError):
+        end = datetime.now()
+    start = (end - timedelta(days=days)).strftime("%Y%m%d")
+    col = get_data_db()["irm_qa"]
+    query = {"ts_code": symbol, "answer_date": {"$gte": start}}
+    try:
+        count = col.count_documents(query)
+        if count <= 0:
+            return None
+        latest = col.find_one(
+            query,
+            {"_id": 0, "q": 1, "a": 1, "answer_date": 1, "url": 1},
+            sort=[("answer_date", -1)],
+        )
+    except Exception:
+        return None
+    if not latest:
+        return None
+    return {
+        "qa_count": count,
+        "window_days": days,
+        "latest_q": str(latest.get("q") or "")[:200],
+        "latest_a": str(latest.get("a") or "")[:300],
+        "answer_date": latest.get("answer_date"),
+        "url": latest.get("url"),
+    }
+
+
 def query_irm_qa_summary(*, date: Optional[str] = None, scope: str = "all",
                          symbol: Optional[str] = None, limit: int = 50) -> Dict[str, Any]:
     analyzer = get_analyzer_db()
@@ -371,6 +403,16 @@ def query_irm_qa_summary(*, date: Optional[str] = None, scope: str = "all",
             else:
                 message = "AI 问答摘要生成失败，请稍后重试"
             return {"success": False, "date": date, "status": "failed", "message": message}
+        if symbol:
+            raw = _query_irm_qa_raw(str(symbol).strip(), date)
+            if raw:
+                return {
+                    "success": False,
+                    "date": date,
+                    "status": "raw_only",
+                    "message": f"暂无 AI 摘要；近 {raw['window_days']} 日有 {raw['qa_count']} 条问答",
+                    "raw": raw,
+                }
         return {"success": False, "date": date, "status": "not_found", "message": "暂无问答摘要"}
 
     meta = analyzer["irm_qa_summary_meta"].find_one({"trade_date": date}, {"_id": 0})
