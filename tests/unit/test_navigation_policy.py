@@ -23,7 +23,7 @@ def _visible(user):
 @pytest.mark.unit
 def test_admin_sees_everything_but_closed():
     ids = _visible({"is_admin": True})
-    assert len(ids) == 53                      # 58 个已知 tab，5 个 closed
+    assert len(ids) == 54                      # 59 个已知 tab，5 个 closed
     assert "etf" in ids
     assert "corporate-events" in ids
     assert "sentiment-board" in ids
