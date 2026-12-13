@@ -22,6 +22,10 @@ from pymongo import ASCENDING, DESCENDING
 
 from auth import get_current_user
 from services.module_registry import require_module_quota, consume_module_quota
+from services.portfolio_lineage_state import (
+    VALID_EXECUTION_VENUES,
+    resolve_execution_venue,
+)
 from db import get_db_collections, get_ml_db_collections, get_trading_db_collections
 from services import portfolio_research_s3 as research_s3
 from services.model_registry_lifecycle import transition_model
@@ -638,6 +642,291 @@ def _job_summary(job: Dict[str, Any], result: Optional[Dict[str, Any]] = None, s
         row["published_at"] = result.get("published_at")
         row["publish_action"] = result.get("publish_action")
     return row
+
+
+_DEPLOYMENT_PAPER_STATUSES = frozenset({"executed_paper", "partially_executed"})
+
+
+def _deployment_plan_is_paper(row: Dict[str, Any]) -> bool:
+    """Mirror portfolio_plans._plan_is_paper_activity without importing it.
+
+    `approved` counts only for rolling-paper lineages; an approved plan on an
+    account-equity lineage is still gated on live signals.
+    """
+
+    status = str(row.get("status") or "")
+    if status in _DEPLOYMENT_PAPER_STATUSES:
+        return True
+    if status != "approved":
+        return False
+    capital_basis = row.get("capital_basis") or (
+        (row.get("params_snapshot") or {}).get("capital_basis")
+    )
+    return str(capital_basis or "") == "rolling_paper"
+
+
+def _deployment_venue_by_lineage(
+    collections: Dict[str, Any],
+    finance_collections: Dict[str, Any],
+    user_id: str,
+    lineage_plans: Dict[tuple, List[Dict[str, Any]]],
+) -> Dict[tuple, str]:
+    controls_coll = collections.get("portfolio_lineage_controls")
+    strategy_ids = sorted({key[0] for key in lineage_plans})
+    params_hashes = sorted({key[1] for key in lineage_plans})
+    control_by_key: Dict[tuple, Dict[str, Any]] = {}
+    if controls_coll is not None and lineage_plans:
+        for control in controls_coll.find(
+            {
+                "user_id": user_id,
+                "strategy_template_id": {"$in": strategy_ids},
+                "params_hash": {"$in": params_hashes},
+            },
+            {
+                "_id": 0,
+                "strategy_template_id": 1,
+                "params_hash": 1,
+                "execution_venue": 1,
+            },
+        ):
+            key = (
+                str(control.get("strategy_template_id") or ""),
+                str(control.get("params_hash") or ""),
+            )
+            if key in lineage_plans:
+                control_by_key[key] = control
+
+    venue_by_key: Dict[tuple, str] = {}
+    probe_keys = []
+    for key in lineage_plans:
+        stored = (control_by_key.get(key) or {}).get("execution_venue")
+        if stored in VALID_EXECUTION_VENUES:
+            venue_by_key[key] = str(stored)
+        else:
+            probe_keys.append(key)
+
+    live_plan_ids: set = set()
+    signals_coll = (finance_collections or {}).get("trade_signals")
+    if probe_keys and signals_coll is not None:
+        probe_plan_ids = [
+            plan.get("plan_id")
+            for key in probe_keys
+            for plan in lineage_plans.get(key, [])
+            if plan.get("plan_id")
+        ]
+        if probe_plan_ids:
+            live_plan_ids = {
+                str(plan_id)
+                for plan_id in signals_coll.distinct(
+                    "plan_id",
+                    {
+                        "user_id": user_id,
+                        "plan_id": {"$in": probe_plan_ids},
+                        "mode": "live",
+                    },
+                )
+                if plan_id
+            }
+
+    for key, plans in lineage_plans.items():
+        if key in venue_by_key:
+            continue
+        has_live = any(str(plan.get("plan_id")) in live_plan_ids for plan in plans)
+        has_paper = any(_deployment_plan_is_paper(plan) for plan in plans)
+        latest = plans[-1] if plans else {}
+        capital_basis = latest.get("capital_basis") or (
+            (latest.get("params_snapshot") or {}).get("capital_basis")
+        )
+        venue_by_key[key] = resolve_execution_venue(
+            control_by_key.get(key),
+            has_live_signals=has_live,
+            has_paper_activity=has_paper,
+            capital_basis=capital_basis,
+        )
+    return venue_by_key
+
+
+def _attach_research_deployment(
+    collections: Dict[str, Any],
+    finance_collections: Dict[str, Any],
+    user_id: str,
+    jobs: List[Dict[str, Any]],
+) -> None:
+    """Attach research -> preset -> plan -> lineage deployment chain to jobs.
+
+    Uses the preset-side ``research_job_id`` / ``research_result_id`` joins
+    because ``portfolio_research_results.published_preset_id`` is not populated
+    reliably. Venue comes from the lineage control, or a batched live-signal
+    probe plus paper plan statuses when the control has no stored venue.
+    """
+
+    if not jobs:
+        return
+    presets_coll = collections.get("portfolio_strategy_param_presets")
+    plans_coll = collections.get("portfolio_trade_plans")
+    if presets_coll is None or plans_coll is None:
+        return
+
+    job_ids = {str(job.get("job_id")) for job in jobs if job.get("job_id")}
+    result_ids = {str(job.get("result_id")) for job in jobs if job.get("result_id")}
+    result_to_job = {
+        str(job.get("result_id")): str(job.get("job_id"))
+        for job in jobs
+        if job.get("result_id") and job.get("job_id")
+    }
+    clauses = []
+    if job_ids:
+        clauses.append({"research_job_id": {"$in": sorted(job_ids)}})
+        clauses.append({"latest_research_job_id": {"$in": sorted(job_ids)}})
+    if result_ids:
+        clauses.append({"research_result_id": {"$in": sorted(result_ids)}})
+        clauses.append({"latest_research_result_id": {"$in": sorted(result_ids)}})
+    if not clauses:
+        return
+
+    presets = list(
+        presets_coll.find(
+            {"$or": clauses},
+            {
+                "_id": 0,
+                "preset_id": 1,
+                "status": 1,
+                "strategy_template_id": 1,
+                "research_job_id": 1,
+                "latest_research_job_id": 1,
+                "research_result_id": 1,
+                "latest_research_result_id": 1,
+                "research_combo_key": 1,
+            },
+        )
+    )
+    preset_job: Dict[str, str] = {}
+    for preset in presets:
+        preset_id = str(preset.get("preset_id") or "")
+        if not preset_id:
+            continue
+        for field in ("research_job_id", "latest_research_job_id"):
+            value = str(preset.get(field) or "")
+            if value and value in job_ids:
+                preset_job[preset_id] = value
+                break
+        if preset_id in preset_job:
+            continue
+        for field in ("research_result_id", "latest_research_result_id"):
+            value = str(preset.get(field) or "")
+            if value and value in result_to_job:
+                preset_job[preset_id] = result_to_job[value]
+                break
+    if not preset_job:
+        return
+
+    plan_projection = {
+        "_id": 0,
+        "plan_id": 1,
+        "preset_id": 1,
+        "strategy_template_id": 1,
+        "params_hash": 1,
+        "base_date": 1,
+        "created_at": 1,
+        "status": 1,
+        "capital_basis": 1,
+        "params_snapshot": 1,
+    }
+    plans = list(
+        plans_coll.find(
+            {"user_id": user_id, "preset_id": {"$in": sorted(preset_job)}},
+            plan_projection,
+        )
+    )
+    plans_by_preset: Dict[str, List[Dict[str, Any]]] = {}
+    lineage_plans: Dict[tuple, List[Dict[str, Any]]] = {}
+    for plan in plans:
+        preset_id = str(plan.get("preset_id") or "")
+        if not preset_id:
+            continue
+        plans_by_preset.setdefault(preset_id, []).append(plan)
+        key = (
+            str(plan.get("strategy_template_id") or ""),
+            str(plan.get("params_hash") or ""),
+        )
+        if key[0] and key[1]:
+            lineage_plans.setdefault(key, []).append(plan)
+
+    def _plan_sort_key(row: Dict[str, Any]):
+        return (
+            str(row.get("base_date") or ""),
+            str(row.get("created_at") or ""),
+        )
+
+    for rows in plans_by_preset.values():
+        rows.sort(key=_plan_sort_key)
+    for rows in lineage_plans.values():
+        rows.sort(key=_plan_sort_key)
+
+    venues = _deployment_venue_by_lineage(
+        collections, finance_collections, user_id, lineage_plans
+    )
+    preset_blocks: Dict[str, List[Dict[str, Any]]] = {}
+    for preset in presets:
+        preset_id = str(preset.get("preset_id") or "")
+        job_id = preset_job.get(preset_id)
+        if not job_id:
+            continue
+        plans_for_preset = plans_by_preset.get(preset_id, [])
+        latest = plans_for_preset[-1] if plans_for_preset else {}
+        strategy_template_id = str(
+            latest.get("strategy_template_id")
+            or preset.get("strategy_template_id")
+            or ""
+        )
+        params_hash = str(latest.get("params_hash") or "")
+        lineage_key = (strategy_template_id, params_hash)
+        preset_blocks.setdefault(job_id, []).append(
+            {
+                "preset_id": preset_id,
+                "status": preset.get("status"),
+                "combo_key": preset.get("research_combo_key"),
+                "plan_count": len(plans_for_preset),
+                "latest_plan_id": latest.get("plan_id"),
+                "latest_plan_base_date": latest.get("base_date"),
+                "latest_plan_status": latest.get("status"),
+                "strategy_template_id": strategy_template_id,
+                "params_hash": params_hash,
+                "portfolio_key": (
+                    f"{strategy_template_id}:{params_hash}"
+                    if strategy_template_id and params_hash
+                    else None
+                ),
+                "execution_venue": venues.get(lineage_key) if plans_for_preset else None,
+            }
+        )
+
+    for job in jobs:
+        blocks = sorted(
+            preset_blocks.get(str(job.get("job_id")), []),
+            key=lambda row: (str(row.get("latest_plan_base_date") or ""), row.get("preset_id") or ""),
+            reverse=True,
+        )
+        active = [row for row in blocks if row.get("plan_count")]
+        job["deployment"] = {
+            "preset_count": len(blocks),
+            "plan_count": sum(int(row.get("plan_count") or 0) for row in blocks),
+            "has_live": any(
+                row.get("execution_venue") == "live" for row in active
+            ),
+            "has_paper": any(
+                row.get("execution_venue") == "paper" for row in active
+            ),
+            "latest_base_date": next(
+                (
+                    row.get("latest_plan_base_date")
+                    for row in active
+                    if row.get("latest_plan_base_date")
+                ),
+                None,
+            ),
+            "presets": blocks,
+        }
 
 
 RESEARCH_JOB_LIST_PROJECTION = {
@@ -2272,8 +2561,16 @@ async def list_portfolio_research_jobs(
         row.get("result_id"): row
         for row in collections["portfolio_research_results"].find({"result_id": {"$in": result_ids}}, RESEARCH_RESULT_SUMMARY_PROJECTION)
     } if result_ids else {}
-    stock_scores = get_db_collections()["stock_scores"]
-    return {"success": True, "data": _jsonable([_job_summary(job, results.get(job.get("result_id")), stock_scores) for job in jobs])}
+    finance_collections = get_db_collections()
+    stock_scores = finance_collections["stock_scores"]
+    summaries = [
+        _job_summary(job, results.get(job.get("result_id")), stock_scores)
+        for job in jobs
+    ]
+    _attach_research_deployment(
+        collections, finance_collections, user_id, summaries
+    )
+    return {"success": True, "data": _jsonable(summaries)}
 
 
 def _normalize_growth_cycle_weight(value: Optional[str]) -> Optional[str]:
@@ -2296,8 +2593,11 @@ async def get_portfolio_research_job(job_id: str, current_user: dict = Depends(g
     result = None
     if job.get("result_id"):
         result = collections["portfolio_research_results"].find_one({"result_id": job["result_id"], "user_id": user_id}, RESEARCH_RESULT_SUMMARY_PROJECTION)
-    stock_scores = get_db_collections()["stock_scores"]
-    return {"success": True, "data": _jsonable(_job_summary(job, result, stock_scores))}
+    finance_collections = get_db_collections()
+    stock_scores = finance_collections["stock_scores"]
+    summary = _job_summary(job, result, stock_scores)
+    _attach_research_deployment(collections, finance_collections, user_id, [summary])
+    return {"success": True, "data": _jsonable(summary)}
 
 
 @router.get("/jobs/{job_id}/results")

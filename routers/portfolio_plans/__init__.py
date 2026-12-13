@@ -5524,6 +5524,7 @@ def _portfolio_research_index(
                 "end_date": 1,
                 "result_id": 1,
                 "artifact.html_path": 1,
+                "params": 1,
             },
         ):
             job_id = str(job.get("job_id") or "")
@@ -5571,6 +5572,9 @@ def _portfolio_research_index(
             "job_status": job.get("status") if job else None,
             "result_id": str(job.get("result_id") or result_id) if job else None,
             "job_missing": bool(job_id and job is None),
+            "evaluation_protocol": (
+                (job.get("params") or {}).get("evaluation_protocol") if job else None
+            ),
             "start_date": (job.get("start_date") if job else None)
             or data_window.get("start_date"),
             "end_date": (job.get("end_date") if job else None)

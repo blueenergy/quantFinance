@@ -373,6 +373,103 @@ def test_research_scorecard_reports_cluster_median(monkeypatch):
     assert scorecard["evaluation"]["declared"] is True
 
 
+def test_list_research_jobs_exposes_deployment_chain(monkeypatch):
+    collections = _collections()
+    finance = {"stock_scores": _Collection(), "trade_signals": _Collection()}
+    monkeypatch.setattr(portfolio_research, "get_trading_db_collections", lambda: collections)
+    monkeypatch.setattr(portfolio_research, "get_db_collections", lambda: finance)
+    now = datetime(2026, 7, 5, 3, 30, 0)
+
+    collections["portfolio_research_jobs"].insert_one(
+        {
+            "job_id": "job-live",
+            "user_id": "user-1",
+            "name": "live research",
+            "status": "completed",
+            "created_at": now,
+            "result_id": "result-live",
+            "params": {"evaluation_protocol": "oos_holdout"},
+        }
+    )
+    collections["portfolio_research_results"].insert_one(
+        {
+            "result_id": "result-live",
+            "job_id": "job-live",
+            "user_id": "user-1",
+            "row_count_total": 10,
+            "best_row": {"risk_adjusted_score": 1.0},
+        }
+    )
+    collections["portfolio_strategy_param_presets"].insert_one(
+        {
+            "preset_id": "preset-live",
+            "strategy_template_id": "st-live",
+            "status": "draft",
+            "research_job_id": "job-live",
+            "research_result_id": "result-live",
+            "research_combo_key": "combo-live",
+        }
+    )
+    collections["portfolio_trade_plans"].insert_one(
+        {
+            "plan_id": "plan-1",
+            "preset_id": "preset-live",
+            "strategy_template_id": "st-live",
+            "params_hash": "hx-live",
+            "user_id": "user-1",
+            "base_date": "20261201",
+            "created_at": "2026-12-01T00:00:00",
+            "status": "executed_live",
+            "capital_basis": "account_equity",
+        }
+    )
+    collections["portfolio_trade_plans"].insert_one(
+        {
+            "plan_id": "plan-2",
+            "preset_id": "preset-live",
+            "strategy_template_id": "st-live",
+            "params_hash": "hx-live",
+            "user_id": "user-1",
+            "base_date": "20261211",
+            "created_at": "2026-12-11T00:00:00",
+            "status": "generated",
+            "capital_basis": "account_equity",
+        }
+    )
+    collections["portfolio_lineage_controls"].insert_one(
+        {
+            "user_id": "user-1",
+            "strategy_template_id": "st-live",
+            "params_hash": "hx-live",
+            "execution_venue": "live",
+        }
+    )
+
+    response = asyncio.run(
+        portfolio_research.list_portfolio_research_jobs(
+            status=None,
+            universe_index=None,
+            growth_cycle_weight=None,
+            limit=50,
+            current_user={"id": "user-1"},
+        )
+    )
+    job = response["data"][0]
+    deployment = job["deployment"]
+
+    assert deployment["preset_count"] == 1
+    assert deployment["plan_count"] == 2
+    assert deployment["has_live"] is True
+    assert deployment["has_paper"] is False
+    assert deployment["latest_base_date"] == "20261211"
+    preset = deployment["presets"][0]
+    assert preset["preset_id"] == "preset-live"
+    assert preset["status"] == "draft"
+    assert preset["latest_plan_status"] == "generated"
+    assert preset["portfolio_key"] == "st-live:hx-live"
+    assert preset["execution_venue"] == "live"
+
+
 @pytest.mark.unit
 def test_research_selection_models_defaults_and_dynamic_validation():
     create_defaults = portfolio_research.CreateResearchJobRequest(

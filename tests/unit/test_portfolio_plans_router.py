@@ -4702,6 +4702,7 @@ def test_list_portfolios_exposes_research_backtest_for_latest_preset(monkeypatch
                 "end_date": "20261108",
                 "result_id": "result-1",
                 "artifact": {"html_path": "job-1_result-1.html"},
+                "params": {"evaluation_protocol": "oos_holdout"},
             }
         ]
     )
@@ -4721,6 +4722,8 @@ def test_list_portfolios_exposes_research_backtest_for_latest_preset(monkeypatch
     assert research["start_date"] == "20230101"
     assert research["end_date"] == "20261108"
     assert research["job_missing"] is False
+    assert research["preset_status"] == "draft"
+    assert research["evaluation_protocol"] == "oos_holdout"
     assert research["metrics"]["cumulative_return"] == 0.3684
     assert research["metrics"]["annualized_return"] == 0.0907
     assert "unrelated_field" not in research["metrics"]
