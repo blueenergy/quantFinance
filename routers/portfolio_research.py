@@ -411,6 +411,17 @@ class ActivateResearchComboRequest(BaseModel):
         return normalized
 
 
+class CreateOosValidationRequest(BaseModel):
+    """Fixed-combo holdout check for a selected research row."""
+
+    row: Dict[str, Any] = Field(description="Selected result row identity from the source job")
+    selection_start_date: Optional[str] = None
+    selection_end_date: Optional[str] = None
+    holdout_start_date: str
+    holdout_end_date: str
+    name: Optional[str] = None
+
+
 class PublishResearchResultRequest(BaseModel):
     status: str = Field(default="draft", pattern="^(draft|enabled)$")
     preset_id: Optional[str] = None
@@ -685,6 +696,31 @@ def _research_study_key(job: Dict[str, Any]) -> str:
         params, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+
+
+_OOS_FIXED_COMBO_KEYS = (
+    "top_n",
+    "rebalance_interval_days",
+    "variant",
+    "construction_mode",
+    "max_industry_weight",
+    "trailing_stop_pct",
+    "regime_mode",
+    "regime_rule",
+    "volatility_mode",
+    "target_vol_annual",
+    "selection_mode",
+    "threshold_lookback_days",
+    "max_positions",
+    "score_variant",
+    "score_column",
+    "entry_stock_filter",
+    "path_gate",
+)
+
+
+def _fixed_combo_from_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    return {key: row.get(key) for key in _OOS_FIXED_COMBO_KEYS if key in row}
 
 
 def _job_summary(job: Dict[str, Any], result: Optional[Dict[str, Any]] = None, stock_scores: Any = None) -> Dict[str, Any]:
@@ -1019,6 +1055,9 @@ RESEARCH_JOB_LIST_PROJECTION = {
     "progress_message": 1,
     "data_watermark": 1,
     "rerun_of_job_id": 1,
+    "job_kind": 1,
+    "selection_job_id": 1,
+    "selection_result_id": 1,
 }
 
 
@@ -1985,6 +2024,104 @@ def _build_recommendation(
     }
 
 
+_OOS_COMPARISON_METRIC_KEYS = (
+    "cumulative_return",
+    "index_excess_cumulative_return",
+    "annualized_return",
+    "annualized_index_benchmark_return",
+    "annualized_excess",
+    "max_drawdown",
+    "sharpe",
+    "index_information_ratio",
+    "periods",
+    "span_years",
+)
+
+
+def _oos_row_metrics(row: Dict[str, Any]) -> Dict[str, Any]:
+    annualized = _finite_number(row.get("annualized_return"))
+    benchmark = _finite_number(row.get("annualized_index_benchmark_return"))
+    metrics = {
+        "cumulative_return": _finite_number(row.get("cumulative_return")),
+        "index_excess_cumulative_return": _finite_number(
+            row.get("index_excess_cumulative_return")
+        ),
+        "annualized_return": annualized,
+        "annualized_index_benchmark_return": benchmark,
+        "annualized_excess": (
+            annualized - benchmark
+            if annualized is not None and benchmark is not None
+            else None
+        ),
+        "max_drawdown": _finite_number(row.get("max_drawdown")),
+        "sharpe": _finite_number(row.get("sharpe")),
+        "index_information_ratio": _finite_number(
+            row.get("index_information_ratio", row.get("information_ratio"))
+        ),
+        "periods": _finite_number(row.get("periods")),
+        "span_years": _finite_number(row.get("span_years")),
+    }
+    return {key: metrics.get(key) for key in _OOS_COMPARISON_METRIC_KEYS}
+
+
+def _build_oos_comparison(
+    collections: Dict[str, Any],
+    job: Dict[str, Any],
+    result: Dict[str, Any],
+    rows: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    if str(job.get("job_kind") or "") != "oos_validation":
+        return None
+    source_job_id = str(job.get("selection_job_id") or "")
+    source = collections["portfolio_research_jobs"].find_one(
+        {"job_id": source_job_id, "user_id": job.get("user_id")}
+    ) if source_job_id else None
+    source_result = collections["portfolio_research_results"].find_one(
+        {"job_id": source_job_id, "user_id": job.get("user_id")}
+    ) if source_job_id else None
+    if not source or not source_result:
+        return {"source_missing": True, "source_job_id": source_job_id or None}
+    source_rows = _load_full_result_rows(source_result)
+    fixed_combo = (job.get("params") or {}).get("fixed_combo") or {}
+    selection_row = _match_selected_row(source_rows, fixed_combo)
+    if selection_row is None:
+        return {"source_missing": True, "source_job_id": source_job_id}
+    holdout_row = result.get("best_row") or (rows[0] if rows else {})
+    if not holdout_row:
+        return {"source_missing": True, "source_job_id": source_job_id}
+
+    selection = _oos_row_metrics(selection_row)
+    holdout = _oos_row_metrics(holdout_row)
+    delta = {
+        key: (
+            holdout.get(key) - selection.get(key)
+            if holdout.get(key) is not None and selection.get(key) is not None
+            else None
+        )
+        for key in _OOS_COMPARISON_METRIC_KEYS
+    }
+    params = job.get("params") or {}
+    return {
+        "source_job_id": source_job_id,
+        "source_result_id": source_result.get("result_id"),
+        "source_data_quality": _research_data_quality(source),
+        "selection": selection,
+        "holdout": holdout,
+        "delta": delta,
+        "selection_window": {
+            "start_date": params.get("selection_start_date")
+            or source.get("start_date"),
+            "end_date": params.get("selection_end_date")
+            or source.get("end_date"),
+        },
+        "holdout_window": {
+            "start_date": job.get("start_date"),
+            "end_date": job.get("end_date"),
+        },
+        "row": fixed_combo,
+    }
+
+
 def _build_research_scorecard(
     job: Dict[str, Any], result: Dict[str, Any], rows: List[Dict[str, Any]]
 ) -> Dict[str, Any]:
@@ -2887,6 +3024,107 @@ async def rerun_portfolio_research_job(
     return {"success": True, "data": _jsonable(job)}
 
 
+@router.post("/jobs/{job_id}/oos-validation")
+async def create_portfolio_research_oos_validation(
+    job_id: str,
+    request: CreateOosValidationRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    """Create a fixed-combo holdout job from a selected source row."""
+
+    require_module_quota(current_user, "portfolio-research")
+    collections = get_trading_db_collections()
+    _ensure_research_indexes(collections)
+    user_id = _current_user_id(current_user)
+    source = collections["portfolio_research_jobs"].find_one(
+        {"job_id": job_id, "user_id": user_id}
+    )
+    if not source:
+        raise HTTPException(status_code=404, detail="research job not found")
+    if str(source.get("status") or "") != "completed" or not source.get("result_id"):
+        raise HTTPException(status_code=409, detail="source research result is not ready")
+    result = collections["portfolio_research_results"].find_one(
+        {"job_id": job_id, "user_id": user_id}
+    )
+    if not result:
+        raise HTTPException(status_code=404, detail="research result not found")
+    rows = _load_full_result_rows(result)
+    matched = _match_selected_row(rows, request.row)
+    if matched is None:
+        raise HTTPException(
+            status_code=422,
+            detail="selected row was not found in the source result",
+        )
+
+    selection_start = _normalize_date(
+        request.selection_start_date or source.get("start_date")
+    )
+    selection_end = _normalize_date(
+        request.selection_end_date or source.get("end_date")
+    )
+    holdout_start = _normalize_date(request.holdout_start_date)
+    holdout_end = _normalize_date(request.holdout_end_date)
+    if selection_start > selection_end:
+        raise HTTPException(
+            status_code=400, detail="selection_start_date must be <= selection_end_date"
+        )
+    if holdout_start <= selection_end:
+        raise HTTPException(
+            status_code=422,
+            detail="holdout_start_date must be after selection_end_date",
+        )
+    if holdout_end < holdout_start:
+        raise HTTPException(
+            status_code=400, detail="holdout_end_date must be >= holdout_start_date"
+        )
+
+    combo_label = str(
+        matched.get("combo_key")
+        or f"Top{matched.get('top_n')}/{matched.get('rebalance_interval_days')}d"
+    )
+    name = request.name or f"OOS 验证 · {source.get('name') or job_id} · {combo_label}"
+    params = dict(source.get("params") or {})
+    params.update(
+        {
+            "name": name,
+            "start_date": holdout_start,
+            "end_date": holdout_end,
+            "evaluation_protocol": "oos_holdout",
+            "selection_start_date": selection_start,
+            "selection_end_date": selection_end,
+            "fixed_combo": _fixed_combo_from_row(matched),
+            "force": True,
+            "use_panel_cache": True,
+            "resume_checkpoint": False,
+            "verbose": False,
+        }
+    )
+    params.pop("data_quality", None)
+    now = datetime.utcnow()
+    job = {
+        "job_id": str(uuid.uuid4()),
+        "user_id": user_id,
+        "name": name,
+        "strategy_family": source.get("strategy_family"),
+        "universe_index": source.get("universe_index"),
+        "start_date": holdout_start,
+        "end_date": holdout_end,
+        "params": params,
+        "status": "pending",
+        "attempts": 0,
+        "result_id": None,
+        "error_message": None,
+        "created_at": now,
+        "updated_at": now,
+        "job_kind": "oos_validation",
+        "selection_job_id": job_id,
+        "selection_result_id": source.get("result_id"),
+    }
+    collections["portfolio_research_jobs"].insert_one(job)
+    consume_module_quota(current_user, "portfolio-research")
+    return {"success": True, "data": _jsonable(job)}
+
+
 @router.delete("/jobs/{job_id}")
 async def delete_portfolio_research_job(job_id: str, current_user: dict = Depends(get_current_user)):
     """Hard-delete a research job and its result/reviews/artifacts.
@@ -3051,6 +3289,9 @@ async def get_portfolio_research_scorecard(
     rows = _load_full_result_rows(result)
     scorecard = _build_research_scorecard(job, result, rows)
     scorecard["recommendation"] = _build_recommendation(job, result, rows, scorecard)
+    scorecard["oos_comparison"] = _build_oos_comparison(
+        collections, job, result, rows
+    )
     return {"success": True, "data": _jsonable(scorecard)}
 
 

@@ -385,6 +385,157 @@ def test_research_scorecard_reports_cluster_median(monkeypatch):
     assert recommendation["deployable"] is True
 
 
+def test_create_oos_validation_creates_fixed_combo_job(monkeypatch):
+    collections = _collections()
+    monkeypatch.setattr(portfolio_research, "get_trading_db_collections", lambda: collections)
+    row = {
+        "score_variant": "model_score",
+        "score_column": "model_score",
+        "variant": "growth_cycle_neutral",
+        "construction_mode": "industry_neutral",
+        "max_industry_weight": 0.3,
+        "rebalance_interval_days": 40,
+        "top_n": 10,
+        "trailing_stop_pct": None,
+        "regime_mode": "bull_g60_else_cash",
+        "regime_rule": "k_slow_anchor",
+        "index_excess_cumulative_return": 0.443,
+    }
+    collections["portfolio_research_jobs"].insert_one(
+        {
+            "job_id": "job-source",
+            "user_id": "user-1",
+            "name": "source research",
+            "strategy_family": "model_score",
+            "universe_index": "csi1000",
+            "start_date": "20230101",
+            "end_date": "20261108",
+            "status": "completed",
+            "result_id": "result-source",
+            "params": {
+                "universe_index": "csi1000",
+                "start_date": "20230101",
+                "end_date": "20261108",
+                "model_id": "research-csi1000-clean-raw5",
+                "top_n_values": [10, 20],
+                "rebalance_interval_days": [20, 40],
+            },
+        }
+    )
+    collections["portfolio_research_results"].insert_one(
+        {
+            "result_id": "result-source",
+            "job_id": "job-source",
+            "user_id": "user-1",
+            "row_count_total": 2,
+            "rows": [row, {**row, "top_n": 20}],
+            "best_row": row,
+        }
+    )
+
+    response = asyncio.run(
+        portfolio_research.create_portfolio_research_oos_validation(
+            "job-source",
+            portfolio_research.CreateOosValidationRequest(
+                row=row,
+                selection_end_date="2024-12-31",
+                holdout_start_date="2025-01-01",
+                holdout_end_date="2026-11-08",
+            ),
+            current_user={"id": "user-1"},
+        )
+    )
+    job = response["data"]
+
+    assert job["job_kind"] == "oos_validation"
+    assert job["selection_job_id"] == "job-source"
+    assert job["start_date"] == "20250101"
+    assert job["end_date"] == "20261108"
+    assert job["params"]["evaluation_protocol"] == "oos_holdout"
+    assert job["params"]["selection_start_date"] == "20230101"
+    assert job["params"]["selection_end_date"] == "20241231"
+    assert job["params"]["fixed_combo"]["top_n"] == 10
+    assert job["params"]["fixed_combo"]["rebalance_interval_days"] == 40
+    assert job["params"]["fixed_combo"]["trailing_stop_pct"] is None
+
+    holdout_row = {
+        **row,
+        "index_excess_cumulative_return": 0.1,
+        "annualized_return": 0.03,
+        "annualized_index_benchmark_return": 0.01,
+        "max_drawdown": -0.2,
+    }
+    oos_result = {
+        "result_id": "result-oos",
+        "job_id": job["job_id"],
+        "user_id": "user-1",
+        "row_count_total": 1,
+        "rows": [holdout_row],
+        "best_row": holdout_row,
+    }
+    comparison = portfolio_research._build_oos_comparison(
+        collections, job, oos_result, [holdout_row]
+    )
+    assert comparison["selection"]["index_excess_cumulative_return"] == pytest.approx(0.443)
+    assert comparison["holdout"]["index_excess_cumulative_return"] == pytest.approx(0.1)
+    assert comparison["delta"]["index_excess_cumulative_return"] == pytest.approx(-0.343)
+
+
+def test_create_oos_validation_rejects_overlapping_holdout(monkeypatch):
+    collections = _collections()
+    monkeypatch.setattr(portfolio_research, "get_trading_db_collections", lambda: collections)
+    row = {
+        "score_variant": "model_score",
+        "score_column": "model_score",
+        "variant": "growth_cycle_neutral",
+        "construction_mode": "industry_neutral",
+        "max_industry_weight": 0.3,
+        "rebalance_interval_days": 40,
+        "top_n": 10,
+        "trailing_stop_pct": None,
+        "regime_mode": "bull_g60_else_cash",
+        "regime_rule": "k_slow_anchor",
+    }
+    collections["portfolio_research_jobs"].insert_one(
+        {
+            "job_id": "job-source",
+            "user_id": "user-1",
+            "name": "source research",
+            "strategy_family": "model_score",
+            "universe_index": "csi1000",
+            "start_date": "20230101",
+            "end_date": "20261108",
+            "status": "completed",
+            "result_id": "result-source",
+            "params": {"universe_index": "csi1000", "model_id": "m"},
+        }
+    )
+    collections["portfolio_research_results"].insert_one(
+        {
+            "result_id": "result-source",
+            "job_id": "job-source",
+            "user_id": "user-1",
+            "row_count_total": 1,
+            "rows": [row],
+            "best_row": row,
+        }
+    )
+    with pytest.raises(HTTPException) as excinfo:
+        asyncio.run(
+            portfolio_research.create_portfolio_research_oos_validation(
+                "job-source",
+                portfolio_research.CreateOosValidationRequest(
+                    row=row,
+                    holdout_start_date="2024-06-01",
+                    holdout_end_date="2026-11-08",
+                ),
+                current_user={"id": "user-1"},
+            )
+        )
+    assert excinfo.value.status_code == 422
+    assert "holdout_start_date" in str(excinfo.value.detail)
+
+
 def test_list_research_jobs_marks_invalid_and_same_study(monkeypatch):
     collections = _collections()
     finance = {"stock_scores": _Collection(), "trade_signals": _Collection()}
