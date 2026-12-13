@@ -2,7 +2,12 @@
 
 import pytest
 
-from services.global_market_info import build_symbol_info, compute_stats, fetch_symbol_info
+from services.global_market_info import (
+    build_symbol_info,
+    compute_correlations,
+    compute_stats,
+    fetch_symbol_info,
+)
 
 
 META = {
@@ -41,6 +46,14 @@ def _daily(newest_close=124.0, days=25, year="2026"):
             "updated_at": f"{year}-12-13T00:00:00",
         })
     return out
+
+
+def _benchmark(newest_close=1240.0, days=25):
+    """Same dates as ``_daily``; each close is 10x, so returns are identical."""
+    return [
+        {"trade_date": f"202612{days - i:02d}", "close": newest_close - i * 10}
+        for i in range(days)
+    ]
 
 
 @pytest.mark.unit
@@ -98,6 +111,42 @@ def test_compute_stats_empty():
 
 
 @pytest.mark.unit
+def test_compute_correlations_identical_returns():
+    result = compute_correlations(
+        _daily(),
+        {"000001.SH": _benchmark(), "399006.SZ": _benchmark()},
+    )
+    assert result["window"] == 60
+    assert len(result["benchmarks"]) == 2
+    for bench in result["benchmarks"]:
+        assert bench["samples"] == 24
+        assert bench["corr"] == pytest.approx(1.0)
+
+
+@pytest.mark.unit
+def test_compute_correlations_aligns_common_dates():
+    # 22 benchmark dates vs 25 symbol dates -> 21 common returns.
+    result = compute_correlations(
+        _daily(),
+        {"000001.SH": _benchmark(days=22), "399006.SZ": _benchmark(days=22)},
+    )
+    for bench in result["benchmarks"]:
+        assert bench["samples"] == 21
+        assert bench["corr"] == pytest.approx(1.0)
+
+
+@pytest.mark.unit
+def test_compute_correlations_insufficient_overlap():
+    result = compute_correlations(
+        _daily(days=10),
+        {"000001.SH": _benchmark(days=10), "399006.SZ": _benchmark(days=10)},
+    )
+    for bench in result["benchmarks"]:
+        assert bench["samples"] == 9
+        assert bench["corr"] is None
+
+
+@pytest.mark.unit
 def test_build_symbol_info_includes_meta_stats_and_quote():
     payload = build_symbol_info(
         "^IXIC",
@@ -111,6 +160,7 @@ def test_build_symbol_info_includes_meta_stats_and_quote():
         },
         meta=META,
         related=RELATED,
+        benchmark_docs={"000001.SH": _benchmark(), "399006.SZ": _benchmark()},
     )
 
     assert payload["success"] is True
@@ -123,6 +173,8 @@ def test_build_symbol_info_includes_meta_stats_and_quote():
     assert data["last_daily_updated_at"] == "2026-12-13T00:00:00"
     assert data["quote"]["price"] == 124.0
     assert data["quote"]["forming_trade_date"] == "20261225"
+    assert data["correlations"]["window"] == 60
+    assert data["correlations"]["benchmarks"][0]["corr"] == pytest.approx(1.0)
 
 
 class _BrokenDB:
@@ -137,3 +189,4 @@ def test_fetch_symbol_info_survives_db_failure():
     assert payload["data"]["symbol"] == "^IXIC"
     assert payload["data"]["stats"]["bars"] == 0
     assert payload["data"]["quote"] == {}
+    assert payload["data"]["correlations"]["benchmarks"][0]["corr"] is None
