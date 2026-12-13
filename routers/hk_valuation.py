@@ -35,7 +35,9 @@ async def get_hk_valuation_screen(
     trade_date: Optional[str] = Query(None, description="YYYYMMDD；缺省取最新快照"),
     pe_ttm_max: Optional[float] = Query(None, description="PE TTM 上限；不传则不限"),
     pe_ttm_min: Optional[float] = Query(None, description="PE TTM 下限；不传则不限"),
-    pb_max: Optional[float] = Query(None, description="PB 上限；不传则不限"),
+    pb_max: Optional[float] = Query(
+        None, description="PB 上限（仅东财 fallback 源有 PB；腾讯主源 pb 为 null）"
+    ),
     min_market_cap: Optional[float] = Query(
         None, description="总市值下限（HKD）；如 5e9 = 50 亿 HKD"
     ),

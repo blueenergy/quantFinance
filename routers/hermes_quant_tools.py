@@ -5330,7 +5330,7 @@ async def hermes_hk_valuation_screen(
     trade_date: Optional[str] = Query(None, description="YYYYMMDD；缺省取最新快照"),
     pe_ttm_max: Optional[float] = Query(None, description="PE TTM 上限，如 10"),
     pe_ttm_min: Optional[float] = Query(None, description="PE TTM 下限"),
-    pb_max: Optional[float] = Query(None, description="PB 上限"),
+    pb_max: Optional[float] = Query(None, description="PB 上限（仅东财 fallback 源有 PB；腾讯源为 null）"),
     min_market_cap: Optional[float] = Query(None, description="总市值下限（HKD），如 5e9 = 50 亿"),
     exclude_loss: bool = Query(True, description="剔除 PE<=0 / PE 缺失的亏损股"),
     sort: str = Query("pe_ttm", description="排序字段：pe_ttm/pe/pb/total_mv/circ_mv/close/pct_chg"),
@@ -5344,8 +5344,9 @@ async def hermes_hk_valuation_screen(
     使用建议：
     - 先看 data_status.found / trade_date；无数据时不要编造 PE。
     - PE 升序只是第一层过滤；低 PE 可能是一次性收益、周期高点或流动性折价。
-      建议同时传 min_market_cap（如 5e9）与 pb_max，再用财报质量复核。
+      建议同时传 min_market_cap（如 5e9），再用财报质量复核。
     - 负 PE / 缺失 PE 默认剔除；exclude_loss=false 可单独查看亏损股。
+    - 当前主源（腾讯）不提供 PB，pb 字段为 null；pb_max 只对东财 fallback 快照生效。
     """
     collection = get_data_db().get("hk_daily_basic")
     try:
