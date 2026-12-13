@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import shutil
+from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
@@ -622,9 +623,75 @@ def _normalized_watermark(job: Dict[str, Any], result: Optional[Dict[str, Any]],
     return watermark
 
 
+_STUDY_VOLATILE_PARAM_KEYS = {
+    "name",
+    "force",
+    "resume_checkpoint",
+    "use_panel_cache",
+    "end_date",
+    "rerun_of_job_id",
+    "data_quality",
+    "verbose",
+}
+
+
+def _research_data_quality(job: Dict[str, Any]) -> Dict[str, Any]:
+    """Explicit or name-prefix data-quality marker for a research job.
+
+    Existing invalid-hfq jobs were labelled manually in the name before the
+    hfq/lot-sizing fix; keep that marker visible instead of letting them pass
+    as normal evidence. New jobs can set ``params.data_quality`` directly.
+    """
+
+    explicit = job.get("data_quality") or (job.get("params") or {}).get("data_quality")
+    if isinstance(explicit, dict) and explicit.get("status"):
+        return explicit
+    if isinstance(explicit, str) and explicit.strip():
+        value = explicit.strip().lower()
+        return {
+            "status": "invalid" if value.startswith("invalid") else "valid",
+            "reason": value if value.startswith("invalid") else None,
+            "label": explicit.strip(),
+        }
+
+    name = str(job.get("name") or "").strip()
+    lower = name.lower()
+    if lower.startswith("[invalid-hfq]"):
+        return {"status": "invalid", "reason": "invalid_hfq", "label": "invalid-hfq"}
+    if lower.startswith("[invalid-"):
+        closing = name.find("]")
+        label = name[1:closing] if closing > 1 else name[1:].strip()
+        return {
+            "status": "invalid",
+            "reason": label.replace("-", "_").lower(),
+            "label": label,
+        }
+    return {"status": "valid", "reason": None, "label": None}
+
+
+def _research_study_key(job: Dict[str, Any]) -> str:
+    """Stable identity of a study across reruns / end-date extensions.
+
+    ``end_date`` (and execution-only flags) are excluded so a rerun extending
+    the same study does not masquerade as independent evidence.
+    """
+
+    params = dict(job.get("params") or {})
+    params.setdefault("universe_index", job.get("universe_index"))
+    params.setdefault("start_date", job.get("start_date"))
+    for key in _STUDY_VOLATILE_PARAM_KEYS:
+        params.pop(key, None)
+    payload = json.dumps(
+        params, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+
+
 def _job_summary(job: Dict[str, Any], result: Optional[Dict[str, Any]] = None, stock_scores: Any = None) -> Dict[str, Any]:
     row = dict(job)
     params = job.get("params") or {}
+    row["data_quality"] = _research_data_quality(job)
+    row["study_key"] = _research_study_key(job)
     prediction_kind = params.get("prediction_kind")
     if not prediction_kind and params.get("model_id"):
         # Pre-P0 ML jobs did not record the stream; label them so the UI does
@@ -1584,6 +1651,172 @@ def _cluster_rows(rows: List[Dict[str, Any]], candidate: Dict[str, Any]) -> List
     return cluster
 
 
+_DISTRIBUTION_AXES = (
+    ("regime_mode", "regime"),
+    ("regime_rule", "regime rule"),
+    ("rebalance_interval_days", "rebalance"),
+    ("top_n", "top_n"),
+    ("variant", "variant"),
+    ("trailing_stop_pct", "trailing"),
+    ("volatility_mode", "volatility"),
+)
+
+
+def _row_stats(rows: List[Dict[str, Any]], candidate_excess: Optional[float]) -> Dict[str, Any]:
+    excess = [
+        value
+        for value in (_finite_number(row.get("index_excess_cumulative_return")) for row in rows)
+        if value is not None
+    ]
+    annualized = [
+        value
+        for value in (_finite_number(row.get("annualized_return")) for row in rows)
+        if value is not None
+    ]
+    drawdown = [
+        value
+        for value in (_finite_number(row.get("max_drawdown")) for row in rows)
+        if value is not None
+    ]
+    median = _quantile(excess, 0.5)
+    return {
+        "rows": len(rows),
+        "metric_rows": len(excess),
+        "excess_min": min(excess) if excess else None,
+        "excess_p10": _quantile(excess, 0.10),
+        "excess_median": median,
+        "excess_p90": _quantile(excess, 0.90),
+        "excess_max": max(excess) if excess else None,
+        "positive_ratio": (
+            sum(1 for value in excess if value > 0) / len(excess) if excess else None
+        ),
+        "annualized_median": _quantile(annualized, 0.5),
+        "mdd_median": _quantile(drawdown, 0.5),
+        "mdd_worst": min(drawdown) if drawdown else None,
+        "best_minus_median": (
+            candidate_excess - median
+            if candidate_excess is not None and median is not None
+            else None
+        ),
+    }
+
+
+def _axis_marginals(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    marginals: List[Dict[str, Any]] = []
+    for key, label in _DISTRIBUTION_AXES:
+        groups: Dict[str, List[Dict[str, Any]]] = {}
+        for row in rows:
+            value = _normalize_row_value(row.get(key))
+            if value is None:
+                continue
+            groups.setdefault(str(value), []).append(row)
+        if len(groups) <= 1:
+            continue
+        group_rows = []
+        for value, subset in sorted(groups.items()):
+            excess = [
+                item
+                for item in (
+                    _finite_number(row.get("index_excess_cumulative_return"))
+                    for row in subset
+                )
+                if item is not None
+            ]
+            annualized = [
+                item
+                for item in (_finite_number(row.get("annualized_return")) for row in subset)
+                if item is not None
+            ]
+            drawdown = [
+                item
+                for item in (_finite_number(row.get("max_drawdown")) for row in subset)
+                if item is not None
+            ]
+            group_rows.append(
+                {
+                    "value": value,
+                    "rows": len(subset),
+                    "excess_median": _quantile(excess, 0.5),
+                    "excess_p10": _quantile(excess, 0.10),
+                    "excess_p90": _quantile(excess, 0.90),
+                    "positive_ratio": (
+                        sum(1 for item in excess if item > 0) / len(excess)
+                        if excess
+                        else None
+                    ),
+                    "annualized_median": _quantile(annualized, 0.5),
+                    "mdd_median": _quantile(drawdown, 0.5),
+                }
+            )
+        medians = [group.get("excess_median") for group in group_rows if group.get("excess_median") is not None]
+        spread = (max(medians) - min(medians)) if len(medians) > 1 else None
+        marginals.append({
+            "axis": key,
+            "label": label,
+            "spread": spread,
+            "groups": group_rows,
+        })
+    return marginals
+
+
+def _profile_axes(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    axes: List[Dict[str, Any]] = []
+    for key, label in _DISTRIBUTION_AXES:
+        values = [
+            str(value)
+            for value in (_normalize_row_value(row.get(key)) for row in rows)
+            if value is not None
+        ]
+        if not values:
+            continue
+        value, count = Counter(values).most_common(1)[0]
+        axes.append(
+            {
+                "axis": key,
+                "label": label,
+                "value": value,
+                "share": count / len(values),
+                "coverage": len(values) / len(rows),
+            }
+        )
+    return axes
+
+
+def _distribution_profiles(rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Describe the high/low tail rows in parameter language.
+
+    This is the compact "高行多为 bull + 30 日 + Top10，低行多为 off + 10 日"
+    summary the comparison view needs. It is descriptive, not a score.
+    """
+
+    values = [
+        (row, _finite_number(row.get("index_excess_cumulative_return")))
+        for row in rows
+    ]
+    values = [(row, value) for row, value in values if value is not None]
+    if len(values) < 20:
+        return None
+    ordered = sorted(values, key=lambda item: item[1])
+    tail = max(5, int(len(ordered) * 0.10))
+    tail = min(tail, len(ordered) // 2)
+    high_rows = [row for row, _ in ordered[-tail:]]
+    low_rows = [row for row, _ in ordered[:tail]]
+    high_excess = [value for _, value in ordered[-tail:]]
+    low_excess = [value for _, value in ordered[:tail]]
+    return {
+        "tail_fraction": tail / len(ordered),
+        "tail_rows": tail,
+        "high": {
+            "excess_median": _quantile(high_excess, 0.5),
+            "axes": _profile_axes(high_rows),
+        },
+        "low": {
+            "excess_median": _quantile(low_excess, 0.5),
+            "axes": _profile_axes(low_rows),
+        },
+    }
+
+
 def _build_research_scorecard(
     job: Dict[str, Any], result: Dict[str, Any], rows: List[Dict[str, Any]]
 ) -> Dict[str, Any]:
@@ -1637,6 +1870,14 @@ def _build_research_scorecard(
     params = job.get("params") or {}
     protocol = str(params.get("evaluation_protocol") or "").strip()
     search_flag = "high" if total >= 50 else "medium" if total >= 10 else "low"
+    row_stats = _row_stats(rows, candidate_excess)
+    axis_marginals = _axis_marginals(rows)
+    profiles = _distribution_profiles(rows)
+    primary_axis = max(
+        axis_marginals,
+        key=lambda item: item.get("spread") if item.get("spread") is not None else -1,
+        default=None,
+    )
 
     return {
         "job_id": job.get("job_id"),
@@ -1685,6 +1926,10 @@ def _build_research_scorecard(
             "row_count_total": total,
             "flag": search_flag,
         },
+        "row_stats": row_stats,
+        "axis_marginals": axis_marginals,
+        "primary_axis": primary_axis.get("axis") if primary_axis else None,
+        "profiles": profiles,
         "evaluation": {
             "protocol": protocol or None,
             "declared": bool(protocol),

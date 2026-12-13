@@ -5467,6 +5467,27 @@ def _latest_lineage_preset_id(plans: List[Dict[str, Any]]) -> str:
     return ""
 
 
+def _research_job_data_quality(job: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    if not job:
+        return None
+    explicit = job.get("data_quality") or (job.get("params") or {}).get("data_quality")
+    if isinstance(explicit, dict) and explicit.get("status"):
+        return explicit
+    name = str(job.get("name") or "").strip()
+    lower = name.lower()
+    if lower.startswith("[invalid-hfq]"):
+        return {"status": "invalid", "reason": "invalid_hfq", "label": "invalid-hfq"}
+    if lower.startswith("[invalid-"):
+        closing = name.find("]")
+        label = name[1:closing] if closing > 1 else name[1:].strip()
+        return {
+            "status": "invalid",
+            "reason": label.replace("-", "_").lower(),
+            "label": label,
+        }
+    return {"status": "valid", "reason": None, "label": None}
+
+
 def _portfolio_research_index(
     trading_collections: Dict[str, Any],
     preset_ids: List[str],
@@ -5575,6 +5596,7 @@ def _portfolio_research_index(
             "evaluation_protocol": (
                 (job.get("params") or {}).get("evaluation_protocol") if job else None
             ),
+            "data_quality": _research_job_data_quality(job),
             "start_date": (job.get("start_date") if job else None)
             or data_window.get("start_date"),
             "end_date": (job.get("end_date") if job else None)

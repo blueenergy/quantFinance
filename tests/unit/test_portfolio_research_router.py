@@ -371,6 +371,82 @@ def test_research_scorecard_reports_cluster_median(monkeypatch):
     assert scorecard["search_space"] == {"row_count_total": 5, "flag": "low"}
     assert scorecard["evaluation"]["protocol"] == "oos_holdout"
     assert scorecard["evaluation"]["declared"] is True
+    assert scorecard["row_stats"]["rows"] == 5
+    assert scorecard["row_stats"]["positive_ratio"] == pytest.approx(0.8)
+    assert scorecard["row_stats"]["best_minus_median"] == pytest.approx(0.2)
+    axis_keys = {axis["axis"] for axis in scorecard["axis_marginals"]}
+    assert "top_n" in axis_keys
+    assert scorecard["primary_axis"]
+
+
+def test_list_research_jobs_marks_invalid_and_same_study(monkeypatch):
+    collections = _collections()
+    finance = {"stock_scores": _Collection(), "trade_signals": _Collection()}
+    monkeypatch.setattr(portfolio_research, "get_trading_db_collections", lambda: collections)
+    monkeypatch.setattr(portfolio_research, "get_db_collections", lambda: finance)
+    base_params = {
+        "universe_index": "hs300",
+        "start_date": "20210101",
+        "end_date": "20260914",
+        "model_id": "research-hs300-clean-raw5",
+        "top_n_values": [10, 20],
+    }
+    now = datetime(2026, 9, 20, 3, 0, 0)
+    collections["portfolio_research_jobs"].insert_one(
+        {
+            "job_id": "job-invalid-a",
+            "user_id": "user-1",
+            "name": "[invalid-hfq] hs300 成长60-动量40研究",
+            "status": "completed",
+            "created_at": now,
+            "result_id": "result-invalid-a",
+            "params": dict(base_params),
+        }
+    )
+    collections["portfolio_research_jobs"].insert_one(
+        {
+            "job_id": "job-invalid-b",
+            "user_id": "user-1",
+            "name": "[invalid-hfq] hs300 成长60-动量40研究 (rerun)",
+            "status": "completed",
+            "created_at": now,
+            "result_id": "result-invalid-b",
+            "params": {**base_params, "end_date": "20260930"},
+        }
+    )
+    collections["portfolio_research_jobs"].insert_one(
+        {
+            "job_id": "job-valid",
+            "user_id": "user-1",
+            "name": "hs300 clean research",
+            "status": "completed",
+            "created_at": now,
+            "result_id": "result-valid",
+            "params": {
+                **base_params,
+                "end_date": "20260930",
+                "model_id": "research-hs300-other-model",
+            },
+        }
+    )
+
+    response = asyncio.run(
+        portfolio_research.list_portfolio_research_jobs(
+            status=None,
+            universe_index=None,
+            growth_cycle_weight=None,
+            limit=50,
+            current_user={"id": "user-1"},
+        )
+    )
+    jobs = {job["job_id"]: job for job in response["data"]}
+
+    assert jobs["job-invalid-a"]["data_quality"]["status"] == "invalid"
+    assert jobs["job-invalid-a"]["data_quality"]["reason"] == "invalid_hfq"
+    assert jobs["job-invalid-b"]["data_quality"]["status"] == "invalid"
+    assert jobs["job-valid"]["data_quality"]["status"] == "valid"
+    assert jobs["job-invalid-a"]["study_key"] == jobs["job-invalid-b"]["study_key"]
+    assert jobs["job-invalid-a"]["study_key"] != jobs["job-valid"]["study_key"]
 
 
 def test_list_research_jobs_exposes_deployment_chain(monkeypatch):

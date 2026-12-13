@@ -4724,6 +4724,7 @@ def test_list_portfolios_exposes_research_backtest_for_latest_preset(monkeypatch
     assert research["job_missing"] is False
     assert research["preset_status"] == "draft"
     assert research["evaluation_protocol"] == "oos_holdout"
+    assert research["data_quality"]["status"] == "valid"
     assert research["metrics"]["cumulative_return"] == 0.3684
     assert research["metrics"]["annualized_return"] == 0.0907
     assert "unrelated_field" not in research["metrics"]
