@@ -9,16 +9,37 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 
 from auth import get_current_active_user
 from db import get_data_db
 from routers.stock import _json_safe
+from services.chain_simulation import SHOCK_TYPES, propagate_impacts
 
 router = APIRouter()
 
 NODE_COLLECTION = "chain_node"
 EDGE_COLLECTION = "chain_edge"
 COMPANY_COLLECTION = "company_product"
+
+
+class SimulateRequest(BaseModel):
+    node_id: str = Field(..., min_length=1, description="冲击节点 id")
+    shock: float = Field(0.05, gt=0, le=2, description="冲击幅度，0.05 = 5%")
+    shock_type: str = Field("supply", description="supply / cost / price")
+    pass_through: float = Field(0.6, gt=0, le=1)
+    max_depth: int = Field(6, ge=1, le=12)
+
+
+def _resolve_version(data: Any, chain: str, version: Optional[str]) -> str:
+    if version:
+        return version
+    latest = data[NODE_COLLECTION].find_one(
+        {"chain": chain}, sort=[("updated_at", -1)]
+    )
+    if not latest:
+        raise HTTPException(status_code=404, detail=f"chain not found: {chain}")
+    return latest.get("chain_version")
 
 
 @router.get("/chains")
@@ -64,14 +85,7 @@ def get_chain(
 ):
     """Return nodes, edges and company mappings for one chain version."""
     data = get_data_db()
-
-    if not version:
-        latest = data[NODE_COLLECTION].find_one(
-            {"chain": chain}, sort=[("updated_at", -1)]
-        )
-        if not latest:
-            raise HTTPException(status_code=404, detail=f"chain not found: {chain}")
-        version = latest.get("chain_version")
+    version = _resolve_version(data, chain, version)
 
     nodes = list(
         data[NODE_COLLECTION].find(
@@ -156,4 +170,52 @@ def get_chain(
                 "summary": summary,
             }
         ),
+    }
+
+
+@router.post("/{chain}/simulate")
+def simulate_chain(
+    chain: str,
+    body: SimulateRequest,
+    version: Optional[str] = Query(None, description="默认取该链最新版本"),
+    current_user: Dict[str, Any] = Depends(get_current_active_user),
+):
+    """Propagate an event from a shocked node and return per-node impacts."""
+    if body.shock_type not in SHOCK_TYPES:
+        raise HTTPException(
+            status_code=400, detail=f"shock_type must be one of {SHOCK_TYPES}"
+        )
+    data = get_data_db()
+    version = _resolve_version(data, chain, version)
+    nodes = list(
+        data[NODE_COLLECTION].find(
+            {"chain": chain, "chain_version": version},
+            {"_id": 0, "node_id": 1, "name": 1, "layer": 1, "stage": 1},
+        )
+    )
+    if not nodes:
+        raise HTTPException(
+            status_code=404, detail=f"chain version not found: {chain} {version}"
+        )
+    edges = list(
+        data[EDGE_COLLECTION].find(
+            {"chain": chain, "chain_version": version},
+            {"_id": 0, "from_node": 1, "to_node": 1, "weight": 1, "relation": 1},
+        )
+    )
+    try:
+        result = propagate_impacts(
+            nodes,
+            edges,
+            body.node_id,
+            body.shock,
+            shock_type=body.shock_type,
+            pass_through=body.pass_through,
+            max_depth=body.max_depth,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "success": True,
+        "data": _json_safe({"chain": chain, "version": version, **result}),
     }
