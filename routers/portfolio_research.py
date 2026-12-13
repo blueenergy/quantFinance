@@ -3068,6 +3068,17 @@ async def create_portfolio_research_oos_validation(
         raise HTTPException(
             status_code=400, detail="selection_start_date must be <= selection_end_date"
         )
+    source_end = _normalize_date(source.get("end_date")) if source.get("end_date") else None
+    if source_end and source_end > selection_end:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"source job evaluates through {source_end}, after selection_end "
+                f"{selection_end}; create a selection-only job ending on or before "
+                f"{selection_end} first, otherwise the recommended row already saw "
+                "the holdout period"
+            ),
+        )
     if holdout_start <= selection_end:
         raise HTTPException(
             status_code=422,

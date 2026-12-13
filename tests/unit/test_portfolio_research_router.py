@@ -409,13 +409,13 @@ def test_create_oos_validation_creates_fixed_combo_job(monkeypatch):
             "strategy_family": "model_score",
             "universe_index": "csi1000",
             "start_date": "20230101",
-            "end_date": "20261108",
+            "end_date": "20241231",
             "status": "completed",
             "result_id": "result-source",
             "params": {
                 "universe_index": "csi1000",
                 "start_date": "20230101",
-                "end_date": "20261108",
+                "end_date": "20241231",
                 "model_id": "research-csi1000-clean-raw5",
                 "top_n_values": [10, 20],
                 "rebalance_interval_days": [20, 40],
@@ -479,6 +479,62 @@ def test_create_oos_validation_creates_fixed_combo_job(monkeypatch):
     assert comparison["selection"]["index_excess_cumulative_return"] == pytest.approx(0.443)
     assert comparison["holdout"]["index_excess_cumulative_return"] == pytest.approx(0.1)
     assert comparison["delta"]["index_excess_cumulative_return"] == pytest.approx(-0.343)
+
+
+def test_create_oos_validation_rejects_full_window_source(monkeypatch):
+    collections = _collections()
+    monkeypatch.setattr(portfolio_research, "get_trading_db_collections", lambda: collections)
+    row = {
+        "score_variant": "model_score",
+        "score_column": "model_score",
+        "variant": "growth_cycle_neutral",
+        "construction_mode": "industry_neutral",
+        "max_industry_weight": 0.3,
+        "rebalance_interval_days": 40,
+        "top_n": 10,
+        "trailing_stop_pct": None,
+        "regime_mode": "bull_g60_else_cash",
+        "regime_rule": "k_slow_anchor",
+    }
+    collections["portfolio_research_jobs"].insert_one(
+        {
+            "job_id": "job-source",
+            "user_id": "user-1",
+            "name": "full window source",
+            "strategy_family": "model_score",
+            "universe_index": "csi1000",
+            "start_date": "20230101",
+            "end_date": "20261108",
+            "status": "completed",
+            "result_id": "result-source",
+            "params": {"universe_index": "csi1000", "model_id": "m"},
+        }
+    )
+    collections["portfolio_research_results"].insert_one(
+        {
+            "result_id": "result-source",
+            "job_id": "job-source",
+            "user_id": "user-1",
+            "row_count_total": 1,
+            "rows": [row],
+            "best_row": row,
+        }
+    )
+    with pytest.raises(HTTPException) as excinfo:
+        asyncio.run(
+            portfolio_research.create_portfolio_research_oos_validation(
+                "job-source",
+                portfolio_research.CreateOosValidationRequest(
+                    row=row,
+                    selection_end_date="2024-12-31",
+                    holdout_start_date="2025-01-01",
+                    holdout_end_date="2026-11-08",
+                ),
+                current_user={"id": "user-1"},
+            )
+        )
+    assert excinfo.value.status_code == 422
+    assert "selection-only job" in str(excinfo.value.detail)
 
 
 def test_create_oos_validation_rejects_overlapping_holdout(monkeypatch):
