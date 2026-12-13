@@ -14,6 +14,7 @@ from external_data import external_market_data
 from utils.stock_utils import serialize_doc
 from bson import ObjectId
 from services.analysis_tasks import build_task_doc
+from services.global_market_info import fetch_symbol_info
 import logging
 
 router = APIRouter()
@@ -1268,6 +1269,25 @@ async def get_global_market_kline(
         "data": rows,
         "forming_trade_date": forming["trade_date"] if forming else None,
     }
+
+
+@router.get("/global-market/{symbol}/info")
+async def get_global_market_symbol_info(
+    symbol: str,
+    current_user: dict = Depends(get_current_active_user),
+):
+    """K 线弹窗的品种详情：身份、介绍、A股映射、日线统计与实时报价。
+
+    元数据来自 data-access-lib 的 ``global_symbols``（唯一来源）；统计由
+    ``global_market_daily`` 最近 260 根现算；实时价取 ``global_market_quotes``。
+    数据库不可用时仍返回元数据，避免图表因为详情接口失败而不可用。
+    """
+    _ = current_user
+    try:
+        return fetch_symbol_info(symbol, get_data_db())
+    except Exception as exc:
+        log.warning("global symbol info failed for %s: %s", symbol, exc)
+        raise HTTPException(500, "failed to build symbol info")
 
 
 def fetch_market_data() -> Optional[Dict[str, Any]]:
