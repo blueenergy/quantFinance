@@ -39,7 +39,10 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
-          python-version: '3.12'
+          # The runtime image (Dockerfile.backend) is python:3.11-slim, so CI
+          # runs on the version the service actually ships. Testing 3.12 here
+          # only proved a version nothing deploys.
+          python-version: '3.11'
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
