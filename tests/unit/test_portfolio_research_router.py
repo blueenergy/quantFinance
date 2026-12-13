@@ -377,6 +377,12 @@ def test_research_scorecard_reports_cluster_median(monkeypatch):
     axis_keys = {axis["axis"] for axis in scorecard["axis_marginals"]}
     assert "top_n" in axis_keys
     assert scorecard["primary_axis"]
+    recommendation = scorecard["recommendation"]
+    assert recommendation["status"] == "recommended"
+    assert recommendation["group"]["size"] == 4
+    assert recommendation["row"]["index_excess_cumulative_return"] == pytest.approx(0.2)
+    assert recommendation["search_space"] == 5
+    assert recommendation["deployable"] is True
 
 
 def test_list_research_jobs_marks_invalid_and_same_study(monkeypatch):

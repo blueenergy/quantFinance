@@ -1817,6 +1817,174 @@ def _distribution_profiles(rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any
     }
 
 
+def _group_key_from_core(core: Dict[str, Any]) -> str:
+    return json.dumps(core, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _group_stats(subset: List[Dict[str, Any]], core: Dict[str, Any]) -> Dict[str, Any]:
+    excess = [
+        value
+        for value in (_finite_number(row.get("index_excess_cumulative_return")) for row in subset)
+        if value is not None
+    ]
+    annualized = []
+    for row in subset:
+        ann = _finite_number(row.get("annualized_return"))
+        bench = _finite_number(row.get("annualized_index_benchmark_return"))
+        if ann is not None and bench is not None:
+            annualized.append(ann - bench)
+    drawdown = [
+        value
+        for value in (_finite_number(row.get("max_drawdown")) for row in subset)
+        if value is not None
+    ]
+    ir = [
+        value
+        for value in (
+            _finite_number(row.get("index_information_ratio", row.get("information_ratio")))
+            for row in subset
+        )
+        if value is not None
+    ]
+    return {
+        "size": len(subset),
+        "core": core,
+        "excess_median": _quantile(excess, 0.5),
+        "annualized_excess_median": _quantile(annualized, 0.5),
+        "mdd_median": _quantile(drawdown, 0.5),
+        "ir_median": _quantile(ir, 0.5),
+        "positive_ratio": (
+            sum(1 for value in excess if value > 0) / len(excess) if excess else None
+        ),
+    }
+
+
+_RECOMMENDATION_MIN_IR = 0.3
+_RECOMMENDATION_MAX_MDD = -0.35
+_RECOMMENDATION_MIN_POSITIVE = 0.6
+
+
+def _build_recommendation(
+    job: Dict[str, Any], result: Dict[str, Any], rows: List[Dict[str, Any]], scorecard: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Pick a robust parameter cluster, then its median row.
+
+    The recommendation never returns the raw max-of-N best row: it first looks
+    for a structural cluster with at least 3 members and a positive median, then
+    scores those clusters, and finally picks the member closest to the selected
+    cluster median. This is the one-click version of
+    "选中 combo + 簇中位 + OOS + 数据质量门禁".
+    """
+
+    quality = _research_data_quality(job)
+    total = int(result.get("row_count_total") or len(rows))
+    evaluation = scorecard.get("evaluation") or {}
+    protocol = str(evaluation.get("protocol") or "").strip()
+    warnings: List[str] = []
+    if total >= 50:
+        warnings.append(f"全任务 {total} 组，搜索空间较大；best_row 有挑最大值偏差")
+    if protocol not in ("oos_holdout", "walk_forward"):
+        warnings.append("任务未声明样本外/走查，只能算样本内候选")
+    if quality.get("status") == "invalid":
+        return {
+            "status": "blocked",
+            "reason": f"数据无效（{quality.get('label')}），不能推荐",
+            "row": None,
+            "group": None,
+            "warnings": warnings,
+        }
+
+    groups: Dict[str, List[Dict[str, Any]]] = {}
+    cores: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        core = _cluster_core_values(row)
+        key = _group_key_from_core(core)
+        groups.setdefault(key, []).append(row)
+        cores.setdefault(key, core)
+
+    stats = []
+    for key, subset in groups.items():
+        group = _group_stats(subset, cores[key])
+        if group["size"] >= 3 and group["excess_median"] is not None:
+            stats.append(group)
+    if not stats:
+        return {
+            "status": "no_robust_cluster",
+            "reason": "没有参数邻域 ≥3 的结构簇，无法给出稳定推荐",
+            "row": None,
+            "group": None,
+            "warnings": warnings,
+        }
+
+    def _score(group: Dict[str, Any]) -> Optional[float]:
+        parts = []
+        for key, weight in (
+            ("annualized_excess_median", 35),
+            ("ir_median", 20),
+            ("mdd_median", 25),
+            ("positive_ratio", 20),
+        ):
+            values = [item.get(key) for item in stats if item.get(key) is not None]
+            pct = _percentile_rank(group.get(key), values)
+            if pct is not None:
+                parts.append((pct, weight))
+        total_weight = sum(weight for _, weight in parts)
+        if not total_weight:
+            return None
+        return sum(pct * weight for pct, weight in parts) / total_weight
+
+    for group in stats:
+        group["score"] = _score(group)
+    chosen_group = max(
+        stats,
+        key=lambda item: (
+            item.get("score") if item.get("score") is not None else -1,
+            item["size"],
+            item.get("annualized_excess_median") if item.get("annualized_excess_median") is not None else -1,
+        ),
+    )
+    subset = groups[_group_key_from_core(chosen_group["core"])]
+    median = chosen_group["excess_median"]
+    candidates = [
+        row for row in subset
+        if row.get("combo_key") and row.get("has_detail") is not False
+    ] or subset
+    chosen_row = min(
+        candidates,
+        key=lambda row: (
+            abs((_finite_number(row.get("index_excess_cumulative_return")) or 0) - median),
+            -(_finite_number(row.get("risk_adjusted_score")) or 0),
+        ),
+    )
+    verdict_reasons = []
+    if protocol not in ("oos_holdout", "walk_forward"):
+        verdict_reasons.append("任务未声明样本外/走查")
+    annualized_median = chosen_group.get("annualized_excess_median")
+    if annualized_median is None or annualized_median <= 0:
+        verdict_reasons.append("簇中位年化超额 ≤ 0")
+    ir_median = chosen_group.get("ir_median")
+    if ir_median is not None and ir_median < _RECOMMENDATION_MIN_IR:
+        verdict_reasons.append(f"簇中位 IR < {_RECOMMENDATION_MIN_IR}")
+    mdd_median = chosen_group.get("mdd_median")
+    if mdd_median is not None and mdd_median < _RECOMMENDATION_MAX_MDD:
+        verdict_reasons.append(f"簇中位 MDD < {_RECOMMENDATION_MAX_MDD * 100}%")
+    positive_ratio = chosen_group.get("positive_ratio")
+    if positive_ratio is not None and positive_ratio < _RECOMMENDATION_MIN_POSITIVE:
+        verdict_reasons.append(
+            f"簇内正超额占比 < {_RECOMMENDATION_MIN_POSITIVE * 100}%"
+        )
+    return {
+        "status": "recommended",
+        "row": chosen_row,
+        "group": chosen_group,
+        "score": chosen_group.get("score"),
+        "deployable": not verdict_reasons,
+        "verdict_reasons": verdict_reasons,
+        "warnings": warnings,
+        "search_space": total,
+    }
+
+
 def _build_research_scorecard(
     job: Dict[str, Any], result: Dict[str, Any], rows: List[Dict[str, Any]]
 ) -> Dict[str, Any]:
@@ -2882,6 +3050,7 @@ async def get_portfolio_research_scorecard(
         raise HTTPException(status_code=404, detail="research result not found")
     rows = _load_full_result_rows(result)
     scorecard = _build_research_scorecard(job, result, rows)
+    scorecard["recommendation"] = _build_recommendation(job, result, rows, scorecard)
     return {"success": True, "data": _jsonable(scorecard)}
 
 
