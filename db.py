@@ -250,6 +250,7 @@ def get_data_db():
         # Market data
         "volume_price": data_db["volume_price"],
         "hk_volume_price": data_db["hk_volume_price"],
+        "hk_daily_basic": data_db["hk_daily_basic"],
         "us_volume_price": data_db["us_volume_price"],
         "trade_calendar": data_db["trade_calendar"],
         "hk_trade_calendar": data_db["hk_trade_calendar"],

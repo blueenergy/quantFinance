@@ -37,6 +37,8 @@ internal_router 只挂主 API（llm-config / dsh-quota / dsh-audit）。
   GET  /hermes-tools/analysis/history      — 查某股历史分析
   GET  /hermes-tools/shenwan/pe-pb           — 申万行业指数月度 PE/PB 历史分位
   GET  /hermes-tools/stock/screen            — 智能选股：多条件财务筛选 + 申万行业
+  GET  /hermes-tools/hk/valuation/latest      — 港股估值快照最新交易日与覆盖
+  GET  /hermes-tools/hk/valuation/screen      — 港股全市场 PE/PB 筛选（升序/降序）
   GET  /hermes-tools/stock/foreign-top10-floatholders — 外资投行进入前十大流通股东筛选
   GET  /hermes-tools/institutional/holdings-summary — 社保/养老金/险资/外资前十大流通股东汇总
 
@@ -97,6 +99,8 @@ from services.portfolio_research_tools import (
 from services.score_dates import pinned_index_score_date
 from services.institutional_holdings import build_institutional_holdings_summary
 from services.ladder_daily import build_daily_ladder_payload
+from services.hk_valuation import latest_payload as hk_valuation_latest_payload
+from services.hk_valuation import screen_hk as hk_valuation_screen
 
 MCP_READ_TAG = "Hermes quant read tools"
 MCP_ACTION_TAG = "Hermes quant action tools"
@@ -5307,6 +5311,60 @@ async def hermes_stock_screen(
         include_express=include_express,
         include_forecast=include_forecast,
     )
+
+
+@read_router.get("/hk/valuation/latest", operation_id="hk_valuation_latest", tags=[MCP_READ_TAG])
+async def hermes_hk_valuation_latest(
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """港股估值快照的最新交易日、覆盖与 PE 有效样本数。
+
+    数据来自 quant_data.hk_daily_basic（东财港股全市场快照，工作日 18:30 更新）。
+    """
+    collection = get_data_db().get("hk_daily_basic")
+    return {"success": True, "data": hk_valuation_latest_payload(collection)}
+
+
+@read_router.get("/hk/valuation/screen", operation_id="hk_valuation_screen", tags=[MCP_READ_TAG])
+async def hermes_hk_valuation_screen(
+    trade_date: Optional[str] = Query(None, description="YYYYMMDD；缺省取最新快照"),
+    pe_ttm_max: Optional[float] = Query(None, description="PE TTM 上限，如 10"),
+    pe_ttm_min: Optional[float] = Query(None, description="PE TTM 下限"),
+    pb_max: Optional[float] = Query(None, description="PB 上限"),
+    min_market_cap: Optional[float] = Query(None, description="总市值下限（HKD），如 5e9 = 50 亿"),
+    exclude_loss: bool = Query(True, description="剔除 PE<=0 / PE 缺失的亏损股"),
+    sort: str = Query("pe_ttm", description="排序字段：pe_ttm/pe/pb/total_mv/circ_mv/close/pct_chg"),
+    order: str = Query("asc", description="asc / desc"),
+    limit: int = Query(50, ge=1, le=500, description="返回条数"),
+    offset: int = Query(0, ge=0, description="偏移"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """港股全市场 PE/PB 筛选：默认按 PE TTM 升序，返回低 PE 名单。
+
+    使用建议：
+    - 先看 data_status.found / trade_date；无数据时不要编造 PE。
+    - PE 升序只是第一层过滤；低 PE 可能是一次性收益、周期高点或流动性折价。
+      建议同时传 min_market_cap（如 5e9）与 pb_max，再用财报质量复核。
+    - 负 PE / 缺失 PE 默认剔除；exclude_loss=false 可单独查看亏损股。
+    """
+    collection = get_data_db().get("hk_daily_basic")
+    try:
+        payload = hk_valuation_screen(
+            collection,
+            trade_date=trade_date,
+            pe_ttm_max=pe_ttm_max,
+            pe_ttm_min=pe_ttm_min,
+            pb_max=pb_max,
+            min_market_cap=min_market_cap,
+            exclude_loss=exclude_loss,
+            sort=sort,
+            order=order,
+            limit=limit,
+            offset=offset,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"success": True, "data": payload}
 
 
 # ---------------------------------------------------------------------------
