@@ -324,6 +324,7 @@ def get_data_db():
         "chain_node": data_db["chain_node"],
         "chain_edge": data_db["chain_edge"],
         "company_product": data_db["company_product"],
+        "chain_event": data_db["chain_event"],
         # Financial statements
         "financial_daily_basic": data_db["financial_daily_basic"],
         "financial_income": data_db["financial_income"],

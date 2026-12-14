@@ -21,6 +21,7 @@ router = APIRouter()
 NODE_COLLECTION = "chain_node"
 EDGE_COLLECTION = "chain_edge"
 COMPANY_COLLECTION = "company_product"
+EVENT_COLLECTION = "chain_event"
 
 
 class SimulateRequest(BaseModel):
@@ -218,4 +219,44 @@ def simulate_chain(
     return {
         "success": True,
         "data": _json_safe({"chain": chain, "version": version, **result}),
+    }
+
+
+@router.get("/{chain}/events")
+def list_chain_events(
+    chain: str,
+    version: Optional[str] = Query(None, description="默认取该链最新版本"),
+    current_user: Dict[str, Any] = Depends(get_current_active_user),
+):
+    """Historical event presets with realized DiD results (for the simulator)."""
+    data = get_data_db()
+    version = _resolve_version(data, chain, version)
+    rows = list(
+        data[EVENT_COLLECTION].find(
+            {"chain": chain, "chain_version": version},
+            {"_id": 0, "updated_at": 0},
+        ).sort("date", 1)
+    )
+    return {
+        "success": True,
+        "data": _json_safe(
+            {
+                "chain": chain,
+                "version": version,
+                "events": [
+                    {
+                        "event_id": row.get("event_id"),
+                        "name": row.get("name"),
+                        "date": row.get("date"),
+                        "shocked_node": row.get("shocked_node"),
+                        "shock_type": row.get("shock_type"),
+                        "shock": row.get("shock"),
+                        "realized_by_stage": row.get("realized_by_stage") or {},
+                        "realized_n": row.get("realized_n") or {},
+                        "realized_source": row.get("realized_source"),
+                    }
+                    for row in rows
+                ],
+            }
+        ),
     }
