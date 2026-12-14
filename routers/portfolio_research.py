@@ -2998,6 +2998,32 @@ def _create_request_from_job(
         raise HTTPException(status_code=400, detail=f"cannot rebuild research params for rerun: {exc}") from exc
 
 
+def _carry_fixed_combo_holdout(source: Dict[str, Any], job: Dict[str, Any]) -> None:
+    """Keep a rerun of an OOS validation a single-combo holdout.
+
+    ``fixed_combo`` lives only in the source job's params (it is not a field of
+    ``CreateResearchJobRequest``), so a plain rerun would rebuild the request
+    without it and quietly turn the holdout into a full parameter grid -- the
+    worst kind of silent change, because the job still says ``oos_holdout``.
+    """
+
+    if str(source.get("job_kind") or "") != "oos_validation":
+        return
+    source_params = source.get("params") or {}
+    fixed_combo = source_params.get("fixed_combo")
+    if not fixed_combo:
+        return
+    params = job.setdefault("params", {})
+    params["fixed_combo"] = fixed_combo
+    params["evaluation_protocol"] = "oos_holdout"
+    for key in ("selection_start_date", "selection_end_date"):
+        if not params.get(key) and source_params.get(key):
+            params[key] = source_params[key]
+    job["job_kind"] = "oos_validation"
+    if source.get("selection_job_id"):
+        job["selection_job_id"] = source.get("selection_job_id")
+
+
 @router.post("/jobs/{job_id}/rerun")
 async def rerun_portfolio_research_job(
     job_id: str,
@@ -3020,6 +3046,7 @@ async def rerun_portfolio_research_job(
     create_request = _create_request_from_job(source, options=options)
     job = _build_research_job_document(user_id, create_request)
     job["rerun_of_job_id"] = job_id
+    _carry_fixed_combo_holdout(source, job)
     collections["portfolio_research_jobs"].insert_one(job)
     return {"success": True, "data": _jsonable(job)}
 

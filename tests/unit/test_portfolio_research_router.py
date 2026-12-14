@@ -272,6 +272,61 @@ def test_rerun_preserves_declared_oos_protocol(monkeypatch):
     assert cloned["params"]["selection_end_date"] == "20241231"
 
 
+def test_rerun_of_oos_validation_keeps_the_fixed_combo(monkeypatch):
+    """A rerun must not silently expand a holdout back into a full sweep."""
+
+    collections = _collections()
+    monkeypatch.setattr(portfolio_research, "get_trading_db_collections", lambda: collections)
+    monkeypatch.setattr(portfolio_research, "get_db_collections", lambda: {"stock_scores": _Collection()})
+    fixed_combo = {"top_n": 10, "rebalance_interval_days": 10, "regime_mode": "off"}
+    collections["portfolio_research_jobs"].insert_one(
+        {
+            "job_id": "job-oos-fixed",
+            "user_id": "user-1",
+            "name": "oos fixed",
+            "job_kind": "oos_validation",
+            "selection_job_id": "job-selection",
+            "universe_index": "csi1000",
+            "start_date": "20250101",
+            "end_date": "20251231",
+            "params": {
+                "name": "oos fixed",
+                "universe_index": "csi1000",
+                "start_date": "20250101",
+                "end_date": "20251231",
+                "score_column": "composite_growth_cycle_score",
+                "growth_cycle_weights": ["30:70"],
+                "top_n_values": [10],
+                "horizon": 20,
+                "rebalance_interval_days": [10],
+                "evaluation_protocol": "oos_holdout",
+                "selection_start_date": "20230101",
+                "selection_end_date": "20241231",
+                "fixed_combo": fixed_combo,
+                "force": False,
+            },
+            "status": "completed",
+            "result_id": "result-oos-fixed",
+            "created_at": datetime(2026, 7, 5, 3, 30, 0),
+        }
+    )
+
+    response = asyncio.run(
+        portfolio_research.rerun_portfolio_research_job(
+            "job-oos-fixed",
+            request=None,
+            current_user={"id": "user-1"},
+        )
+    )
+
+    cloned = response["data"]
+    assert cloned["params"]["fixed_combo"] == fixed_combo
+    assert cloned["params"]["evaluation_protocol"] == "oos_holdout"
+    assert cloned["job_kind"] == "oos_validation"
+    assert cloned["selection_job_id"] == "job-selection"
+    assert cloned["rerun_of_job_id"] == "job-oos-fixed"
+
+
 def test_research_scorecard_reports_cluster_median(monkeypatch):
     collections = _collections()
     monkeypatch.setattr(portfolio_research, "get_trading_db_collections", lambda: collections)
