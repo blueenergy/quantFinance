@@ -3024,6 +3024,63 @@ def _carry_fixed_combo_holdout(source: Dict[str, Any], job: Dict[str, Any]) -> N
         job["selection_job_id"] = source.get("selection_job_id")
 
 
+def _build_oos_validation_job(
+    *,
+    user_id: str,
+    source: Dict[str, Any],
+    source_job_id: str,
+    matched: Dict[str, Any],
+    selection_start: str,
+    selection_end: str,
+    holdout_start: str,
+    holdout_end: str,
+    name: str,
+) -> Dict[str, Any]:
+    """Assemble a fixed-combo holdout job document (not inserted here).
+
+    Shared by the OOS-validation endpoint and the walk-forward research
+    runner in ``scripts/run_walk_forward_selection.py``.
+    """
+
+    params = dict(source.get("params") or {})
+    params.update(
+        {
+            "name": name,
+            "start_date": holdout_start,
+            "end_date": holdout_end,
+            "evaluation_protocol": "oos_holdout",
+            "selection_start_date": selection_start,
+            "selection_end_date": selection_end,
+            "fixed_combo": _fixed_combo_from_row(matched),
+            "force": True,
+            "use_panel_cache": True,
+            "resume_checkpoint": False,
+            "verbose": False,
+        }
+    )
+    params.pop("data_quality", None)
+    now = datetime.utcnow()
+    return {
+        "job_id": str(uuid.uuid4()),
+        "user_id": user_id,
+        "name": name,
+        "strategy_family": source.get("strategy_family"),
+        "universe_index": source.get("universe_index"),
+        "start_date": holdout_start,
+        "end_date": holdout_end,
+        "params": params,
+        "status": "pending",
+        "attempts": 0,
+        "result_id": None,
+        "error_message": None,
+        "created_at": now,
+        "updated_at": now,
+        "job_kind": "oos_validation",
+        "selection_job_id": source_job_id,
+        "selection_result_id": source.get("result_id"),
+    }
+
+
 @router.post("/jobs/{job_id}/rerun")
 async def rerun_portfolio_research_job(
     job_id: str,
@@ -3139,44 +3196,17 @@ async def create_portfolio_research_oos_validation(
         matched.get("combo_key")
         or f"Top{matched.get('top_n')}/{matched.get('rebalance_interval_days')}d"
     )
-    name = request.name or f"OOS 验证 · {source.get('name') or job_id} · {combo_label}"
-    params = dict(source.get("params") or {})
-    params.update(
-        {
-            "name": name,
-            "start_date": holdout_start,
-            "end_date": holdout_end,
-            "evaluation_protocol": "oos_holdout",
-            "selection_start_date": selection_start,
-            "selection_end_date": selection_end,
-            "fixed_combo": _fixed_combo_from_row(matched),
-            "force": True,
-            "use_panel_cache": True,
-            "resume_checkpoint": False,
-            "verbose": False,
-        }
+    job = _build_oos_validation_job(
+        user_id=user_id,
+        source=source,
+        source_job_id=job_id,
+        matched=matched,
+        selection_start=selection_start,
+        selection_end=selection_end,
+        holdout_start=holdout_start,
+        holdout_end=holdout_end,
+        name=request.name or f"OOS 验证 · {source.get('name') or job_id} · {combo_label}",
     )
-    params.pop("data_quality", None)
-    now = datetime.utcnow()
-    job = {
-        "job_id": str(uuid.uuid4()),
-        "user_id": user_id,
-        "name": name,
-        "strategy_family": source.get("strategy_family"),
-        "universe_index": source.get("universe_index"),
-        "start_date": holdout_start,
-        "end_date": holdout_end,
-        "params": params,
-        "status": "pending",
-        "attempts": 0,
-        "result_id": None,
-        "error_message": None,
-        "created_at": now,
-        "updated_at": now,
-        "job_kind": "oos_validation",
-        "selection_job_id": job_id,
-        "selection_result_id": source.get("result_id"),
-    }
     collections["portfolio_research_jobs"].insert_one(job)
     consume_module_quota(current_user, "portfolio-research")
     return {"success": True, "data": _jsonable(job)}
