@@ -592,6 +592,61 @@ def test_create_oos_validation_rejects_overlapping_holdout(monkeypatch):
     assert "holdout_start_date" in str(excinfo.value.detail)
 
 
+def test_create_oos_validation_rejects_short_holdout(monkeypatch):
+    collections = _collections()
+    monkeypatch.setattr(portfolio_research, "get_trading_db_collections", lambda: collections)
+    row = {
+        "score_variant": "model_score",
+        "score_column": "model_score",
+        "variant": "growth_cycle_neutral",
+        "construction_mode": "industry_neutral",
+        "max_industry_weight": 0.3,
+        "rebalance_interval_days": 40,
+        "top_n": 10,
+        "trailing_stop_pct": None,
+        "regime_mode": "off",
+        "regime_rule": None,
+    }
+    collections["portfolio_research_jobs"].insert_one(
+        {
+            "job_id": "job-source",
+            "user_id": "user-1",
+            "name": "source research",
+            "strategy_family": "model_score",
+            "universe_index": "csi1000",
+            "start_date": "20230101",
+            "end_date": "20241231",
+            "status": "completed",
+            "result_id": "result-source",
+            "params": {"universe_index": "csi1000", "model_id": "m"},
+        }
+    )
+    collections["portfolio_research_results"].insert_one(
+        {
+            "result_id": "result-source",
+            "job_id": "job-source",
+            "user_id": "user-1",
+            "row_count_total": 1,
+            "rows": [row],
+            "best_row": row,
+        }
+    )
+    with pytest.raises(HTTPException) as excinfo:
+        asyncio.run(
+            portfolio_research.create_portfolio_research_oos_validation(
+                "job-source",
+                portfolio_research.CreateOosValidationRequest(
+                    row=row,
+                    holdout_start_date="2025-01-01",
+                    holdout_end_date="2025-01-31",
+                ),
+                current_user={"id": "user-1"},
+            )
+        )
+    assert excinfo.value.status_code == 422
+    assert "shorter than twice the combo rebalance interval" in str(excinfo.value.detail)
+
+
 def test_list_research_jobs_marks_invalid_and_same_study(monkeypatch):
     collections = _collections()
     finance = {"stock_scores": _Collection(), "trade_signals": _Collection()}

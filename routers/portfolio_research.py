@@ -3088,6 +3088,25 @@ async def create_portfolio_research_oos_validation(
         raise HTTPException(
             status_code=400, detail="holdout_end_date must be >= holdout_start_date"
         )
+    try:
+        rebalance_days = int(float(matched.get("rebalance_interval_days") or 0))
+    except (TypeError, ValueError):
+        rebalance_days = 0
+    if rebalance_days > 0:
+        span_days = (
+            datetime.strptime(holdout_end, "%Y%m%d")
+            - datetime.strptime(holdout_start, "%Y%m%d")
+        ).days
+        if span_days < 2 * rebalance_days:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"holdout span {span_days} days is shorter than twice the combo "
+                    f"rebalance interval ({rebalance_days} days); the fixed-combo "
+                    "sweep would produce no rows. Extend the holdout or choose a "
+                    "combo with a shorter rebalance interval."
+                ),
+            )
 
     combo_label = str(
         matched.get("combo_key")
