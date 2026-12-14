@@ -79,6 +79,11 @@ def test_manual_create_signal_uses_selected_account(monkeypatch):
             "securities_accounts": accounts,
         },
     )
+    monkeypatch.setattr(
+        trading_manual,
+        "resolve_market_reference_price",
+        lambda symbol: (12.34, "realtime"),
+    )
 
     response = trading_manual.manual_create_signal(
         {
@@ -95,6 +100,77 @@ def test_manual_create_signal_uses_selected_account(monkeypatch):
     assert signal["securities_account_id"] == str(account_b)
     assert signal["broker"] == "BrokerB"
     assert signal["account_id"] == "B456"
+    assert signal["price"] is None
+    assert signal["reference_price"] == 12.34
+    assert signal["reference_price_source"] == "realtime"
+
+
+def _manual_create_collections():
+    account = {
+        "_id": ObjectId(),
+        "user_id": "user-1",
+        "broker": "BrokerA",
+        "account_id": "A123",
+    }
+    signals = _Collection()
+    return signals, {
+        "trade_signals": signals,
+        "securities_accounts": _Collection([account]),
+    }, account
+
+
+def test_manual_create_limit_order_skips_reference_price(monkeypatch):
+    signals, collections, account = _manual_create_collections()
+    monkeypatch.setattr(trading_manual, "get_db_collections", lambda: collections)
+
+    def _unexpected(symbol):
+        raise AssertionError("limit orders must not resolve a market reference price")
+
+    monkeypatch.setattr(trading_manual, "resolve_market_reference_price", _unexpected)
+
+    trading_manual.manual_create_signal(
+        {
+            "symbol": "000001.SZ",
+            "action": "buy",
+            "size": 100,
+            "price": 12.5,
+            "securities_account_id": str(account["_id"]),
+        },
+        current_user={"id": "user-1"},
+    )
+
+    signal = signals.docs[0]
+    assert signal["price"] == 12.5
+    assert signal["reference_price"] is None
+    assert signal["reference_price_source"] is None
+
+
+def test_manual_create_market_order_rejects_when_reference_price_missing(monkeypatch):
+    signals, collections, account = _manual_create_collections()
+    monkeypatch.setattr(trading_manual, "get_db_collections", lambda: collections)
+    monkeypatch.setattr(
+        trading_manual,
+        "resolve_market_reference_price",
+        lambda symbol: (None, "unavailable"),
+    )
+
+    try:
+        trading_manual.manual_create_signal(
+            {
+                "symbol": "000001.SZ",
+                "action": "buy",
+                "size": 100,
+                "securities_account_id": str(account["_id"]),
+            },
+            current_user={"id": "user-1"},
+        )
+    except trading_manual.HTTPException as exc:
+        assert exc.status_code == 400
+        assert "参考行情价" in exc.detail
+    else:
+        raise AssertionError("expected market order without a quote to be rejected")
+
+    assert signals.docs == []
 
 
 

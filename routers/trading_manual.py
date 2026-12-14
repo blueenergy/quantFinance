@@ -14,6 +14,7 @@ from db import get_db_collections, get_data_db
 from auth import get_current_active_user
 from services.live_trade_signals import default_valid_until
 from services.trading_readiness import require_trading_ready
+from services.trader_signal_reprice import resolve_market_reference_price
 from services.position_quotes import resolve_position_quotes, SHANGHAI_TZ
 from utils.stock_utils import serialize_doc
 from utils.symbol_utils import normalize_symbol
@@ -562,17 +563,41 @@ def manual_create_signal(
         )
         require_trading_ready(collections, user_account)
         securities_account_id = str(user_account["_id"])
-        
+
+        # 市价单（未带价格）在 quantTrader 的买入资金闸门里算不出预计金额，
+        # 会被永久打成 retry_pending（missing_buy_price_for_cash_check）。
+        # 这里先解析一个参考价写进信号，闸门和费率/风控估算才有依据。
+        try:
+            limit_price = float(price) if price not in (None, "") else None
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="价格格式不正确")
+        if limit_price is not None and limit_price <= 0:
+            raise HTTPException(status_code=400, detail="价格必须大于0")
+
+        reference_price = None
+        reference_price_source = None
+        if limit_price is None:
+            resolved_price, resolved_source = resolve_market_reference_price(normalized_symbol)
+            if not resolved_price or resolved_price <= 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail="暂时取不到该标的的参考行情价，请改用限价单",
+                )
+            reference_price = float(resolved_price)
+            reference_price_source = resolved_source
+
         # 生成订单ID
         order_id = f"manual_{int(time.time())}_{str(uuid.uuid4())[:8]}"
-        
+
         # 创建信号文档
         signal_doc = {
             "order_id": order_id,
             "symbol": normalized_symbol,
             "action": action.lower(),
             "size": size,
-            "price": price,
+            "price": limit_price,
+            "reference_price": reference_price,
+            "reference_price_source": reference_price_source,
             "strategy": strategy,
             "user_id": user_id,
             "securities_account_id": securities_account_id,  # 关联证券账户
