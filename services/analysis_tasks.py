@@ -20,6 +20,7 @@ DEFAULT_TASK_DURATION_SECONDS = {
     "strategy_lab_loop_report": 240,
     "news_url_risk_analysis": 60,
     "market_events_brief": 300,
+    "chain_interpret": 30,
 }
 
 
