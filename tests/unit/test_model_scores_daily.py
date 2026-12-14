@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
 import mongomock
 import pytest
@@ -15,8 +15,10 @@ from services.model_scores_daily import (
     resolve_trade_date,
 )
 
-_DATE = "20261113"
-_PREV = "20261112"
+# Anchor on "yesterday" so the ``recent`` flag (RECENT_DAYS lookback) does not
+# flip as wall-clock time passes.
+_DATE = (date.today() - timedelta(days=1)).strftime("%Y%m%d")
+_PREV = (date.today() - timedelta(days=2)).strftime("%Y%m%d")
 
 
 def _db():
