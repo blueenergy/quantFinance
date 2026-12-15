@@ -1745,3 +1745,58 @@ def test_metric_definition_rejects_deprecated_alias():
     assert "deprecated alias" in payload["error"]
     assert "northbound_turnover" in payload["error"]
     assert "available_metrics" in payload
+
+
+# ── shenwan PE/PB percentile windows ─────────────────────────────────────────
+class _SortedCursor(list):
+    def sort(self, field, direction=1):
+        return _SortedCursor(
+            sorted(self, key=lambda row: row.get(field) or "", reverse=direction < 0)
+        )
+
+
+class _MonthlyCollection:
+    def __init__(self, docs):
+        self.docs = list(docs)
+
+    def find(self, query=None, projection=None):
+        rows = [dict(d) for d in self.docs if d.get("ts_code") == (query or {}).get("ts_code")]
+        if projection and projection.get("_id") == 0:
+            keep = {k for k, v in projection.items() if v and k != "_id"}
+            rows = [{k: r.get(k) for k in keep} for r in rows]
+        return _SortedCursor(rows)
+
+
+def test_years_before_clamps_leap_day():
+    from routers.hermes_quant_tools import _years_before
+
+    assert _years_before("20261214", 5) == "20211214"
+    assert _years_before("20240229", 5) == "20190228"
+    assert _years_before("20200101", 10) == "20100101"
+    assert _years_before("", 5) == "00000000"
+
+
+def test_shenwan_pe_pb_uses_date_windows_not_row_counts(monkeypatch):
+    """A sparse monthly series must not stretch rows[-60:] over a decade."""
+    import asyncio
+
+    from routers import hermes_quant_tools as hq
+
+    dates = [
+        "20160129", "20170131", "20180131", "20190131", "20200131",
+        "20210129", "20220131", "20230131", "20240131", "20250131",
+        "20251231", "20261214",
+    ]
+    docs = [
+        {"ts_code": "801012.SI", "trade_date": d, "pe": 10.0 + i, "pb": 1.0 + i / 10}
+        for i, d in enumerate(dates)
+    ]
+    monkeypatch.setattr(hq, "data_db", {"sw_monthly": _MonthlyCollection(docs)})
+
+    payload = asyncio.run(hq.shenwan_pe_pb(ts_code="801012.SI", _=True))
+
+    # 5y cutoff = 20211214 => 2022..2026 year-end bars (6), not all 12 rows.
+    assert payload["pe_stats"]["5y"]["count"] == 6
+    # 10y cutoff = 20161214 => 2017..2026 bars (11 of the 12 rows).
+    assert payload["pe_stats"]["10y"]["count"] == 11
+    assert payload["pe_stats"]["5y"]["count"] < payload["sample_months"]

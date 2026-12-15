@@ -5147,6 +5147,24 @@ async def user_watchlist_history(
 # 申万行业指数 PE/PB 历史分位
 # ---------------------------------------------------------------------------
 
+def _years_before(day: str, years: int) -> str:
+    """YYYYMMDD minus N calendar years, clamping Feb 29 to Feb 28.
+
+    Percentile windows must be cut by date, not by row count: a sparse
+    collection (e.g. sw_monthly once held 48 of 126 months) makes
+    ``rows[-60:]`` silently span a decade.
+    """
+    try:
+        dt = datetime.strptime(str(day)[:8], "%Y%m%d")
+    except (TypeError, ValueError):
+        return "00000000"
+    try:
+        cut = dt.replace(year=dt.year - years)
+    except ValueError:  # Feb 29 in a non-leap target year
+        cut = dt.replace(year=dt.year - years, day=28)
+    return cut.strftime("%Y%m%d")
+
+
 @read_router.get("/shenwan/pe-pb", operation_id="shenwan_index", tags=[MCP_READ_TAG])
 async def shenwan_pe_pb(
     ts_code: str = Query(..., description="申万行业指数 ts_code，如 801012.SI（采掘）、801010.SI（农林牧渔）"),
@@ -5208,13 +5226,14 @@ async def shenwan_pe_pb(
     all_pe = [r.get("pe") for r in rows]
     all_pb = [r.get("pb") for r in rows]
 
-    # 5-year window: last 60 months
-    win5 = rows[-60:] if len(rows) >= 60 else rows
+    # Date windows, not row counts: monthly bars can be sparse, and
+    # rows[-60:] would then reach back years beyond the nominal 5y window.
+    cut5 = _years_before(cur_date, 5)
+    cut10 = _years_before(cur_date, 10)
+    win5 = [r for r in rows if str(r.get("trade_date") or "")[:8] >= cut5]
+    win10 = [r for r in rows if str(r.get("trade_date") or "")[:8] >= cut10]
     pe_5y = [r.get("pe") for r in win5]
     pb_5y = [r.get("pb") for r in win5]
-
-    # 10-year window: last 120 months
-    win10 = rows[-120:] if len(rows) >= 120 else rows
     pe_10y = [r.get("pe") for r in win10]
     pb_10y = [r.get("pb") for r in win10]
 
