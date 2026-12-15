@@ -94,6 +94,7 @@ def run_window(
     index: int,
     selection_timeout: int,
     holdout_timeout: int,
+    min_test_periods: int,
 ) -> Dict[str, Any]:
     sel_end = window["selection_end"]
     record: Dict[str, Any] = {"window": dict(window), "index": index}
@@ -122,7 +123,29 @@ def run_window(
         return record
     rows = pr._load_full_result_rows(result)
     log(f"W{index}: {len(rows)} sweep rows")
-    pick = select_cluster_candidate(rows)
+    # A 6-month test block can only carry so many rebalances. Without this
+    # filter the rule engine's clusters (which like rb40) win on the
+    # selection window and then produce a 3-period holdout -- statistically
+    # empty and not comparable to the rb10 picks the model stream makes.
+    span_days = (
+        datetime.strptime(window["test_end"], "%Y%m%d")
+        - datetime.strptime(window["test_start"], "%Y%m%d")
+    ).days
+    max_rebalance = max(1, int(span_days * 252 / 365 / min_test_periods))
+    tradable = [
+        row
+        for row in rows
+        if float(row.get("rebalance_interval_days") or 0) <= max_rebalance
+    ]
+    record["test_gate"] = {
+        "span_days": span_days,
+        "min_test_periods": min_test_periods,
+        "max_rebalance_days": max_rebalance,
+        "rows_kept": len(tradable),
+        "rows_total": len(rows),
+    }
+    log(f"W{index}: rebalance <= {max_rebalance}d keeps {len(tradable)}/{len(rows)} rows")
+    pick = select_cluster_candidate(tradable)
     cluster = pick.get("cluster") or {}
     record["selection"] = {
         "clusters": pick.get("clusters"),
@@ -202,6 +225,12 @@ def main() -> int:
     parser.add_argument("--windows", help="JSON file with a list of windows; defaults to 6x6m")
     parser.add_argument("--selection-timeout", type=int, default=45 * 60)
     parser.add_argument("--holdout-timeout", type=int, default=20 * 60)
+    parser.add_argument(
+        "--min-test-periods",
+        type=int,
+        default=6,
+        help="drop combos whose rebalance interval leaves fewer than N periods in the test block",
+    )
     parser.add_argument("--out", default="/app/reports/portfolio-research/walk_forward.json")
     args = parser.parse_args()
 
@@ -244,6 +273,7 @@ def main() -> int:
                 index=index,
                 selection_timeout=args.selection_timeout,
                 holdout_timeout=args.holdout_timeout,
+                min_test_periods=args.min_test_periods,
             )
         except Exception as exc:  # keep going: one bad window must not kill the run
             record = {"index": index, "window": dict(window), "status": "error", "error": repr(exc)}
