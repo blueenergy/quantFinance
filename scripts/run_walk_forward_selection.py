@@ -282,8 +282,12 @@ def main() -> int:
         report.append(record)
         report.sort(key=lambda record: record.get("index") or 0)
         os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
-        with open(args.out, "w", encoding="utf-8") as handle:
+        # Write-then-rename: a deploy can restart this container at any moment
+        # and a half-written report used to make the next run drop every window.
+        tmp_out = f"{args.out}.tmp"
+        with open(tmp_out, "w", encoding="utf-8") as handle:
             json.dump({"source_job_id": args.source_job, "windows": report}, handle, ensure_ascii=False, indent=2, default=str)
+        os.replace(tmp_out, args.out)
 
     ok = [r for r in report if r.get("status") == "ok"]
     log(f"done: {len(ok)}/{len(report)} windows produced a holdout; report at {args.out}")
