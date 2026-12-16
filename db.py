@@ -88,9 +88,11 @@ def get_db_collections() -> Dict[str, Collection]:
         # Worker monitoring
         "worker_status": db["worker_status"],  # Worker 状态和心跳
         "worker_activity": db["worker_activity"],  # Worker 活动日志
-        # Notification system
+        # 通知系统
         "notifications": db["notifications"],  # 通知记录
         "notification_settings": db["notification_settings"],  # 通知设置
+        # 公开文章读者留言（只收集不公开展示；见 routers/article_feedback.py）
+        "article_feedback": db["article_feedback"],
         # Backtesting system
         "backtest_tasks": db["backtest_tasks"],  # 回测任务
         "backtest_results": db["backtest_results"],  # 回测结果

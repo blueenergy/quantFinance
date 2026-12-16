@@ -125,6 +125,10 @@ from routers.screeners import router as screeners_router
 from routers.agent_screening_tools import router as agent_screening_tools_router
 from routers.navigation_policy import user_router as navigation_user_router
 from routers.entitlements_matrix import router as entitlements_matrix_router
+from routers.article_feedback import (
+    router as article_feedback_router,
+    admin_router as article_feedback_admin_router,
+)
 from production_config import configure_production_app
 from contextlib import asynccontextmanager
 import asyncio
@@ -265,6 +269,8 @@ app.include_router(admin_router, prefix="/api/admin", tags=["管理员"])
 app.include_router(user_notify_admin_router, prefix="/api/admin", tags=["通知绑定（管理）"])
 # Admin 权限相关：权益矩阵
 app.include_router(entitlements_matrix_router, prefix="/api/admin", tags=["权限与导航配置"])
+app.include_router(article_feedback_router, prefix="/api", tags=["文章留言"])
+app.include_router(article_feedback_admin_router, prefix="/api", tags=["文章留言（管理）"])
 app.include_router(analysis_router, prefix="/api", tags=["AI分析"])
 app.include_router(analysis_sessions_router, prefix="/api", tags=["DSH 对话分析"])
 app.include_router(sso_router, prefix="/api", tags=["DSH SSO"])
