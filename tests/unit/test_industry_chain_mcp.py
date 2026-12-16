@@ -45,7 +45,15 @@ class _FakeCollection:
 
     @staticmethod
     def _matches(doc, query):
-        return all(doc.get(key) == value for key, value in query.items())
+        for key, expected in query.items():
+            value = doc.get(key)
+            if isinstance(expected, dict):
+                if "$in" in expected and value not in expected["$in"]:
+                    return False
+                continue
+            if value != expected:
+                return False
+        return True
 
 
 class _FakeData:
@@ -75,10 +83,33 @@ class _FakeData:
             "chain_event": _FakeCollection(
                 [{**event, "chain": "copper", "chain_version": "v0"} for event in EVENTS]
             ),
+            "stock_info": _FakeCollection([
+                {
+                    "ts_code": "601899.SH",
+                    "sw_l1": "有色金属",
+                    "sw_l1_code": "801050.SI",
+                    "sw_l2": "工业金属",
+                    "sw_l2_code": "801055.SI",
+                    "sw_l3": "铜",
+                    "sw_l3_code": "850552.SI",
+                },
+                {
+                    "ts_code": "600362.SH",
+                    "sw_l1": "有色金属",
+                    "sw_l1_code": "801050.SI",
+                    "sw_l2": "工业金属",
+                    "sw_l2_code": "801055.SI",
+                    "sw_l3": "铜",
+                    "sw_l3_code": "850552.SI",
+                },
+            ]),
         }
 
     def __getitem__(self, name):
         return self.collections[name]
+
+    def get(self, name, default=None):
+        return self.collections.get(name, default)
 
 
 def test_list_chains_reports_counts_and_labels():
@@ -118,10 +149,21 @@ def test_get_chain_returns_graph_with_stage_companies_events():
     assert nodes["ore"]["aliases"] == ["铜精矿"]
     assert nodes["ore"]["companies"][0]["ts_code"] == "601899.SH"
     assert nodes["ore"]["covered"] is True
+    assert nodes["ore"]["companies"][0]["sw_l2"] == "工业金属"
+    assert nodes["ore"]["sw_indices"] == [
+        {
+            "level": "L3",
+            "name": "铜",
+            "index_code": "850552.SI",
+            "company_count": 1,
+        }
+    ]
     assert nodes["wire"]["covered"] is False
+    assert nodes["wire"]["sw_indices"] == []
     assert data["edges"][0]["io"] == 0.42
     assert data["events"][0]["realized_by_stage"] == {"miner": 4.03}
     assert "模型 v0 未通过" in payload["notes"][3]
+    assert "sw_indices" in payload["notes"][5]
 
 
 def test_get_chain_can_skip_events():

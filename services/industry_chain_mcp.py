@@ -35,6 +35,8 @@ CAVEATS: List[str] = [
     "事件传导模型 v0 未通过事件级验证（15 个历史事件节点 IC≈0）：simulate 结果只表示链路上的方向与"
     "相对量级（impact=上游冲击 × edge.weight × pass_through 逐跳衰减），不是收益预测，也不构成交易信号。",
     "公司映射只是候选暴露：revenue_share / profit_share 多数为空，且行业相关性不能替代公司基本面核验。",
+    "nodes[].sw_indices 是把节点映射公司的 stock_info 申万行业（SW2021）按最深层级归并得到的多数行业指数，"
+    "只是近似映射（覆盖公司数见 company_count），不是图谱自带归属；行业指数还包含链外公司。",
 ]
 
 
@@ -44,6 +46,38 @@ class ChainNotFound(LookupError):
 
 def _docs(collection: Any, query: Dict[str, Any]) -> List[Dict[str, Any]]:
     return list(collection.find(query, {"_id": 0}))
+
+
+def _stock_sw_map(data: Any, codes: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+    collection = data.get("stock_info") if hasattr(data, "get") else None
+    wanted = sorted({code for code in codes if code})
+    if collection is None or not wanted:
+        return {}
+    rows = collection.find(
+        {"ts_code": {"$in": wanted}},
+        {
+            "_id": 0,
+            "ts_code": 1,
+            "sw_l1": 1,
+            "sw_l2": 1,
+            "sw_l3": 1,
+            "sw_l1_code": 1,
+            "sw_l2_code": 1,
+            "sw_l3_code": 1,
+        },
+    )
+    return {str(row.get("ts_code")): row for row in rows if row.get("ts_code")}
+
+
+def _deepest_sw(info: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not info:
+        return None
+    for level in ("L3", "L2", "L1"):
+        code = info.get(f"sw_{level.lower()}_code")
+        name = info.get(f"sw_{level.lower()}")
+        if code and name:
+            return {"level": level, "name": name, "index_code": code}
+    return None
 
 
 def _resolve_version(data: Any, chain: str, version: Optional[str]) -> str:
@@ -139,6 +173,9 @@ def get_chain_payload(
                 "profit_share": company.get("profit_share"),
             }
         )
+    sw_by_code = _stock_sw_map(
+        data, [str(company.get("ts_code")) for company in companies if company.get("ts_code")]
+    )
 
     node_rows = []
     for node in sorted(nodes, key=lambda item: (item.get("layer", 0), item.get("node_id", ""))):
@@ -146,6 +183,31 @@ def get_chain_payload(
             companies_by_node.get(node["node_id"], []),
             key=lambda item: -(item.get("confidence") or 0),
         )
+        sw_votes: Dict[tuple, int] = {}
+        for company in node_companies:
+            info = sw_by_code.get(str(company.get("ts_code")))
+            if info:
+                company["sw_l1"] = info.get("sw_l1")
+                company["sw_l2"] = info.get("sw_l2")
+                company["sw_l3"] = info.get("sw_l3")
+                company["sw_l3_code"] = info.get("sw_l3_code")
+                company["sw_l2_code"] = info.get("sw_l2_code")
+                company["sw_l1_code"] = info.get("sw_l1_code")
+            deepest = _deepest_sw(info)
+            if deepest:
+                key = (deepest["level"], deepest["name"], deepest["index_code"])
+                sw_votes[key] = sw_votes.get(key, 0) + 1
+        sw_indices = [
+            {
+                "level": level,
+                "name": name,
+                "index_code": code,
+                "company_count": count,
+            }
+            for (level, name, code), count in sorted(
+                sw_votes.items(), key=lambda item: (-item[1], item[0])
+            )
+        ]
         node_rows.append(
             {
                 "id": node["node_id"],
@@ -157,6 +219,7 @@ def get_chain_payload(
                 "io_sector_code": node.get("io_sector_code"),
                 "aliases": list(node.get("aliases") or []),
                 "companies": node_companies,
+                "sw_indices": sw_indices,
                 "covered": bool(node_companies),
             }
         )

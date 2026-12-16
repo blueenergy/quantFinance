@@ -107,6 +107,10 @@ from services.industry_chain_mcp import (
     list_chains_payload as industry_chain_list_payload,
     simulate_chain_payload as industry_chain_simulate_payload,
 )
+from services.shenwan_index_mcp import (
+    IndexLookupError,
+    index_kline_payload as shenwan_index_kline_payload,
+)
 
 MCP_READ_TAG = "Hermes quant read tools"
 MCP_ACTION_TAG = "Hermes quant action tools"
@@ -5366,6 +5370,51 @@ async def shenwan_pe_pb(
         },
         "sample_months": len(rows),
     }
+
+
+@read_router.get(
+    "/shenwan/index-kline",
+    operation_id="shenwan_index_kline",
+    tags=[MCP_READ_TAG],
+)
+async def hermes_shenwan_index_kline(
+    ts_codes: Optional[str] = Query(
+        None,
+        description="申万指数代码，逗号分隔，如 801050.SI,801080.SI；最多 10 个",
+    ),
+    names: Optional[str] = Query(
+        None,
+        description="申万行业名，逗号分隔（如 有色金属,工业金属,铜）；按 sw_index_classify 解析为代码，重名需改用 ts_codes",
+    ),
+    days: int = Query(60, ge=5, le=250, description="返回最近多少根 K 线（1d=交易日，1w=周，1m=月）"),
+    start: Optional[str] = Query(None, description="起始日期 YYYYMMDD 或 YYYY-MM-DD（可选）"),
+    end: Optional[str] = Query(None, description="截止日期 YYYYMMDD 或 YYYY-MM-DD；缺省取库内最新"),
+    tf: str = Query("1d", description="1d 日线（sw_daily）/ 1w 周线 / 1m 月线"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """查询申万行业指数的 K 线走势、估值与区间收益（用于行业走势交叉验证）。
+
+    何时用：产业链事件冲击/模拟方向需要行业指数走势佐证时；或判断某行业当前强弱、
+    事件窗口前后行业指数涨跌，与宽基指数（index_kline）做相对强弱比较。
+    何时不用：需要行业估值历史分位用 shenwan_index；需要个股 K 线用 stock_kline；
+    需要申万行业分类树用 sector_concept_tree（或直接用 names 解析）。
+
+    返回：dates + series（close/pct_change/amount/pe/pb）+ summary（latest_*、
+    return_20/60/120_pct，按 bars 计：1d=交易日至 1w/1m=周/月）+ meta（as_of、
+    missing_codes）+ notes caveats。首次使用建议 days=120 以算长窗口收益。
+    """
+    try:
+        return shenwan_index_kline_payload(
+            get_data_db(),
+            ts_codes=ts_codes,
+            names=names,
+            days=days,
+            start=start,
+            end=end,
+            tf=tf,
+        )
+    except IndexLookupError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------
