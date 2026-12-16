@@ -98,6 +98,8 @@ def test_kline_returns_series_summary_and_trailing_returns():
     assert len(series["dates"]) == 60
     assert len(series["close"]) == 60
     assert series["close"][-1] == 229.0
+    assert payload["dates"] == series["dates"]
+    assert len(payload["dates"]) == 60
     summary = payload["summary"]["801050.SI"]
     # 130 rows: latest 229, 20 bars ago 209, 120 bars ago 109.
     assert summary["return_20_pct"] == round((229 / 209 - 1) * 100, 2)

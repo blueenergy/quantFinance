@@ -256,7 +256,7 @@ def index_kline_payload(
     return {
         "success": True,
         "tf": tf_norm,
-        "dates": all_dates,
+        "dates": all_dates[-days:],
         "series": series,
         "summary": summary,
         "missing": missing,
