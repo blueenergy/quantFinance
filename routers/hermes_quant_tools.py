@@ -101,6 +101,12 @@ from services.institutional_holdings import build_institutional_holdings_summary
 from services.ladder_daily import build_daily_ladder_payload
 from services.hk_valuation import latest_payload as hk_valuation_latest_payload
 from services.hk_valuation import screen_hk as hk_valuation_screen
+from services.industry_chain_mcp import (
+    ChainNotFound,
+    get_chain_payload as industry_chain_get_payload,
+    list_chains_payload as industry_chain_list_payload,
+    simulate_chain_payload as industry_chain_simulate_payload,
+)
 
 MCP_READ_TAG = "Hermes quant read tools"
 MCP_ACTION_TAG = "Hermes quant action tools"
@@ -1155,6 +1161,101 @@ async def hermes_metric_definition(
     注意：deprecated alias（如「北向净流入」）会被拒绝；北向成交额不是净流入。
     """
     return _metric_definition_payload(name)
+
+
+# ---------------------------------------------------------------------------
+# 产业链图谱（quant_data.chain_node / chain_edge / company_product）
+# ---------------------------------------------------------------------------
+
+
+@read_router.get(
+    "/industry-chain/list",
+    operation_id="industry_chain_list",
+    tags=[MCP_READ_TAG],
+)
+async def hermes_industry_chain_list(
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """列出系统里可用的产业链图谱（chain、版本、节点/边/公司/历史事件数量）。
+
+    何时用：用户问产业链图谱覆盖哪些行业，或不确定 industry_chain_get /
+    industry_chain_simulate 的 chain 参数取值时先调一次。
+    何时不用：具体链的结构用 industry_chain_get；冲击传导用 industry_chain_simulate。
+    """
+    return industry_chain_list_payload(get_data_db())
+
+
+@read_router.get(
+    "/industry-chain/{chain}",
+    operation_id="industry_chain_get",
+    tags=[MCP_READ_TAG],
+)
+async def hermes_industry_chain_get(
+    chain: str,
+    version: Optional[str] = Query(None, description="图谱版本，如 v0；缺省取最新版本"),
+    include_events: bool = Query(True, description="是否附带历史事件预设及实测 DiD 结果"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """获取一条产业链图谱：节点（层级/环节/别名）、投入边、公司映射与历史事件。
+
+    何时用：分析某行业上下游结构、某产品环节对应哪些上市公司、历史冲击实测。
+    何时不用：做冲击模拟用 industry_chain_simulate；查覆盖清单用 industry_chain_list。
+
+    数据说明：节点/边权重/公司映射为人工 v0，带 confidence；边可能有 io 系数
+    （2020 年 153 部门投入产出表）。返回 notes 中的 caveats 请在结论里保留。
+    """
+    try:
+        return industry_chain_get_payload(
+            get_data_db(),
+            chain,
+            version,
+            include_events=include_events,
+        )
+    except ChainNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@read_router.get(
+    "/industry-chain/{chain}/simulate",
+    operation_id="industry_chain_simulate",
+    tags=[MCP_READ_TAG],
+)
+async def hermes_industry_chain_simulate(
+    chain: str,
+    node_id: str = Query(..., description="冲击锚定节点 id（来自 industry_chain_get 的 nodes[].id）"),
+    shock: float = Query(0.05, gt=0, le=2, description="冲击幅度，0.05 = 5%"),
+    shock_type: str = Query(
+        "supply",
+        description="supply（供给收缩：同环节受益、下游承压）/ cost（成本冲击：全下游为负）/ price（旧版全下游同号）",
+    ),
+    pass_through: float = Query(0.6, gt=0, le=1, description="每跳传导系数，默认 0.6"),
+    max_depth: int = Query(6, ge=1, le=12, description="最大传播跳数，默认 6"),
+    version: Optional[str] = Query(None, description="图谱版本，如 v0；缺省取最新版本"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """沿产业链边表模拟一次冲击传导，返回节点影响、深度与按环节汇总。
+
+    何时用：用户问「某原料涨价/供给收缩影响哪些环节和公司」「成本冲击怎么传」。
+    何时不用：查静态链结构用 industry_chain_get；不要据此推断具体收益。
+
+    计算规则：impact(child) = impact(parent) * edge.weight * pass_through；
+    只读计算，不写库。模型 v0 未通过事件级验证，结果仅为链路方向与相对量级。
+    """
+    try:
+        return industry_chain_simulate_payload(
+            get_data_db(),
+            chain,
+            node_id,
+            shock=shock,
+            shock_type=shock_type,
+            pass_through=pass_through,
+            max_depth=max_depth,
+            version=version,
+        )
+    except ChainNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @read_router.get("/market/chip-monitor", operation_id="chip_monitor_latest", tags=[MCP_READ_TAG])
