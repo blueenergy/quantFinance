@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
+from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from auth import get_current_user
@@ -24,7 +25,7 @@ from services.portfolio_lineage_paper import (
     merge_lineage_paper_executions,
 )
 from . import _offload
-from ._shared import _int_value, _jsonable, _numeric
+from ._shared import _int_value, _jsonable, _numeric, _symbol_key
 
 
 router = APIRouter()
@@ -620,6 +621,128 @@ def get_lineage_live_executions(plan_id: str, current_user: dict = Depends(get_c
                 "signal_count": int(watermark.get("signal_count") or 0),
                 "execution_count": int(watermark.get("execution_count") or 0),
                 "trade_count": len(trades),
+            }
+        ),
+    }
+
+
+def _require_owned_securities_account(
+    finance_collections: Dict[str, Any],
+    *,
+    user_id: str,
+    securities_account_id: str,
+) -> None:
+    coll = finance_collections.get("securities_accounts")
+    if coll is None:
+        return
+    candidate_ids: List[Any] = [securities_account_id]
+    try:
+        candidate_ids.insert(0, ObjectId(securities_account_id))
+    except Exception:
+        pass
+    for candidate_id in candidate_ids:
+        if coll.find_one({"_id": candidate_id, "user_id": user_id}):
+            return
+    raise HTTPException(status_code=404, detail="securities account not found")
+
+
+@router.get("/account-lineage-holdings")
+@_offload
+def get_account_lineage_holdings(
+    securities_account_id: str = Query(..., min_length=1),
+    current_user: dict = Depends(get_current_user),
+):
+    """Per-symbol live holdings for every lineage book bound to one account.
+
+    Read-only helper for the account workbench: each row keeps the lineage
+    identity (strategy_template_id + params_hash) so several strategies holding
+    the same symbol stay separate and can deep-link to portfolio overview.
+    Only lineage shares > 0 are returned; manual/outside shares are excluded.
+    """
+    trading_collections = _pp.get_trading_db_collections()
+    finance_collections = _pp.get_db_collections()
+    data_collections = _pp.get_data_db()
+    user_id = _pp._current_user_id(current_user)
+    sec_id = str(securities_account_id).strip()
+    _require_owned_securities_account(
+        finance_collections,
+        user_id=user_id,
+        securities_account_id=sec_id,
+    )
+
+    controls_coll = trading_collections.get("portfolio_lineage_controls")
+    plans_coll = trading_collections.get("portfolio_trade_plans")
+    controls_by_combo: Dict[tuple, Dict[str, Any]] = {}
+    if controls_coll is not None:
+        for row in controls_coll.find(
+            {"user_id": user_id, "securities_account_id": sec_id},
+            {"_id": 0},
+        ):
+            tid = str(row.get("strategy_template_id") or "")
+            params_hash = str(row.get("params_hash") or "")
+            if tid and params_hash:
+                controls_by_combo[(tid, params_hash)] = row
+
+    holdings_out: List[Dict[str, Any]] = []
+    if plans_coll is not None:
+        for (tid, params_hash), control in sorted(controls_by_combo.items()):
+            owner_plan = plans_coll.find_one(
+                {
+                    "user_id": user_id,
+                    "strategy_template_id": tid,
+                    "params_hash": params_hash,
+                },
+                sort=[("base_date", -1), ("created_at", -1)],
+            )
+            if not owner_plan:
+                continue
+            try:
+                holdings = _pp._lineage_live_holdings(
+                    trading_collections,
+                    finance_collections,
+                    data_collections,
+                    owner_plan,
+                    user_id,
+                )
+            except Exception:  # noqa: BLE001
+                continue
+            strategy_name = str(owner_plan.get("strategy_name") or "")
+            paused = bool(control.get("paused"))
+            for row in holdings:
+                shares = _int_value(row.get("shares"))
+                if shares <= 0:
+                    continue
+                symbol = str(row.get("symbol") or "")
+                if not symbol:
+                    continue
+                holdings_out.append(
+                    {
+                        "symbol": symbol,
+                        "symbol_key": _symbol_key(symbol),
+                        "stock_name": str(row.get("name") or ""),
+                        "strategy_template_id": tid,
+                        "params_hash": params_hash,
+                        "params_hash_short": params_hash[:8],
+                        "strategy_name": strategy_name,
+                        "shares": shares,
+                        "paused": paused,
+                    }
+                )
+
+    holdings_out.sort(
+        key=lambda row: (
+            row["symbol_key"],
+            -row["shares"],
+            row["strategy_template_id"],
+            row["params_hash"],
+        )
+    )
+    return {
+        "success": True,
+        "data": _jsonable(
+            {
+                "securities_account_id": sec_id,
+                "holdings": holdings_out,
             }
         ),
     }

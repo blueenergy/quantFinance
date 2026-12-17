@@ -6183,6 +6183,191 @@ def test_lineage_book_vs_account_treats_broker_extra_as_manual(monkeypatch):
     assert manual["kind"] == "lineage_manual"
 
 
+def test_account_lineage_holdings_keeps_multiple_lineages_per_symbol(monkeypatch):
+    """Account workbench gets one row per live lineage holding a symbol."""
+    cols, fin, data = _live_rebalance_env()
+    cols["portfolio_trade_plans"].docs.extend(
+        [
+            {
+                "plan_id": "plb",
+                "strategy_template_id": "sty",
+                "user_id": "user-1",
+                "params_hash": "hy",
+                "base_date": "20250102",
+                "status": "approved",
+                "strategy_name": "L2",
+                "params_snapshot": {"initial_capital": 500_000, "lot_size": 100},
+            },
+            {
+                "plan_id": "plc",
+                "strategy_template_id": "stz",
+                "user_id": "user-1",
+                "params_hash": "hz",
+                "base_date": "20250103",
+                "status": "approved",
+                "strategy_name": "SoldOut",
+                "params_snapshot": {"initial_capital": 500_000, "lot_size": 100},
+            },
+        ]
+    )
+    fin["trade_signals"].docs.extend(
+        [
+            {
+                "order_id": "o-buy-2",
+                "user_id": "user-1",
+                "mode": "live",
+                "plan_id": "plb",
+                "symbol": "600000.SH",
+                "name": "浦发银行",
+                "created_at": 2,
+            },
+            {
+                "order_id": "o-buy-z",
+                "user_id": "user-1",
+                "mode": "live",
+                "plan_id": "plc",
+                "symbol": "600000.SH",
+                "name": "浦发银行",
+                "created_at": 3,
+            },
+            {
+                "order_id": "o-sell-z",
+                "user_id": "user-1",
+                "mode": "live",
+                "plan_id": "plc",
+                "symbol": "600000.SH",
+                "name": "浦发银行",
+                "created_at": 4,
+            },
+        ]
+    )
+    fin["trade_executions"].docs.extend(
+        [
+            {
+                "order_id": "o-buy-2",
+                "user_id": "user-1",
+                "symbol": "600000.SH",
+                "side": "BUY",
+                "status": "filled",
+                "filled_size": 200,
+                "filled_price": 12.0,
+                "timestamp": 2.0,
+            },
+            {
+                "order_id": "o-buy-z",
+                "user_id": "user-1",
+                "symbol": "600000.SH",
+                "side": "BUY",
+                "status": "filled",
+                "filled_size": 100,
+                "filled_price": 11.0,
+                "timestamp": 3.0,
+            },
+            {
+                "order_id": "o-sell-z",
+                "user_id": "user-1",
+                "symbol": "600000.SH",
+                "side": "SELL",
+                "status": "filled",
+                "filled_size": 100,
+                "filled_price": 12.0,
+                "timestamp": 4.0,
+            },
+        ]
+    )
+    cols["portfolio_lineage_controls"].docs.extend(
+        [
+            {
+                "user_id": "user-1",
+                "strategy_template_id": "stx",
+                "params_hash": "hx",
+                "securities_account_id": "acct-1",
+                "execution_venue": "live",
+                "paused": False,
+            },
+            {
+                "user_id": "user-1",
+                "strategy_template_id": "sty",
+                "params_hash": "hy",
+                "securities_account_id": "acct-1",
+                "execution_venue": "live",
+                "paused": True,
+            },
+            {
+                "user_id": "user-1",
+                "strategy_template_id": "stz",
+                "params_hash": "hz",
+                "securities_account_id": "acct-1",
+                "execution_venue": "live",
+                "paused": False,
+            },
+        ]
+    )
+    _patch_lineage_live_env(monkeypatch, cols, fin, data)
+
+    resp = asyncio.run(
+        portfolio_plans.get_account_lineage_holdings(
+            "acct-1",
+            current_user={"id": "user-1"},
+        )
+    )
+
+    payload = resp["data"]
+    assert payload["securities_account_id"] == "acct-1"
+    rows = payload["holdings"]
+    assert len(rows) == 2
+    assert {row["strategy_template_id"] for row in rows} == {"stx", "sty"}
+    assert all(row["symbol_key"] == "600000" for row in rows)
+    by_strategy = {row["strategy_template_id"]: row for row in rows}
+    assert by_strategy["stx"]["shares"] == 500
+    assert by_strategy["stx"]["strategy_name"] == "L1"
+    assert by_strategy["stx"]["paused"] is False
+    assert by_strategy["sty"]["shares"] == 200
+    assert by_strategy["sty"]["strategy_name"] == "L2"
+    assert by_strategy["sty"]["params_hash_short"] == "hy"
+    assert by_strategy["sty"]["paused"] is True
+    assert all(row["strategy_template_id"] != "stz" for row in rows)
+
+
+def test_account_lineage_holdings_omits_manual_account_positions(monkeypatch):
+    """Broker positions with no lineage control are manual/outside shares."""
+    cols, fin, data = _live_rebalance_env()
+    fin["trader_positions"].docs.append(
+        {
+            "user_id": "user-1",
+            "securities_account_id": "acct-1",
+            "symbol": "300655.SZ",
+            "qty": 1000,
+            "can_use_volume": 1000,
+        }
+    )
+    _patch_lineage_live_env(monkeypatch, cols, fin, data)
+
+    resp = asyncio.run(
+        portfolio_plans.get_account_lineage_holdings(
+            "acct-1",
+            current_user={"id": "user-1"},
+        )
+    )
+
+    assert resp["data"]["holdings"] == []
+
+
+def test_account_lineage_holdings_rejects_foreign_account(monkeypatch):
+    cols, fin, data = _live_rebalance_env()
+    _patch_lineage_live_env(monkeypatch, cols, fin, data)
+
+    with pytest.raises(portfolio_plans.HTTPException) as exc:
+        asyncio.run(
+            portfolio_plans.get_account_lineage_holdings(
+                "acct-1",
+                current_user={"id": "user-2"},
+            )
+        )
+
+    assert exc.value.status_code == 404
+
+
 def test_live_rebalance_returns_lineage_book_warning(monkeypatch):
     """The dry-run preview carries the pre-order lineage-vs-account check."""
     cols, fin, data = _live_rebalance_env()
