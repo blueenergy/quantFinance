@@ -63,6 +63,7 @@ def _build_portfolio_cards(
         latest_plan_id = str(portfolio.get("latest_plan_id") or "")
         plan = plan_docs.get(latest_plan_id)
         card["initial_capital"] = _card_initial_capital(plan, portfolio)
+        card.update(_card_cycle_fields(plan, portfolio.get("rebalance_days")))
 
         try:
             if str(portfolio.get("execution_venue") or "") == "live":
@@ -137,6 +138,8 @@ def _load_latest_plan_docs(
             "summary": 1,
             "capital_basis": 1,
             "initial_capital": 1,
+            "next_rebalance_date": 1,
+            "elapsed_trading_days_since_rebalance": 1,
         },
     )
     return {
@@ -152,6 +155,36 @@ def _card_initial_capital(
     if plan:
         return _pp._lineage_initial_capital(plan)
     return _optional_float(portfolio.get("initial_capital"))
+
+
+def _optional_int(value: Any) -> Optional[int]:
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _card_cycle_fields(
+    plan: Optional[Dict[str, Any]], fallback_rebalance_days: Any
+) -> Dict[str, Any]:
+    """Rebalance countdown fields taken from the latest plan on the lineage."""
+
+    params = (plan or {}).get("params_snapshot") or {}
+    rebalance_days = _optional_int(params.get("rebalance_days"))
+    if rebalance_days is None:
+        rebalance_days = _optional_int(fallback_rebalance_days)
+    elapsed = _optional_int((plan or {}).get("elapsed_trading_days_since_rebalance"))
+    remaining = None
+    if rebalance_days is not None and elapsed is not None:
+        remaining = max(0, rebalance_days - elapsed)
+    return {
+        "rebalance_days": rebalance_days,
+        "elapsed_trading_days": elapsed,
+        "remaining_trading_days": remaining,
+        "next_rebalance_date": str((plan or {}).get("next_rebalance_date") or ""),
+    }
 
 
 def _load_paper_equity_series(

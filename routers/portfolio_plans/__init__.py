@@ -5766,6 +5766,7 @@ def _list_portfolios_payload(
                 "top_n": params.get("top_n"),
                 "rebalance_days": params.get("rebalance_days"),
                 "construction_mode": params.get("construction_mode"),
+                "holding_buffer_n": params.get("holding_buffer_n"),
                 "model_id": params.get("model_id"),
                 "preset_id": preset_id_by_group.get(key),
                 "research": research_by_preset.get(preset_id_by_group.get(key, "")),

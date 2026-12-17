@@ -5587,7 +5587,9 @@ def test_list_portfolio_cards_batches_paper_and_live_summaries(monkeypatch):
                 "status": "executed_paper",
                 "params_hash": "hx-paper",
                 "strategy_name": "PaperCombo",
-                "params_snapshot": {"top_n": 20, "initial_capital": 1_000_000},
+                "params_snapshot": {"top_n": 20, "rebalance_days": 20, "initial_capital": 1_000_000},
+                "next_rebalance_date": "20250217",
+                "elapsed_trading_days_since_rebalance": 5,
             },
             {
                 "plan_id": "live-a",
@@ -5599,7 +5601,9 @@ def test_list_portfolio_cards_batches_paper_and_live_summaries(monkeypatch):
                 "status": "executed_paper",
                 "params_hash": "hx-live",
                 "strategy_name": "LiveCombo",
-                "params_snapshot": {"top_n": 10, "initial_capital": 1_000_000},
+                "params_snapshot": {"top_n": 10, "rebalance_days": 20, "initial_capital": 1_000_000},
+                "next_rebalance_date": "20250210",
+                "elapsed_trading_days_since_rebalance": 18,
             },
         ]
     )
@@ -5694,6 +5698,10 @@ def test_list_portfolio_cards_batches_paper_and_live_summaries(monkeypatch):
     assert paper["holding_count"] == 1
     assert paper["equity_source"] == "portfolio_paper_equity"
     assert paper["initial_capital"] == 1_000_000
+    assert paper["rebalance_days"] == 20
+    assert paper["elapsed_trading_days"] == 5
+    assert paper["remaining_trading_days"] == 15
+    assert paper["next_rebalance_date"] == "20250217"
     assert [row["equity"] for row in paper["equity_rows"]] == [1_000_000, 1_012_000]
 
     live = cards["hx-live"]
@@ -5703,6 +5711,10 @@ def test_list_portfolio_cards_batches_paper_and_live_summaries(monkeypatch):
     assert live["market_value"] == 920_000
     assert live["holding_count"] == 1
     assert live["equity_source"] == "portfolio_live_equity_legacy"
+    assert live["rebalance_days"] == 20
+    assert live["elapsed_trading_days"] == 18
+    assert live["remaining_trading_days"] == 2
+    assert live["next_rebalance_date"] == "20250210"
     assert [row["equity"] for row in live["equity_rows"]] == [1_000_000, 1_020_000]
 
 
