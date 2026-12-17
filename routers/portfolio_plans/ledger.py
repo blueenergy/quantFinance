@@ -18,7 +18,6 @@ from fastapi import APIRouter, Depends
 
 from auth import get_current_user
 from services.portfolio_live_snapshot import overlay_account_positions
-from services.portfolio_record_kind import RECORD_KIND_TRADE_PLAN
 
 import routers.portfolio_plans as _pp
 from . import _offload
@@ -33,21 +32,6 @@ router = APIRouter()
 # not a manual broker-side drift, so it must not raise the reconcile banner.
 _INFLIGHT_SIGNAL_STATUSES = frozenset(
     {"pending", "retry_pending", "submitted", "partial_filled", "cancel_requested"}
-)
-
-# Execution sources that are manual by construction: a discretionary broker-side
-# fill recorded after the fact, or an in-app chase order. A record carrying one
-# of these never makes the strategy the owner of the shares.
-_MANUAL_EXECUTION_SOURCES = frozenset(
-    {"external_manual_record", "chase_manual", "manual_entry"}
-)
-
-# Terminal statuses that prove no shares changed hands. Legacy broker rows (e.g.
-# a supervisor strategy's rejected single-stream order) must not donate their
-# symbol to the strategy bucket: doing so turns a manual core position held in
-# the same account into a permanent red "ledger vs broker" diff.
-_NO_FILL_STATUSES = frozenset(
-    {"cancelled", "canceled", "rejected", "failed", "expired"}
 )
 
 
@@ -192,127 +176,6 @@ def _settling_symbol_keys(
     return settling
 
 
-def _strategy_attributable_symbol_keys(
-    trading_collections: Dict[str, Any],
-    finance_collections: Dict[str, Any],
-    *,
-    user_id: str,
-    securities_account_id: str,
-) -> set:
-    """Symbols whose live records trace back to a strategy-generated plan.
-
-    Manual holdings share the brokerage account with the strategy, so ledger and
-    broker legitimately disagree on them. A symbol counts as manual only when
-    every live record for it is provably not a strategy decision -- a manual
-    execution source, a plan that fails ``is_strategy_decision``, a record that
-    never filled (rejected/cancelled/expired), or a sell-only record (a sell
-    cannot explain extra broker shares) -- or when it has no records at all.
-    Records we cannot attribute (a dangling ``plan_id``, or a missing action)
-    keep the symbol strategy-attributable, so an unrecorded strategy fill still
-    raises the banner instead of being silently written off as manual.
-    """
-    projection = {
-        "_id": 0,
-        "symbol": 1,
-        "source": 1,
-        "plan_id": 1,
-        "order_id": 1,
-        "action": 1,
-        "side": 1,
-        "status": 1,
-        "filled_size": 1,
-        "filled_qty": 1,
-        "quantity": 1,
-    }
-    signals: List[Dict[str, Any]] = []
-    signals_col = finance_collections.get("trade_signals")
-    if signals_col is not None:
-        signals = list(
-            signals_col.find(
-                {
-                    "user_id": user_id,
-                    "mode": "live",
-                    "securities_account_id": securities_account_id,
-                },
-                projection,
-            )
-        )
-    executions: List[Dict[str, Any]] = []
-    executions_col = finance_collections.get("trade_executions")
-    if executions_col is not None:
-        executions = list(
-            executions_col.find(
-                {"user_id": user_id, "securities_account_id": securities_account_id},
-                projection,
-            )
-        )
-        if not executions:
-            # Legacy execution rows may lack securities_account_id. Fall back to
-            # the signal join so attribution covers the same rows as the ledger.
-            order_ids = [row.get("order_id") for row in signals if row.get("order_id")]
-            if order_ids:
-                executions = list(
-                    executions_col.find(
-                        {"user_id": user_id, "order_id": {"$in": order_ids}},
-                        projection,
-                    )
-                )
-
-    plan_ids: set = set()
-    keys_by_plan: Dict[Any, set] = {}
-    strategy_keys: set = set()
-    for row in [*signals, *executions]:
-        key = _symbol_key(row.get("symbol"))
-        if not key:
-            continue
-        if str(row.get("source") or "") in _MANUAL_EXECUTION_SOURCES:
-            continue
-        status = str(row.get("status") or "").strip().lower()
-        if status in _NO_FILL_STATUSES and _pp._execution_fill_quantity(row) <= 0:
-            continue
-        action = str(row.get("action") or row.get("side") or "").strip().lower()
-        # A sell cannot create a positive ledger/broker gap, so it is not proof
-        # that the strategy owns the extra shares. Unknown actions stay
-        # attributable (legacy rows may omit it).
-        if action in {"sell", "s"}:
-            continue
-        plan_id = row.get("plan_id")
-        if not plan_id:
-            strategy_keys.add(key)
-            continue
-        plan_ids.add(plan_id)
-        keys_by_plan.setdefault(plan_id, set()).add(key)
-
-    plans_col = trading_collections.get("portfolio_trade_plans")
-    if plans_col is None or not plan_ids:
-        return strategy_keys | {key for keys in keys_by_plan.values() for key in keys}
-
-    # Resolve every plan_id once, then apply the ``strategy_decision_mongo_filter``
-    # predicate in Python. Doing it in two passes is what makes a plan that exists
-    # but is not a strategy decision (a manual rebalance, an observation) separable
-    # from a plan_id that does not resolve at all -- only the latter is treated as
-    # unproven, and unproven means strategy so a real gap still alarms.
-    resolved: set = set()
-    for doc in plans_col.find(
-        {"plan_id": {"$in": list(plan_ids)}},
-        {"_id": 0, "plan_id": 1, "origin": 1, "record_kind": 1},
-    ):
-        pid = doc.get("plan_id")
-        resolved.add(pid)
-        if str(doc.get("origin") or "") == "manual":
-            continue
-        kind = doc.get("record_kind")
-        if kind is not None and kind != RECORD_KIND_TRADE_PLAN:
-            continue
-        strategy_keys.update(keys_by_plan.get(pid, set()))
-
-    for pid, keys in keys_by_plan.items():
-        if pid not in resolved:
-            strategy_keys.update(keys)
-
-    return strategy_keys
-
-
 def _lineage_book_totals(
     trading_collections: Dict[str, Any],
     finance_collections: Dict[str, Any],
@@ -412,13 +275,12 @@ def _lineage_book_vs_account(
       * ``lineage_excess``: one or more lineage books claim more shares than the
         broker holds -- a lineage-basis sell could consume another book's
         shares and leave that book over-counted.
-      * ``lineage_short``: the broker holds more than the lineage books and the
-        symbol has strategy history -- an unattributed fill or missing
-        attribution.
 
-    ``manual_diffs`` are not alarms: the broker holds shares no strategy ever
-    bought. ``settling_diffs`` are in-flight fills the broker snapshot has not
-    caught up with yet.
+    ``manual_diffs`` are not alarms: the broker holds more shares than the
+    lineage books (manual buys, or shares outside any strategy). Strategies only
+    own trades that went through them, so positive broker gaps are never linked
+    back to a lineage book. ``settling_diffs`` are in-flight fills the broker
+    snapshot has not caught up with yet.
     """
 
     account_by_key, synced = _pp._account_positions_by_symbol(
@@ -458,12 +320,6 @@ def _lineage_book_vs_account(
         user_id=user_id,
         securities_account_id=securities_account_id,
     )
-    strategy_keys = _strategy_attributable_symbol_keys(
-        trading_collections,
-        finance_collections,
-        user_id=user_id,
-        securities_account_id=securities_account_id,
-    )
     settling_keys = _settling_symbol_keys(
         finance_collections,
         user_id=user_id,
@@ -494,17 +350,14 @@ def _lineage_book_vs_account(
             entry["kind"] = "settling"
             settling_diffs.append(entry)
         elif lineage_shares > account_shares:
+            # A lineage book claims shares the broker does not hold. A sell on
+            # that book could consume another lineage's shares, so this alarms.
             entry["kind"] = "lineage_excess"
             diffs.append(entry)
-        elif lineage_shares > 0 and key in strategy_keys:
-            # A portfolio lineage claims shares here; the account holds more.
-            # That is an unattributed fill/missing attribution and worth an
-            # alarm. When no portfolio lineage claims the symbol at all, the
-            # extra shares belong to a manual or single-stream strategy, not a
-            # portfolio book -- report them as manual, not as lineage drift.
-            entry["kind"] = "lineage_short"
-            diffs.append(entry)
         else:
+            # Broker holds more than the strategy books: manual/outside shares.
+            # Strategies only manage trades that went through them, so keep the
+            # gap as non-alarm manual information.
             entry["kind"] = "lineage_manual"
             manual_diffs.append(entry)
 
@@ -533,18 +386,20 @@ def _reconcile_live_holdings(
 
     The ledger aggregates every live fill under the plan's ``securities_account_id``
     (not just this plan's lineage) so shared accounts with multiple strategies do
-    not produce false mismatches. Divergence usually means a manual broker-side
-    trade was not recorded, so we surface it for immediate re-sync.
+    not produce false mismatches. A broker gap where the ledger holds fewer shares
+    than the broker (positive gap) is manual/outside shares, not a strategy alarm:
+    strategies only manage trades that went through them. A negative gap (ledger
+    holds more than the broker) still alarms because a sell may fail or consume
+    another book's shares.
 
     Symbols whose gap is still settling (working orders or fills newer than the
     broker's last position sync) are reported separately and excluded from the
     ``in_sync`` verdict, so an in-app add/reduce does not flash a false mismatch
     during the fill -> position-sync window.
 
-    A positive gap on a symbol that no strategy decision accounts for is a manual
-    position sitting in the same brokerage account. It is reported separately in
-    ``manual_positions`` and is likewise excluded from ``in_sync``: the strategy
-    never owned those shares, so there is nothing to re-sync.
+    Positive gap symbols are reported separately in ``manual_positions`` and are
+    likewise excluded from ``in_sync``: the strategy never owned those shares, so
+    there is nothing to re-sync.
     """
     lineage_control = _pp._get_lineage_control_doc(
         trading_collections,
@@ -621,12 +476,6 @@ def _reconcile_live_holdings(
         securities_account_id=account_id,
         account_synced_at=synced_at,
     )
-    strategy_keys = _strategy_attributable_symbol_keys(
-        trading_collections,
-        finance_collections,
-        user_id=user_id,
-        securities_account_id=account_id,
-    )
 
     diffs: List[Dict[str, Any]] = []
     settling_diffs: List[Dict[str, Any]] = []
@@ -654,9 +503,13 @@ def _reconcile_live_holdings(
         if key in settling_keys:
             entry["settling"] = True
             settling_diffs.append(entry)
-        elif gap > 0 and key not in strategy_keys:
+        elif gap > 0:
+            # Broker has more shares than the strategy ledger: manual/outside
+            # shares. Do not link them into the strategy or raise the banner.
             manual_positions.append(entry)
         else:
+            # Ledger claims more shares than the broker: a sell could fail or
+            # consume another book's shares, so keep the red alarm.
             diffs.append(entry)
 
     lineage_book = _lineage_book_vs_account(

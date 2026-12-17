@@ -6133,6 +6133,40 @@ def test_lineage_book_vs_account_flags_excess(monkeypatch):
     assert diff["kind"] == "lineage_excess"
 
 
+def test_lineage_book_vs_account_treats_broker_extra_as_manual(monkeypatch):
+    """A broker position larger than the lineage books is a manual/outside share."""
+    cols, fin, data = _live_rebalance_env()
+    fin["trader_positions"].docs = [
+        {
+            "user_id": "user-1",
+            "securities_account_id": "acct-1",
+            "symbol": "600000.SH",
+            "qty": 700,
+            "can_use_volume": 700,
+        }
+    ]
+    _patch_lineage_live_env(monkeypatch, cols, fin, data)
+
+    check = portfolio_plans._lineage_book_vs_account(
+        cols,
+        fin,
+        data,
+        plan=cols["portfolio_trade_plans"].docs[0],
+        user_id="user-1",
+        securities_account_id="acct-1",
+    )
+
+    assert check["applicable"] is True
+    assert check["in_sync"] is True
+    assert check["diffs"] == []
+    manual = check["manual_diffs"][0]
+    assert manual["symbol"] == "600000.SH"
+    assert manual["lineage_shares"] == 500
+    assert manual["account_shares"] == 700
+    assert manual["diff"] == 200
+    assert manual["kind"] == "lineage_manual"
+
+
 def test_live_rebalance_returns_lineage_book_warning(monkeypatch):
     """The dry-run preview carries the pre-order lineage-vs-account check."""
     cols, fin, data = _live_rebalance_env()
@@ -8194,10 +8228,10 @@ def test_reconcile_live_holdings_manual_plan_fill_is_manual(monkeypatch):
     assert manual_by_symbol["002050.SZ"]["diff"] == 14800
 
 
-def test_reconcile_live_holdings_unrecorded_strategy_fill_still_alarms(monkeypatch):
-    # The manual bucket must not swallow a genuine strategy problem: a strategy
-    # signal exists for the symbol but its fill never reached the ledger. The
-    # strategy thinks it owns fewer shares than it does, so this stays a real diff.
+def test_reconcile_live_holdings_broker_extra_after_strategy_signal_is_manual(monkeypatch):
+    # The strategy only owns trades that actually went through it. A broker
+    # position larger than the recorded ledger is manual/outside shares even if
+    # a strategy signal exists for that symbol; it must not raise the banner.
     cols, fin, data = _reconcile_shared_account_fixtures()
     fin["trade_signals"].docs = [
         {
@@ -8226,14 +8260,17 @@ def test_reconcile_live_holdings_unrecorded_strategy_fill_still_alarms(monkeypat
 
     result = portfolio_plans._reconcile_live_holdings(cols, fin, data, plan, "user-1")
 
-    assert result["in_sync"] is False
-    assert {row["symbol"] for row in result["diffs"]} == {"002050.SZ"}
-    assert result["manual_positions"] == []
+    assert result["in_sync"] is True
+    assert result["diffs"] == []
+    manual_by_symbol = {row["symbol"]: row for row in result["manual_positions"]}
+    assert manual_by_symbol["002050.SZ"]["ledger_shares"] == 0
+    assert manual_by_symbol["002050.SZ"]["account_shares"] == 22200
+    assert manual_by_symbol["002050.SZ"]["diff"] == 22200
 
 
-def test_reconcile_live_holdings_dangling_plan_id_keeps_alarm(monkeypatch):
-    # A plan_id we cannot resolve is not proof of a manual buy, so the symbol
-    # stays strategy-attributable and the gap keeps raising the banner.
+def test_reconcile_live_holdings_dangling_plan_id_is_manual(monkeypatch):
+    # Broker shares above the strategy ledger are never linked back to a
+    # strategy; an unresolvable plan_id does not turn manual shares into alarm.
     cols, fin, data = _reconcile_shared_account_fixtures()
     fin["trade_signals"].docs = [
         {
@@ -8290,9 +8327,12 @@ def test_reconcile_live_holdings_dangling_plan_id_keeps_alarm(monkeypatch):
 
     result = portfolio_plans._reconcile_live_holdings(cols, fin, data, plan, "user-1")
 
-    assert result["in_sync"] is False
-    assert {row["symbol"] for row in result["diffs"]} == {"002050.SZ"}
-    assert result["manual_positions"] == []
+    assert result["in_sync"] is True
+    assert result["diffs"] == []
+    manual_by_symbol = {row["symbol"]: row for row in result["manual_positions"]}
+    assert manual_by_symbol["002050.SZ"]["ledger_shares"] == 0
+    assert manual_by_symbol["002050.SZ"]["account_shares"] == 22200
+    assert manual_by_symbol["002050.SZ"]["diff"] == 22200
 
 
 def test_force_rebalance_enqueues_rebalance_task_with_lineage_params(monkeypatch):
