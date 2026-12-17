@@ -1977,6 +1977,10 @@ def test_publish_live_signals_dry_run_builds_contract(monkeypatch):
     monkeypatch.setattr(portfolio_plans, "get_trading_db_collections", lambda: collections)
     monkeypatch.setattr(portfolio_plans, "get_db_collections", lambda: finance)
     monkeypatch.setattr(portfolio_plans, "get_data_db", _data_collections)
+    # Isolate from local .env (auth.py loads it at import time); production may
+    # run session_close while this test asserts the default TTL contract.
+    monkeypatch.setenv("PORTFOLIO_SIGNAL_VALID_UNTIL_MODE", "from_activate_after")
+    monkeypatch.delenv("PORTFOLIO_SIGNAL_VALID_TTL_SECONDS", raising=False)
 
     response = asyncio.run(
         portfolio_plans.publish_portfolio_plan_live_signals(
