@@ -36,11 +36,11 @@ def test_admin_sees_everything_but_closed():
 @pytest.mark.unit
 def test_default_user_sees_default_and_quota_modules():
     ids = _visible({"entitlements": []})
-    assert len(ids) == 17                       # 13 default + 4 quota
+    assert len(ids) == 18                       # 14 default + 4 quota
     for key in (
         "market-events", "corporate-events", "global-market-brief", "news-flash", "market-analysis", "market-risk",
         "market-regime", "limit-up-ladder", "spectrum", "watchlist",
-        "user-profile", "kline-comparison", "history",
+        "user-profile", "kline-comparison", "history", "data-catalog",
         "strategy-lab", "factor-backtest", "portfolio-research", "model-training",
     ):
         assert key in ids
@@ -64,7 +64,7 @@ def test_entitlements_unlock_subscribable_modules():
     ids = _visible({"entitlements": ["etf", "national-team"]})
     assert "etf" in ids
     assert "national-team" in ids
-    assert len(ids) == 19
+    assert len(ids) == 20
     # 未申请的仍然不可见
     assert "sector-concept" not in ids
     # admin_only 模块即使授权也不可见
