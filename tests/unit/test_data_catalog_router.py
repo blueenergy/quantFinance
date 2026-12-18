@@ -48,6 +48,7 @@ def test_list_attaches_runtime_summary(monkeypatch):
                 "captured_at": "2026-12-11T18:30:00Z",
                 "doc_count": 123,
                 "data_size_bytes": 456,
+                "earliest_date": "20180102",
                 "latest_date": "20261211",
                 "drift_status": "ok",
             }
@@ -57,6 +58,8 @@ def test_list_attaches_runtime_summary(monkeypatch):
     body = client.get("/api/data-catalog", params={"q": "volume_price"}).json()
     item = next(row for row in body["items"] if row["key"] == "quant_data.volume_price")
     assert item["runtime"]["doc_count"] == 123
+    assert item["runtime"]["earliest_date"] == "20180102"
+    assert item["runtime"]["latest_date"] == "20261211"
     assert body["meta"]["runtime_available"] is True
 
 

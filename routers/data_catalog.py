@@ -245,6 +245,7 @@ def _snapshot_summary(doc: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]
             "data_size_bytes",
             "storage_size_bytes",
             "index_count",
+            "earliest_date",
             "latest_date",
             "latest_age_hours",
             "drift_status",

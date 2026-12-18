@@ -128,6 +128,7 @@ def test_snapshot_records_stats_and_sample(monkeypatch):
     doc = snapshots.docs[0]
     assert doc["doc_count"] == 3
     assert doc["data_size_bytes"] == 300
+    assert doc["earliest_date"] == "20261209"
     assert doc["latest_date"] == "20261211"
     assert doc["sample_strategy"] == "recent_by_date_index"
     assert doc["sampled_docs"] == 3
@@ -146,6 +147,27 @@ def test_missing_declared_field_is_a_warning(monkeypatch):
     assert "declared_field_not_in_sample" in doc["drift_reasons"]
     assert doc["drift_status"] == "warn"
     assert result["warn"] == 1
+
+
+def test_unindexed_large_collection_skips_date_bounds(monkeypatch):
+    monkeypatch.setattr(snapshot, "load_collections_catalog", lambda: [ENTRY])
+    indexes = {"_id_": {"key": {"_id": 1}}}
+    stats = {"fake_collection": {**STATS["fake_collection"], "count": 20000}}
+    db = FakeDatabase({"fake_collection": FakeCollection(DOCS, indexes)}, stats)
+    snapshots = FakeSnapshots()
+
+    snapshot.run_snapshot(
+        dry_run=False,
+        keys=["quant_data.fake_collection"],
+        databases={"quant_data": db},
+        snapshots=snapshots,
+    )
+
+    doc = snapshots.docs[0]
+    assert doc["earliest_date"] is None
+    assert doc["latest_date"] is None
+    assert doc["missing_date_index"] is True
+    assert "missing_date_index" in doc["drift_reasons"]
 
 
 def test_ttl_index_conflicts_with_permanent_retention(monkeypatch):

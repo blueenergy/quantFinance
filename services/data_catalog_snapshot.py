@@ -274,6 +274,34 @@ def _latest_value(
     return value, not has_date_index, age_hours
 
 
+def _earliest_value(
+    handle: Any,
+    collection: str,
+    *,
+    date_field: Optional[str],
+    has_date_index: bool,
+    doc_count: int,
+) -> tuple[Any, bool]:
+    """Return (earliest value, missing_index).
+
+    Uses the same index guard as the latest-date query: an unindexed global
+    min-date sort would scan the whole collection, so only small collections
+    are allowed to do it without an index.
+    """
+    if not date_field:
+        return None, False  # type: ignore[return-value]
+    if not has_date_index and doc_count > SMALL_COLLECTION_LIMIT:
+        return None, True  # type: ignore[return-value]
+    try:
+        doc = handle[collection].find_one({}, {date_field: 1}, sort=[(date_field, ASCENDING)])
+    except Exception as exc:  # noqa: BLE001
+        log.debug("earliest date query failed for %s: %s", collection, exc)
+        return None, not has_date_index  # type: ignore[return-value]
+    if not doc:
+        return None, not has_date_index  # type: ignore[return-value]
+    return doc.get(date_field), not has_date_index
+
+
 def _build_snapshot(
     entry: Mapping[str, Any],
     handle: Any,
@@ -318,6 +346,13 @@ def _build_snapshot(
     date_kind = entry.get("date_kind") or "none"
     has_date_index = _has_date_index(index_info, date_field)
     latest, missing_date_index, age_hours = _latest_value(
+        handle,
+        collection,
+        date_field=date_field,
+        has_date_index=has_date_index,
+        doc_count=doc_count,
+    )
+    earliest, _ = _earliest_value(
         handle,
         collection,
         date_field=date_field,
@@ -375,6 +410,7 @@ def _build_snapshot(
             "storage_size_bytes": int(stats.get("storageSize") or 0),
             "index_count": int(stats.get("nindexes") or 0),
             "index_size_bytes": int(stats.get("totalIndexSize") or 0),
+            "earliest_date": _jsonable(earliest),
             "latest_date": _jsonable(latest),
             "latest_age_hours": age_hours,
             "date_field": date_field,
@@ -475,6 +511,7 @@ def run_snapshot(
                 "status": status,
                 "doc_count": doc.get("doc_count"),
                 "data_size_bytes": doc.get("data_size_bytes"),
+                "earliest_date": doc.get("earliest_date"),
                 "latest_date": doc.get("latest_date"),
                 "drift_reasons": doc.get("drift_reasons") or [],
                 "error": doc.get("error"),
