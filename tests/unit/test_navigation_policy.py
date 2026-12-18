@@ -36,14 +36,15 @@ def test_admin_sees_everything_but_closed():
 @pytest.mark.unit
 def test_default_user_sees_default_and_quota_modules():
     ids = _visible({"entitlements": []})
-    assert len(ids) == 18                       # 14 default + 4 quota
+    assert len(ids) == 17                       # 13 default + 4 quota
     for key in (
         "market-events", "corporate-events", "global-market-brief", "news-flash", "market-analysis", "market-risk",
         "market-regime", "limit-up-ladder", "spectrum", "watchlist",
-        "user-profile", "kline-comparison", "history", "data-catalog",
+        "user-profile", "kline-comparison", "history",
         "strategy-lab", "factor-backtest", "portfolio-research", "model-training",
     ):
         assert key in ids
+    assert "data-catalog" not in ids            # subscribable
     # subscribable / closed / admin_only 都不可见
     assert "data-pulse" not in ids              # admin_only
     assert "etf" not in ids
@@ -61,9 +62,10 @@ def test_order_follows_known_tab_order():
 
 @pytest.mark.unit
 def test_entitlements_unlock_subscribable_modules():
-    ids = _visible({"entitlements": ["etf", "national-team"]})
+    ids = _visible({"entitlements": ["etf", "national-team", "data-catalog"]})
     assert "etf" in ids
     assert "national-team" in ids
+    assert "data-catalog" in ids
     assert len(ids) == 20
     # 未申请的仍然不可见
     assert "sector-concept" not in ids

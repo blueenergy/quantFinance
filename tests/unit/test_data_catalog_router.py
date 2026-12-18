@@ -1,7 +1,7 @@
 """Unit tests for the read-only Data Catalog router (P0)."""
 
 import pytest
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import routers.data_catalog as data_catalog
@@ -88,22 +88,19 @@ def test_database_summary_includes_experiment_database():
     assert body["experiment_database"]["key"] == "quant_experiment"
 
 
-def test_non_admin_can_list_by_default(monkeypatch):
+def test_non_admin_without_entitlement_is_forbidden(monkeypatch):
     monkeypatch.setattr(data_catalog, "_latest_snapshot", lambda key: None)
-    client = _client({"username": "user", "is_admin": False, "entitlements": []})
-
-    response = client.get("/api/data-catalog")
-    assert response.status_code == 200
-    assert response.json()["success"] is True
-
-
-def test_module_gate_still_applies(monkeypatch):
-    def _deny(user, module_key):
-        raise HTTPException(status_code=403, detail=f"模块 {module_key} 未开通，请到「服务目录」申请")
-
-    monkeypatch.setattr(data_catalog, "require_module", _deny)
     client = _client({"username": "user", "is_admin": False, "entitlements": []})
 
     response = client.get("/api/data-catalog")
     assert response.status_code == 403
     assert "data-catalog" in response.json()["detail"]
+
+
+def test_non_admin_with_entitlement_can_list(monkeypatch):
+    monkeypatch.setattr(data_catalog, "_latest_snapshot", lambda key: None)
+    client = _client({"username": "user", "is_admin": False, "entitlements": ["data-catalog"]})
+
+    response = client.get("/api/data-catalog")
+    assert response.status_code == 200
+    assert response.json()["success"] is True
