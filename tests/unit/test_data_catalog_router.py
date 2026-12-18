@@ -1,11 +1,16 @@
 """Unit tests for the read-only Data Catalog router (P0)."""
 
+from datetime import datetime, timezone
+
 import pytest
+from bson import ObjectId
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import routers.data_catalog as data_catalog
 from auth import get_current_active_user
+
+_ORIGINAL_LATEST_SNAPSHOT = data_catalog._latest_snapshot
 
 
 @pytest.fixture(autouse=True)
@@ -70,6 +75,41 @@ def test_detail_resolves_catalog_entry_and_pipelines(monkeypatch):
     assert body["success"] is True
     assert body["entry"]["key"] == "quant_data.volume_price"
     assert any(row["id"] == "stock_daily" for row in body["pipelines"])
+
+
+class _FakeSnapshotCollection:
+    def __init__(self, doc):
+        self.doc = doc
+
+    def find_one(self, query, projection=None, **kwargs):
+        doc = dict(self.doc)
+        if isinstance(projection, dict) and projection.get("_id") == 0:
+            doc.pop("_id", None)
+        return doc
+
+
+def test_detail_serializes_snapshot_without_object_id(monkeypatch):
+    monkeypatch.setattr(data_catalog, "_latest_snapshot", _ORIGINAL_LATEST_SNAPSHOT)
+    doc = {
+        "_id": ObjectId(),
+        "key": "quant_data.volume_price",
+        "captured_at": datetime(2026, 12, 18, 4, 0, tzinfo=timezone.utc),
+        "doc_count": 10,
+        "drift_status": "ok",
+    }
+    fake = _FakeSnapshotCollection(doc)
+    monkeypatch.setattr(
+        data_catalog,
+        "finance_db",
+        {data_catalog.SNAPSHOT_COLLECTION: fake},
+    )
+    client = _client(_admin())
+
+    response = client.get("/api/data-catalog/quant_data/volume_price")
+    assert response.status_code == 200
+    runtime = response.json()["runtime"]
+    assert runtime["doc_count"] == 10
+    assert "_id" not in runtime
 
 
 def test_unknown_collection_returns_404(monkeypatch):

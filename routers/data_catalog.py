@@ -200,7 +200,7 @@ def _latest_snapshot(key: str) -> Optional[Dict[str, Any]]:
     """Return the newest P1 snapshot for a collection, or None."""
     try:
         doc = finance_db[SNAPSHOT_COLLECTION].find_one(
-            {"key": key}, sort=[("captured_at", -1)]
+            {"key": key}, {"_id": 0}, sort=[("captured_at", -1)]
         )
     except Exception:  # noqa: BLE001 - optional collection must not break P0
         return None
