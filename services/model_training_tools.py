@@ -21,9 +21,8 @@ from services.model_training_promotion import (
     PROMOTION_MIN_UNIVERSES,
     PROMOTION_MIN_WALK_FORWARD_FOLDS,
     PROMOTION_PERMUTATION_P,
-    build_promotion_context,
-    find_recipe_sibling_jobs,
-    recipe_fingerprint,
+    promotion_context_for_job,
+    promotion_context_for_model_doc,
 )
 from services.module_registry import quota_profile
 from services.quota_manager import QuotaManager
@@ -82,9 +81,10 @@ GATE_REASON_HINTS = {
     "insufficient_walk_forward_folds": "有效 walk-forward 折数 < 3；检查日期跨度与 train/test/purge 窗口。",
     "no_ic": "没有任何折产出有效 mean_ic；通常是折被跳过、标签/特征全缺或日期范围无可用样本。",
     "ic_below_baseline": "模型 mean_ic ≤ 0 或低于规则基线；先逐折对比基线，再判断过拟合/特征/正则。",
-    "insufficient_universes": "单池通过但双池晋升需要 ≥2 个指数池同 recipe 通过。",
+    "insufficient_universes": "单池已通过，但双池晋升要求 ≥2 个指数池同 recipe 通过；补另一指数池任务。",
     "permutation_failed": "OOS 置换检验 p > 0.05；证据不足，不要在同一数据上反复调参直到显著。",
-    "passed": "单池门禁已通过；仍需检查双池晋升与 Shadow 流程。",
+    "passed": "effective.passed=true 且 scope=group 表示双池晋升通过，可进入 Shadow 流程。",
+    "legacy_gate_unverified": "旧任务结果缺少 fold_reports/permutation_p 且旧字段为 insufficient_universes；需重训校验。",
 }
 
 #: ``quant-model-platform/quant_model_platform/dataset/features.py``
@@ -346,6 +346,22 @@ def build_options_payload(
             "production_data_availability": data_availability or {},
             "gates": GATES,
             "gate_reason_hints": GATE_REASON_HINTS,
+            "promotion_contract": {
+                "authoritative_field": "promotion_context.effective",
+                "single_pool_field": "promotion_context.single_pool",
+                "group_field": "promotion_context.group",
+                "group_min_universes": PROMOTION_MIN_UNIVERSES,
+                "legacy_field": "result.promotion",
+                "note": (
+                    "Dual-pool promotion and Shadow entry use promotion_context.effective "
+                    "(group gate). result.promotion is a legacy training-time snapshot "
+                    "and must not be used as the promotion verdict."
+                ),
+                "model_id_naming": (
+                    "Include index_code in model_id and family_id, one model_id per "
+                    "index/pool artifact; never share one model_id across pools."
+                ),
+            },
             "allowed_labels": list(ALLOWED_LABELS),
             "feature_sets": FEATURE_SETS,
             "limits": {
@@ -467,26 +483,12 @@ def get_training_result(
             result_payload["fold_count"] = len(folds)
     promotion_context = None
     try:
-        fingerprint = recipe_fingerprint(
-            params, code_version=(result_doc or {}).get("code_version")
-        )
-        siblings = find_recipe_sibling_jobs(
+        promotion_context = promotion_context_for_job(
             collections,
             user_id=str(user_id),
-            fingerprint=fingerprint,
-            code_version=(result_doc or {}).get("code_version"),
+            job=job,
+            result=result_doc,
         )
-        if not any(str(j.get("job_id")) == str(job_id) for j in siblings):
-            siblings = [job] + [j for j in siblings if str(j.get("job_id")) != str(job_id)]
-        sibling_results: Dict[str, Dict[str, Any]] = {}
-        for sib in siblings:
-            rid = sib.get("result_id")
-            if not rid:
-                continue
-            doc = collections["model_training_results"].find_one({"result_id": rid}, {"_id": 0})
-            if doc and sib.get("job_id"):
-                sibling_results[str(sib["job_id"])] = doc
-        promotion_context = build_promotion_context(job, result_doc, siblings, sibling_results)
     except Exception:
         promotion_context = None
     registry = None
@@ -530,11 +532,17 @@ def get_registry_entry(
             doc = models_coll.find_one({"_id": model_id})
     if doc is None:
         raise HTTPException(status_code=404, detail="model not found")
+    promotion_context = promotion_context_for_model_doc(collections, doc)
+    payload = _registry_payload(doc)
+    payload["effective_promotion"] = (
+        promotion_context.get("effective") if promotion_context else None
+    )
+    payload["promotion_context"] = promotion_context
     return jsonable_encoder(
         {
             "success": True,
             "readonly": True,
-            "model": _registry_payload(doc),
+            "model": payload,
         }
     )
 

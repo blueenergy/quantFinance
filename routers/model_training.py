@@ -16,11 +16,7 @@ from services.module_registry import require_module_quota, consume_module_quota
 from services.model_retrain import RetrainError, build_retrain_job_doc
 from services.model_retrain_scheduler import initial_next_run_date, run_due_retrains
 from services.model_scores_daily import accepted_model_reasons, _prediction_sets
-from services.model_training_promotion import (
-    build_promotion_context,
-    find_recipe_sibling_jobs,
-    recipe_fingerprint,
-)
+from services.model_training_promotion import promotion_context_for_job
 from services.model_training_schemas import (
     CreateModelTrainingJobRequest,
     UniverseIndex,
@@ -626,25 +622,12 @@ def get_model_training_promotion_context(
     result_id = job.get("result_id")
     if result_id:
         result = collections["model_training_results"].find_one({"result_id": result_id}, {"_id": 0})
-    params = job.get("params") or {}
-    fingerprint = recipe_fingerprint(params, code_version=(result or {}).get("code_version"))
-    siblings = find_recipe_sibling_jobs(
+    ctx = promotion_context_for_job(
         collections,
         user_id=user_id,
-        fingerprint=fingerprint,
-        code_version=(result or {}).get("code_version"),
+        job=job,
+        result=result,
     )
-    if not any(j.get("job_id") == job_id for j in siblings):
-        siblings = [job] + [j for j in siblings if j.get("job_id") != job_id]
-    sibling_results: Dict[str, Dict[str, Any]] = {}
-    for sib in siblings:
-        rid = sib.get("result_id")
-        if not rid:
-            continue
-        doc = collections["model_training_results"].find_one({"result_id": rid}, {"_id": 0})
-        if doc and sib.get("job_id"):
-            sibling_results[str(sib["job_id"])] = doc
-    ctx = build_promotion_context(job, result, siblings, sibling_results)
     return {"data": ctx}
 
 

@@ -136,6 +136,7 @@ def test_build_options_payload_exposes_gates_and_quota(monkeypatch):
     assert payload["dsh_creation"]["default_data_source"] == "production_scores"
     assert payload["dsh_creation"]["synthetic_accepted"] is False
     assert payload["dsh_creation"]["max_running_jobs"] == 2
+    assert payload["promotion_contract"]["authoritative_field"] == "promotion_context.effective"
 
 
 def test_list_training_jobs_is_user_scoped_and_summarizes_promotion():
@@ -222,6 +223,9 @@ def test_get_training_result_includes_folds_context_and_registry():
     assert len(payload["result"]["fold_reports"]) == 3
     assert payload["promotion_context"]["single_pool"]["passed"] is True
     assert payload["promotion_context"]["group"]["passed_pool_count"] == 1
+    assert payload["promotion_context"]["effective"]["passed"] is False
+    assert payload["promotion_context"]["effective"]["reason"] == "insufficient_universes"
+    assert payload["promotion_context"]["effective"]["scope"] == "group"
     assert payload["registry"]["model_id"] == "model-a"
     assert payload["registry"]["state"] == "research"
     assert "_id" not in payload["registry"]
@@ -321,3 +325,58 @@ def test_normalize_feature_names_and_model_params():
         mod.normalize_model_params("lightgbm", {"learning_rate": 2})
     with pytest.raises(ValueError):
         mod.normalize_model_params("rule_baseline", {"alpha": 1})
+
+
+def test_get_registry_entry_exposes_effective_promotion():
+    params = {
+        "index_code": "hs300",
+        "model_kind": "ridge",
+        "train_days": 60,
+        "test_days": 20,
+        "purge_days": 60,
+        "model_id": "research-hs300-ridge",
+    }
+    result = {
+        "result_id": "r1",
+        "code_version": "0.1.0",
+        "fold_reports": [_fold(0, 0.05, 0.01), _fold(1, 0.04, 0.01), _fold(2, 0.06, 0.02)],
+        "permutation_p": 0.01,
+        "baseline_ic": {"mean_ic": 0.013},
+    }
+    collections = _collections(
+        model_training_jobs=_Coll(
+            [
+                {
+                    "job_id": "j1",
+                    "user_id": "u1",
+                    "name": "hs300",
+                    "status": "completed",
+                    "result_id": "r1",
+                    "params": params,
+                }
+            ]
+        ),
+        model_training_results=_Coll([result]),
+        models=_Coll(
+            [
+                {
+                    "model_id": "research-hs300-ridge",
+                    "state": "research",
+                    "owner_user_ids": ["u1"],
+                    "training_jobs": [{"job_id": "j1"}],
+                    "operational_gate": {
+                        "passed": False,
+                        "reason": "insufficient_universes",
+                        "job_id": "j1",
+                    },
+                }
+            ]
+        ),
+    )
+
+    payload = mod.get_registry_entry(collections, "u1", "research-hs300-ridge")
+    model = payload["model"]
+    assert model["effective_promotion"]["passed"] is False
+    assert model["effective_promotion"]["reason"] == "insufficient_universes"
+    assert model["effective_promotion"]["single_pool_passed"] is True
+    assert model["promotion_context"]["single_pool"]["passed"] is True

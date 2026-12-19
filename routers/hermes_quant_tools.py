@@ -6425,6 +6425,8 @@ async def hermes_model_training_options(
     """返回模型工厂诊断所需选项：可用池/模型类型/数据源/默认窗口/晋升门禁/特征集/周额度。
 
     何时用：诊断训练任务前先读一次，确认字段取值、门禁阈值与本周剩余额度。
+    promotion_contract 说明唯一权威字段是 promotion_context.effective（双池 group 门禁）；
+    result.promotion 只是旧训练时快照；model_id/family_id 需带 index_code 且一池一 id。
     只读；不会创建训练任务，也不消耗额度。
     """
     user = _require_mcp_user_token(x_user_token)
@@ -6452,7 +6454,8 @@ async def hermes_model_training_jobs(
 ):
     """列出当前用户的模型训练任务（按创建时间倒序），用于定位要诊断的 job_id。
 
-    返回含 params 摘要与单池晋升摘要（passed / reason / model_mean_ic / baseline_mean_ic）。
+    返回含 params 摘要与单池诊断摘要（passed / reason / model_mean_ic / baseline_mean_ic）；
+    双池晋升结论需调用 model_training_result 查看 promotion_context.effective。
     """
     user = _require_mcp_user_token(x_user_token)
     collections = get_ml_db_collections()
@@ -6482,7 +6485,10 @@ async def hermes_model_training_result(
       - job：任务文档（status、params、result_id、error_message）
       - result：每折 baseline/model 指标（mean_ic / ic_ir / n_days / avg_turnover / slippage_cost）、
         promotion、permutation_p、baseline_ic；未完成或失败时可能为 null
-      - promotion_context.single_pool / group：单池门禁与同配方跨池晋升（≥2 池）
+      - promotion_context.effective：唯一权威门禁结论（group 通过→passed/scope=group；
+        单池通过但缺第二池→passed=false/insufficient_universes；单池失败→单池 reason）
+      - promotion_context.single_pool / group：单池诊断与同配方跨池晋升明细（≥2 池）
+      - result.promotion：历史训练时快照，不再作为晋升结论
       - registry：若 params.model_id 已注册，返回生命周期状态、验证与健康摘要
     只能读当前用户自己的任务。
     """
@@ -6529,7 +6535,10 @@ async def hermes_model_registry_entry(
 ):
     """读取当前用户训练任务关联的模型注册表条目（生命周期状态、验证证据、健康度）。
 
-    只返回出现在当前用户训练任务 params.model_id 中的模型；其它 model_id 返回 404。
+    返回包含 effective_promotion 与 promotion_context（与训练任务同源的双池门禁）；
+    operational_gate 是 worker 写入的单池诊断，旧文档可能仍是 legacy 结果，应以
+    effective_promotion 为准。只返回出现在当前用户训练任务 params.model_id 中的模型；
+    其它 model_id 返回 404。
     """
     user = _require_mcp_user_token(x_user_token)
     collections = get_ml_db_collections()

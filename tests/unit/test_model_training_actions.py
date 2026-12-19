@@ -301,3 +301,20 @@ def test_submit_is_user_scoped(store, monkeypatch):
     with pytest.raises(HTTPException) as exc:
         act.submit_model_training_job({"id": "u2"}, prepared["prepare_id"], True)
     assert exc.value.status_code == 409
+
+
+def test_prepare_warns_when_model_id_or_family_id_lacks_index(store, monkeypatch):
+    collections = _collections()
+    _patch_env(monkeypatch, collections, open_days=200)
+    plan = act.ModelTrainingPlan(
+        index_code="hs300",
+        model_kind="lightgbm",
+        start_date="20250102",
+        end_date="20251219",
+        model_id="research-clean-raw5-20261219",
+        family_id="clean-raw5",
+    )
+    result = act.prepare_model_training_job({"id": "u1"}, plan)
+    joined = " ".join(result["warnings"])
+    assert "model_id=research-clean-raw5-20261219 does not include index_code=hs300" in joined
+    assert "family_id=clean-raw5 does not include index_code=hs300" in joined

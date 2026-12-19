@@ -344,6 +344,19 @@ def _normalize_plan(
             )
 
     model_id = _validate_model_id(collections, plan.model_id)
+    family_id = str(plan.family_id or "").strip() or None
+    index_token = str(index_code or "").lower()
+    if model_id and index_token and index_token not in model_id.lower():
+        warnings.append(
+            f"model_id={model_id} does not include index_code={index_code}; "
+            "use an index-prefixed version id (e.g. research-<index>-<recipe>-<date>) "
+            "and one model_id per index/pool artifact"
+        )
+    if family_id and index_token and index_token not in family_id.lower():
+        warnings.append(
+            f"family_id={family_id} does not include index_code={index_code}; "
+            "use an index-specific family id (e.g. <index>-<recipe>)"
+        )
     name = str(plan.name or "").strip() or (
         f"{index_code}-{plan.model_kind}-{start_date or 'panel'}"
     )
@@ -363,7 +376,7 @@ def _normalize_plan(
         "test_days": plan.test_days,
         "purge_days": plan.purge_days,
         "model_id": model_id,
-        "family_id": str(plan.family_id or "").strip() or None,
+        "family_id": family_id,
         "feature_names": plan.feature_names,
         "model_params": plan.model_params,
         "label_col": plan.label_col or "label_fwd_20d",

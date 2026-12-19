@@ -141,6 +141,8 @@ def test_promotion_context_endpoint(monkeypatch):
     resp = model_training.get_model_training_promotion_context("j1", current_user={"id": "u1"})
     assert resp["data"]["single_pool"]["passed"] is True
     assert resp["data"]["group"]["passed_pool_count"] == 1
+    assert resp["data"]["effective"]["passed"] is False
+    assert resp["data"]["effective"]["reason"] == "insufficient_universes"
 
 
 def _matches(doc, query):

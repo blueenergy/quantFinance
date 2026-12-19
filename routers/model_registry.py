@@ -20,6 +20,7 @@ from pymongo import DESCENDING
 from auth import get_current_admin_user, get_current_user
 from db import get_ml_db_collections, get_trading_db_collections
 from services.model_registry_lifecycle import ALLOWED_TRANSITIONS, transition_model
+from services.model_training_promotion import promotion_context_for_model_doc
 
 router = APIRouter(prefix="/model-registry", tags=["model-registry"])
 
@@ -61,7 +62,10 @@ def _parse_states(value: Optional[str]) -> Optional[List[str]]:
     return values or None
 
 
-def _list_row(doc: Dict[str, Any]) -> Dict[str, Any]:
+def _list_row(
+    doc: Dict[str, Any],
+    promotion_context: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     latest = doc.get("latest_validation") or {}
     gate = doc.get("operational_gate") or {}
     health = doc.get("health") or {}
@@ -80,9 +84,16 @@ def _list_row(doc: Dict[str, Any]) -> Dict[str, Any]:
             else None
         ),
         "operational_gate": (
-            {"passed": gate.get("passed"), "reason": gate.get("reason")}
+            {
+                key: gate.get(key)
+                for key in ("passed", "reason", "scope", "job_id", "result_id")
+                if gate.get(key) is not None
+            }
             if gate
             else None
+        ),
+        "effective_promotion": (
+            promotion_context.get("effective") if promotion_context else None
         ),
         "health": {
             "last_prediction_date": health.get("last_prediction_date"),
@@ -179,7 +190,8 @@ def list_registry_models(
             {"family_id": {"$regex": pattern, "$options": "i"}},
         ]
 
-    docs = list(_models().find(query).sort("updated_at", DESCENDING))
+    ml = get_ml_db_collections()
+    docs = list(ml["models"].find(query).sort("updated_at", DESCENDING))
     docs.sort(
         key=lambda doc: (
             STATE_RANK.get(str(doc.get("state") or ""), len(STATE_ORDER)),
@@ -189,7 +201,14 @@ def list_registry_models(
     )
     total = len(docs)
     page = docs[offset : offset + limit]
-    return {"data": [_list_row(doc) for doc in page], "total": total}
+    cache: Dict[Any, Any] = {}
+    return {
+        "data": [
+            _list_row(doc, promotion_context_for_model_doc(ml, doc, cache=cache))
+            for doc in page
+        ],
+        "total": total,
+    }
 
 
 @router.get("/models/{model_id}")
@@ -200,8 +219,14 @@ def get_registry_model(
     doc = _find_model_doc(model_id)
     if not doc:
         raise HTTPException(status_code=404, detail="model not found")
+    ml = get_ml_db_collections()
+    promotion_context = promotion_context_for_model_doc(ml, doc)
     payload = dict(doc)
     payload.pop("_id", None)
+    payload["effective_promotion"] = (
+        promotion_context.get("effective") if promotion_context else None
+    )
+    payload["promotion_context"] = promotion_context
     return {"data": jsonable_encoder(payload)}
 
 

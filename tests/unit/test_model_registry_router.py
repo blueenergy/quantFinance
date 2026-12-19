@@ -29,6 +29,10 @@ class _Collection:
                 )
                 return self
 
+            def limit(self, n):
+                self.items = self.items[:n]
+                return self
+
             def __iter__(self):
                 return iter(self.items)
 
@@ -175,3 +179,70 @@ def test_detail_serializes_without_id_and_404(registry):
     with pytest.raises(HTTPException) as exc_info:
         model_registry.get_registry_model("missing", current_user={"id": "u1"})
     assert exc_info.value.status_code == 404
+
+
+def test_list_and_detail_expose_effective_promotion(monkeypatch):
+    model = _doc("research-hs300-clean-raw5", "research", family="hs300-clean-raw5", index_code="hs300")
+    model["owner_user_ids"] = ["u1"]
+    model["training_jobs"] = [{"job_id": "j1"}]
+    model["operational_gate"] = {
+        "passed": False,
+        "reason": "insufficient_universes",
+        "job_id": "j1",
+        "result_id": "r1",
+        "scope": "single_pool",
+    }
+    job = {
+        "job_id": "j1",
+        "user_id": "u1",
+        "status": "completed",
+        "result_id": "r1",
+        "params": {
+            "index_code": "hs300",
+            "model_kind": "lightgbm",
+            "train_days": 500,
+            "test_days": 20,
+            "purge_days": 60,
+            "feature_names": ["momentum_20d"],
+            "label_col": "label_fwd_20d",
+        },
+    }
+    result = {
+        "result_id": "r1",
+        "code_version": "0.1.0",
+        "fold_reports": [
+            {"fold_id": i, "model": {"mean_ic": 0.05}, "baseline": {"mean_ic": 0.01}}
+            for i in range(4)
+        ],
+        "baseline_ic": {"mean_ic": 0.02},
+        "permutation_p": 0.02,
+    }
+    monkeypatch.setattr(
+        model_registry,
+        "get_ml_db_collections",
+        lambda: {
+            "models": _Collection([model]),
+            "model_training_jobs": _Collection([job]),
+            "model_training_results": _Collection([result]),
+        },
+    )
+    rows = model_registry.list_registry_models(
+        state=None,
+        index_code=None,
+        family_id=None,
+        accepted=None,
+        q=None,
+        limit=10,
+        offset=0,
+        current_user={"id": "u1"},
+    )["data"]
+    assert rows[0]["effective_promotion"]["passed"] is False
+    assert rows[0]["effective_promotion"]["reason"] == "insufficient_universes"
+    assert rows[0]["effective_promotion"]["single_pool_passed"] is True
+    assert rows[0]["operational_gate"]["scope"] == "single_pool"
+
+    detail = model_registry.get_registry_model(
+        "research-hs300-clean-raw5", current_user={"id": "u1"}
+    )["data"]
+    assert detail["effective_promotion"]["reason"] == "insufficient_universes"
+    assert detail["promotion_context"]["single_pool"]["passed"] is True
