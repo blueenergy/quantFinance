@@ -846,16 +846,33 @@ def _relative_valuation(market: Dict[str, Any], indicators: List[Dict[str, Any]]
     }
 
 
+_IMPLEMENTED_DIV_PROC = {"实施", "特别分红实施"}
+
+
 def _implemented_dividends(dividends: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     rows = []
+    seen: set[tuple[Any, ...]] = set()
     for row in dividends:
-        proc = str(row.get("div_proc") or "")
+        proc = str(row.get("div_proc") or "").strip()
         cash_div = _to_float(row.get("cash_div_tax"))
         if cash_div is None:
             cash_div = _to_float(row.get("cash_div"))
         base_share = _to_float(row.get("base_share"))
-        if "实施" not in proc or cash_div is None or cash_div <= 0:
+        # 只认已实施计划；"停止实施"/"未通过"/预案阶段均不计入 DDM。
+        if proc not in _IMPLEMENTED_DIV_PROC or cash_div is None or cash_div <= 0:
             continue
+        # Tushare dividend 同一实施事件会返回多行（仅 ann_date 不同，其余字段一致），
+        # 用事件身份去重，避免年度分红总额被翻倍。
+        identity = (
+            str(row.get("ts_code") or ""),
+            str(row.get("end_date") or ""),
+            str(row.get("ex_date") or ""),
+            round(cash_div, 6),
+            round(base_share, 4) if base_share is not None else None,
+        )
+        if identity in seen:
+            continue
+        seen.add(identity)
         total_cash_wan = cash_div * base_share if base_share and base_share > 0 else None
         rows.append(
             {
