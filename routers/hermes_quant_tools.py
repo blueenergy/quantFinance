@@ -103,12 +103,19 @@ from services.portfolio_research_tools import (
     prepare_portfolio_research as prepare_portfolio_research_action,
     submit_portfolio_research as submit_portfolio_research_action,
 )
+from services.model_training_actions import (
+    ModelTrainingPlan,
+    prepare_model_training_job as prepare_model_training_job_action,
+    submit_model_training_job as submit_model_training_job_action,
+)
 from services.model_training_tools import (
     build_options_payload as build_model_training_options_payload,
+    count_active_jobs as count_model_training_active_jobs,
     get_registry_entry as get_model_registry_entry_payload,
     get_training_result as get_model_training_result_payload,
     list_dataset_snapshots_payload as list_model_training_snapshots_payload,
     list_training_jobs as list_model_training_jobs_payload,
+    production_data_availability as model_training_data_availability,
 )
 from services.score_dates import pinned_index_score_date
 from services.institutional_holdings import build_institutional_holdings_summary
@@ -6295,6 +6302,56 @@ async def submit_portfolio_research_endpoint(
     )
 
 
+class SubmitModelTrainingJobRequest(BaseModel):
+    prepare_id: str = Field(..., min_length=8, description="prepare_model_training_job 返回的 id")
+    confirmed: bool = Field(
+        default=False,
+        description="必须在用户明确确认后传 true；服务端拒绝未确认提交",
+    )
+
+
+@research_router.post(
+    "/model-training/prepare",
+    operation_id="prepare_model_training_job",
+    tags=[MCP_RESEARCH_TAG],
+)
+async def prepare_model_training_job_endpoint(
+    plan: ModelTrainingPlan,
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """校验模型训练计划并返回 prepare_id；不创建任务、不扣额度。
+
+    两段式确认第一段：只接受 production_scores 或已登记 snapshot（synthetic
+    仅 30 个交易日，无法产出 >=3 折，会被拒绝）。会校验日期跨度、模型参数、
+    model_id 冲突与并发上限，并返回 feasibility / warnings / quota。把结果
+    展示给用户，等用户明确确认后才调用 submit_model_training_job。
+    """
+    user = _require_mcp_user_token(x_user_token)
+    return prepare_model_training_job_action(user, plan)
+
+
+@research_router.post(
+    "/model-training/submit",
+    operation_id="submit_model_training_job",
+    tags=[MCP_RESEARCH_TAG],
+)
+async def submit_model_training_job_endpoint(
+    payload: SubmitModelTrainingJobRequest,
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """消费 prepare_id 并创建模型训练任务；单次使用、绑定当前用户。
+
+    用户明确确认后才可传 confirmed=true；服务端拒绝未确认提交，并消耗一次
+    model-training 周额度。
+    """
+    user = _require_mcp_user_token(x_user_token)
+    return submit_model_training_job_action(
+        user, payload.prepare_id, payload.confirmed
+    )
+
+
 # ---------------------------------------------------------------------------
 # 模型工厂只读工具（DSH 诊断用；用户级 X-User-Token，绝不创建任务）
 # ---------------------------------------------------------------------------
@@ -6315,7 +6372,14 @@ async def hermes_model_training_options(
     只读；不会创建训练任务，也不消耗额度。
     """
     user = _require_mcp_user_token(x_user_token)
-    return build_model_training_options_payload(user)
+    collections = get_ml_db_collections()
+    return build_model_training_options_payload(
+        user,
+        data_availability=model_training_data_availability(),
+        active_jobs=count_model_training_active_jobs(
+            collections, str(user.get("id") or "")
+        ),
+    )
 
 
 @read_router.get(

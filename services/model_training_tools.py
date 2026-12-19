@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Sequence
 from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
 
-from db import get_db_collections
+from db import get_data_db, get_db_collections
 from services.model_training_promotion import (
     PROMOTION_MIN_UNIVERSES,
     PROMOTION_MIN_WALK_FORWARD_FOLDS,
@@ -256,7 +256,69 @@ def _quota_state(user: Dict[str, Any]) -> Dict[str, Any]:
     return state
 
 
-def build_options_payload(user: Dict[str, Any]) -> Dict[str, Any]:
+def production_data_availability() -> Dict[str, Any]:
+    """Latest/earliest accessible production training dates for plan selection.
+
+    Best-effort read-only metadata; failures return ``available=False`` instead
+    of breaking the options tool.
+    """
+    out: Dict[str, Any] = {
+        "available": False,
+        "latest_trade_date": None,
+        "calendar_start_date": None,
+        "calendar_end_date": None,
+    }
+    try:
+        data_db = get_data_db()
+        latest = data_db["volume_price"].find_one(
+            {}, {"trade_date": 1}, sort=[("trade_date", -1)]
+        )
+        if latest and latest.get("trade_date"):
+            out["latest_trade_date"] = str(latest["trade_date"])
+        calendar = data_db["trade_calendar"]
+        first = calendar.find_one(
+            {"exchange": "SSE", "is_open": {"$in": [1, "1"]}},
+            {"trade_date": 1},
+            sort=[("trade_date", 1)],
+        )
+        last = calendar.find_one(
+            {"exchange": "SSE", "is_open": {"$in": [1, "1"]}},
+            {"trade_date": 1},
+            sort=[("trade_date", -1)],
+        )
+        if first and first.get("trade_date"):
+            out["calendar_start_date"] = str(first["trade_date"])
+        if last and last.get("trade_date"):
+            out["calendar_end_date"] = str(last["trade_date"])
+        out["available"] = bool(out["latest_trade_date"] or out["calendar_start_date"])
+    except Exception:
+        pass
+    return out
+
+
+def count_active_jobs(collections: Dict[str, Any], user_id: str) -> int:
+    jobs = collections.get("model_training_jobs")
+    if jobs is None:
+        return 0
+    try:
+        return int(
+            jobs.count_documents(
+                {
+                    "user_id": str(user_id or ""),
+                    "status": {"$in": ["pending", "running"]},
+                }
+            )
+        )
+    except Exception:
+        return 0
+
+
+def build_options_payload(
+    user: Dict[str, Any],
+    *,
+    data_availability: Optional[Dict[str, Any]] = None,
+    active_jobs: Optional[int] = None,
+) -> Dict[str, Any]:
     return jsonable_encoder(
         {
             "success": True,
@@ -267,6 +329,21 @@ def build_options_payload(user: Dict[str, Any]) -> Dict[str, Any]:
             "model_kinds": MODEL_KINDS,
             "data_sources": DATA_SOURCES,
             "training_defaults": TRAINING_DEFAULTS,
+            "dsh_creation": {
+                "supported": True,
+                "default_data_source": "production_scores",
+                "default_windows": {"train_days": 60, "test_days": 20, "purge_days": 60},
+                "max_running_jobs": 2,
+                "active_jobs": active_jobs,
+                "min_folds_required": PROMOTION_MIN_WALK_FORWARD_FOLDS,
+                "min_dates_formula": "train_days + max(purge_days, 21) + 3 * test_days",
+                "synthetic_accepted": False,
+                "tools": [
+                    "prepare_model_training_job",
+                    "submit_model_training_job",
+                ],
+            },
+            "production_data_availability": data_availability or {},
             "gates": GATES,
             "gate_reason_hints": GATE_REASON_HINTS,
             "allowed_labels": list(ALLOWED_LABELS),

@@ -40,6 +40,8 @@ def test_research_mode_mounts_only_research_routes():
     paths = _paths("research")
     assert "/api/hermes-tools/portfolio-research/prepare" in paths
     assert "/api/hermes-tools/portfolio-research/submit" in paths
+    assert "/api/hermes-tools/model-training/prepare" in paths
+    assert "/api/hermes-tools/model-training/submit" in paths
     assert "/api/hermes-tools/portfolio-research/options" not in paths
     assert "/api/hermes-tools/model-training/options" not in paths
     assert "/api/hermes-tools/market/summary" not in paths
@@ -52,3 +54,5 @@ def test_all_mode_mounts_every_hermes_route():
     assert "/api/hermes-tools/market/summary" in paths
     assert "/api/hermes-tools/user/llm-config" in paths
     assert "/api/hermes-tools/portfolio-research/prepare" in paths
+    assert "/api/hermes-tools/model-training/prepare" in paths
+    assert "/api/hermes-tools/model-training/submit" in paths

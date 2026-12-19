@@ -132,6 +132,10 @@ def test_build_options_payload_exposes_gates_and_quota(monkeypatch):
     assert "momentum_20d" in payload["feature_sets"]["legacy"]
     assert "growth_score" not in payload["feature_sets"]["raw"]
     assert payload["allowed_labels"] == ["label_fwd_20d"]
+    assert payload["dsh_creation"]["supported"] is True
+    assert payload["dsh_creation"]["default_data_source"] == "production_scores"
+    assert payload["dsh_creation"]["synthetic_accepted"] is False
+    assert payload["dsh_creation"]["max_running_jobs"] == 2
 
 
 def test_list_training_jobs_is_user_scoped_and_summarizes_promotion():

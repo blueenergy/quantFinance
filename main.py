@@ -217,6 +217,8 @@ def _enforce_mcp_surface(request: Request) -> None:
 _RESEARCH_MCP_ALLOWED_PATHS = {
     "/api/hermes-tools/portfolio-research/prepare",
     "/api/hermes-tools/portfolio-research/submit",
+    "/api/hermes-tools/model-training/prepare",
+    "/api/hermes-tools/model-training/submit",
 }
 
 

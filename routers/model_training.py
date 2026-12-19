@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import uuid
 from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
 
@@ -22,66 +21,14 @@ from services.model_training_promotion import (
     find_recipe_sibling_jobs,
     recipe_fingerprint,
 )
-from services.model_training_tools import (
-    normalize_feature_names,
-    normalize_model_params,
+from services.model_training_schemas import (
+    CreateModelTrainingJobRequest,
+    UniverseIndex,
+    build_create_job_doc,
 )
 
 router = APIRouter(prefix="/model-training", tags=["model-training"])
 logger = logging.getLogger(__name__)
-
-UniverseIndex = Literal["hs300", "a500", "csi1000", "csi2000"]
-ModelKind = Literal["rule_baseline", "ridge", "elasticnet", "lightgbm"]
-DataSource = Literal["synthetic", "production_scores"]
-
-
-class CreateModelTrainingJobRequest(BaseModel):
-    name: str = Field(default="ML训练", max_length=200)
-    index_code: UniverseIndex = Field(default="csi1000")
-    model_kind: ModelKind = Field(default="ridge")
-    data_source: DataSource = Field(default="synthetic")
-    start_date: Optional[str] = None
-    end_date: Optional[str] = None
-    parquet_path: Optional[str] = None
-    snapshot_id: Optional[str] = None
-    train_days: int = Field(default=60, ge=5, le=500)
-    test_days: int = Field(default=20, ge=1, le=120)
-    purge_days: int = Field(default=60, ge=0, le=120)
-    model_id: Optional[str] = Field(
-        default=None,
-        max_length=200,
-        description="Optional registry model_id; the training worker creates a research-state model entry.",
-    )
-    family_id: Optional[str] = Field(default=None, max_length=200)
-    feature_names: Optional[List[str]] = Field(
-        default=None,
-        description="Optional ordered feature list; omit to let the worker use the default registry.",
-    )
-    model_params: Optional[Dict[str, Any]] = Field(
-        default=None,
-        description="Optional model hyper-parameters; keys are validated per model_kind.",
-    )
-    label_col: Optional[Literal["label_fwd_20d"]] = Field(
-        default=None,
-        description="Optional label column; protocol currently locks label_fwd_20d.",
-    )
-
-    @field_validator("feature_names")
-    @classmethod
-    def _validate_feature_names(cls, value: Optional[List[str]]) -> Optional[List[str]]:
-        try:
-            return normalize_feature_names(value)
-        except ValueError as exc:
-            raise ValueError(str(exc)) from exc
-
-    @field_validator("model_params")
-    @classmethod
-    def _validate_model_params(cls, value: Optional[Dict[str, Any]], info) -> Optional[Dict[str, Any]]:
-        kind = str(info.data.get("model_kind") or "ridge")
-        try:
-            return normalize_model_params(kind, value)
-        except ValueError as exc:
-            raise ValueError(str(exc)) from exc
 
 
 class RetrainModelTrainingJobRequest(BaseModel):
@@ -132,21 +79,10 @@ def create_model_training_job(
 ) -> Dict[str, Any]:
     require_module_quota(current_user, "model-training")
     collections = get_ml_db_collections()
-    job_id = str(uuid.uuid4())
-    now = datetime.utcnow()
-    doc = {
-        "job_id": job_id,
-        "user_id": str(current_user.get("id") or ""),
-        "name": body.name,
-        "status": "pending",
-        "created_at": now,
-        # Omit unset optional fields: worker code reads ``params.get(k, default)``
-        # and an explicit ``label_col: None`` would become the literal "None".
-        "params": body.model_dump(exclude_none=True),
-    }
+    doc = build_create_job_doc(body, str(current_user.get("id") or ""))
     collections["model_training_jobs"].insert_one(doc)
     consume_module_quota(current_user, "model-training")
-    return {"data": {"job_id": job_id, "status": "pending"}}
+    return {"data": {"job_id": doc["job_id"], "status": "pending"}}
 
 
 @router.post("/jobs/{job_id}/retrain")
@@ -579,3 +515,63 @@ def get_model_training_results(job_id: str, current_user: dict = Depends(get_cur
     if not doc:
         raise HTTPException(status_code=404, detail="results not found")
     return {"data": doc}
+
+
+@router.delete("/jobs/{job_id}")
+def delete_model_training_job(
+    job_id: str,
+    current_user: dict = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Delete a finished training job and its result record.
+
+    Pending/running jobs are kept because the trainer worker may still write a
+    result back. Registered model entries, saved artifacts and dataset
+    snapshots are deliberately preserved; this endpoint only clears the
+    job/result rows shown in the model factory. A job referenced by an active
+    retrain schedule is rejected so scheduled retraining does not break.
+    """
+    collections = get_ml_db_collections()
+    user_id = str(current_user.get("id") or "")
+    jobs = collections["model_training_jobs"]
+    job = jobs.find_one({"job_id": job_id, "user_id": user_id}, {"_id": 0})
+    if not job:
+        raise HTTPException(status_code=404, detail="job not found")
+
+    status = str(job.get("status") or "")
+    if status in {"pending", "running"}:
+        raise HTTPException(
+            status_code=409,
+            detail=f"cannot delete training job while status is {status}",
+        )
+
+    schedules = collections.get("model_retrain_schedules")
+    if schedules is not None:
+        schedule = schedules.find_one({"source_job_id": job_id}, {"_id": 0, "schedule_id": 1})
+        if schedule:
+            schedule_id = schedule.get("schedule_id") or "-"
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"job is referenced by retrain schedule {schedule_id}; "
+                    "disable or update the schedule first"
+                ),
+            )
+
+    result_id = job.get("result_id")
+    results = collections["model_training_results"]
+    if result_id:
+        result_query: Dict[str, Any] = {"$or": [{"result_id": result_id}, {"job_id": job_id}]}
+    else:
+        result_query = {"job_id": job_id}
+    deleted_results = results.delete_many(result_query)
+    deleted_jobs = jobs.delete_one({"job_id": job_id, "user_id": user_id})
+
+    params = job.get("params") or {}
+    return {
+        "data": {
+            "job_id": job_id,
+            "deleted_jobs": int(getattr(deleted_jobs, "deleted_count", 0) or 0),
+            "deleted_results": int(getattr(deleted_results, "deleted_count", 0) or 0),
+            "preserved_model_id": params.get("model_id"),
+        }
+    }
