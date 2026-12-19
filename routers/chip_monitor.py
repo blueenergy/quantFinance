@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from fastapi import APIRouter, Query
 
@@ -95,33 +95,80 @@ def _chip_metrics(chips: List[Dict[str, Any]], close: Optional[float]) -> Option
     }
 
 
-def _load_history(symbol: str, limit: int) -> List[Dict[str, Any]]:
-    data = get_data_db()
+def _symbol_variants(symbol: Any) -> List[str]:
+    text = str(symbol or "").strip().upper()
+    if not text:
+        return []
+    variants = {text}
+    if "." in text:
+        variants.add(text.split(".", 1)[0])
+    return sorted(variants)
+
+
+def _symbol_query(symbols: Sequence[str], extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    variants: List[str] = []
+    for symbol in symbols:
+        variants.extend(_symbol_variants(symbol))
+    unique = sorted(set(variants))
+    query: Dict[str, Any] = {
+        "$or": [
+            {"symbol": {"$in": unique}},
+            {"ts_code": {"$in": unique}},
+        ]
+    }
+    if extra:
+        query.update(extra)
+    return query
+
+
+def _doc_symbol(doc: Dict[str, Any]) -> str:
+    return str(doc.get("symbol") or doc.get("ts_code") or "").strip().upper()
+
+
+def _closes_by_date(
+    data: Dict[str, Any], symbols: Sequence[str], dates: Sequence[str]
+) -> Dict[str, Optional[float]]:
+    rows = data["volume_price"].find(
+        _symbol_query(symbols, {"trade_date": {"$in": list(dates)}}),
+        {"_id": 0, "trade_date": 1, "close": 1},
+    )
+    return {str(row.get("trade_date")): _to_float(row.get("close")) for row in rows}
+
+
+def _perf_by_date(
+    data: Dict[str, Any], symbols: Sequence[str], dates: Sequence[str]
+) -> Dict[str, Dict[str, Any]]:
+    rows = data["cyq_perf"].find(
+        _symbol_query(symbols, {"trade_date": {"$in": list(dates)}}),
+        {
+            "_id": 0,
+            "trade_date": 1,
+            "winner_rate": 1,
+            "cost_5pct": 1,
+            "cost_95pct": 1,
+            "weight_avg": 1,
+        },
+    )
+    return {str(row.get("trade_date")): row for row in rows}
+
+
+def _load_chips_series(
+    symbols: Sequence[str], limit: int, data: Dict[str, Any]
+) -> tuple[Optional[str], List[Dict[str, Any]]]:
     docs = list(
         data["cyq_chips"]
-        .find({"symbol": symbol}, {"_id": 0})
+        .find(_symbol_query(symbols), {"_id": 0})
         .sort("trade_date", -1)
         .limit(limit)
     )
-    docs.reverse()
     if not docs:
-        return []
-
+        return None, []
+    docs.reverse()
+    resolved = _doc_symbol(docs[-1]) or (str(symbols[0]).upper() if symbols else "")
+    query_symbols = [resolved] + list(symbols) if resolved else list(symbols)
     dates = [str(doc.get("trade_date")) for doc in docs]
-    closes = {
-        str(row.get("trade_date")): _to_float(row.get("close"))
-        for row in data["volume_price"].find(
-            {"symbol": symbol, "trade_date": {"$in": dates}},
-            {"_id": 0, "trade_date": 1, "close": 1},
-        )
-    }
-    perf = {
-        str(row.get("trade_date")): row
-        for row in data["cyq_perf"].find(
-            {"symbol": symbol, "trade_date": {"$in": dates}},
-            {"_id": 0, "trade_date": 1, "winner_rate": 1, "cost_5pct": 1, "cost_95pct": 1, "weight_avg": 1},
-        )
-    }
+    closes = _closes_by_date(data, query_symbols, dates)
+    perf = _perf_by_date(data, query_symbols, dates)
 
     series: List[Dict[str, Any]] = []
     for doc in docs:
@@ -131,16 +178,149 @@ def _load_history(symbol: str, limit: int) -> List[Dict[str, Any]]:
             continue
         row = perf.get(date) or {}
         winner = _to_float(row.get("winner_rate"))
-        metrics["date"] = date
-        metrics["winner"] = winner if winner is not None else metrics["winner_chips"]
         low = _to_float(row.get("cost_5pct"))
         high = _to_float(row.get("cost_95pct"))
         weight_avg = _to_float(row.get("weight_avg"))
+        metrics["date"] = date
+        metrics["winner"] = winner if winner is not None else metrics["winner_chips"]
         metrics["concentration_perf"] = (
-            (high - low) / weight_avg if low is not None and high is not None and weight_avg not in (None, 0) else None
+            (high - low) / weight_avg
+            if low is not None and high is not None and weight_avg not in (None, 0)
+            else None
         )
+        metrics["cost_5pct"] = low
+        metrics["cost_95pct"] = high
+        metrics["weight_avg"] = weight_avg
+        metrics["source"] = "cyq_chips"
         series.append(metrics)
-    return series
+    return resolved, series
+
+
+def _load_perf_series(
+    symbols: Sequence[str], limit: int, data: Dict[str, Any]
+) -> tuple[Optional[str], List[Dict[str, Any]]]:
+    docs = list(
+        data["cyq_perf"]
+        .find(
+            _symbol_query(symbols),
+            {
+                "_id": 0,
+                "symbol": 1,
+                "ts_code": 1,
+                "trade_date": 1,
+                "winner_rate": 1,
+                "cost_5pct": 1,
+                "cost_95pct": 1,
+                "weight_avg": 1,
+            },
+        )
+        .sort("trade_date", -1)
+        .limit(limit)
+    )
+    if not docs:
+        return None, []
+    docs.reverse()
+    resolved = _doc_symbol(docs[-1]) or (str(symbols[0]).upper() if symbols else "")
+    query_symbols = [resolved] + list(symbols) if resolved else list(symbols)
+    dates = [str(doc.get("trade_date")) for doc in docs]
+    closes = _closes_by_date(data, query_symbols, dates)
+
+    series: List[Dict[str, Any]] = []
+    for doc in docs:
+        date = str(doc.get("trade_date"))
+        low = _to_float(doc.get("cost_5pct"))
+        high = _to_float(doc.get("cost_95pct"))
+        weight_avg = _to_float(doc.get("weight_avg"))
+        concentration = (
+            (high - low) / weight_avg
+            if low is not None and high is not None and weight_avg not in (None, 0)
+            else None
+        )
+        series.append(
+            {
+                "date": date,
+                "close": closes.get(date),
+                "wavg": weight_avg,
+                "winner": _to_float(doc.get("winner_rate")),
+                "dispersion": None,
+                "peak_dev": None,
+                "peak_share": None,
+                "s_chip": None,
+                "concentration_perf": concentration,
+                "cost_5pct": low,
+                "cost_95pct": high,
+                "weight_avg": weight_avg,
+                "source": "cyq_perf",
+            }
+        )
+    return resolved, series
+
+
+def load_symbol_series(
+    candidates: Sequence[str],
+    limit: int,
+    data: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Load chip series for explicit symbols: cyq_chips first, cyq_perf fallback.
+
+    cyq_chips has per-price distribution but is only synced for watchlist +
+    positions. cyq_perf covers the full market with aggregate percentiles
+    (winner rate, cost bands, weighted average), so non-universe symbols fall
+    back to it with dispersion/peak_dev/s_chip left as None.
+    """
+    if data is None:
+        data = get_data_db()
+    resolved, series = _load_chips_series(candidates, limit, data)
+    if series:
+        return {"symbol": resolved, "series": series, "source": "cyq_chips"}
+    resolved, series = _load_perf_series(candidates, limit, data)
+    if series:
+        return {"symbol": resolved, "series": series, "source": "cyq_perf"}
+    return None
+
+
+def _load_history(symbol: str, limit: int) -> List[Dict[str, Any]]:
+    loaded = load_symbol_series([symbol], limit)
+    if not loaded or loaded["source"] != "cyq_chips":
+        return []
+    return loaded["series"]
+
+
+def _build_row(
+    symbol: str,
+    series: List[Dict[str, Any]],
+    info: Optional[Dict[str, Any]] = None,
+    source: Optional[str] = None,
+) -> Dict[str, Any]:
+    info = info or {}
+    last = series[-1]
+    entropy_change = None
+    if (
+        len(series) >= 21
+        and last.get("s_chip") is not None
+        and series[-21].get("s_chip") is not None
+    ):
+        entropy_change = last["s_chip"] - series[-21]["s_chip"]
+    return {
+        "symbol": symbol,
+        "name": info.get("name", ""),
+        "industry": info.get("industry", ""),
+        "date": last["date"],
+        "close": last.get("close"),
+        "wavg": last.get("wavg"),
+        "winner": last.get("winner"),
+        "dispersion": last.get("dispersion"),
+        "peak_dev": last.get("peak_dev"),
+        "peak_share": last.get("peak_share"),
+        "s_chip": last.get("s_chip"),
+        "entropy_change_20": entropy_change,
+        "concentration_perf": last.get("concentration_perf"),
+        "cost_5pct": last.get("cost_5pct"),
+        "cost_95pct": last.get("cost_95pct"),
+        "weight_avg": last.get("weight_avg"),
+        "flags": _risk_flags(last, entropy_change),
+        "source": source or last.get("source") or "cyq_chips",
+    }
 
 
 def _risk_flags(last: Dict[str, Any], entropy_change: Optional[float]) -> List[str]:
@@ -196,27 +376,8 @@ def chip_monitor_latest(history: int = Query(120, ge=20, le=500)):
         if not series:
             continue
         last = series[-1]
-        entropy_change = None
-        if len(series) >= 21 and last.get("s_chip") is not None and series[-21].get("s_chip") is not None:
-            entropy_change = last["s_chip"] - series[-21]["s_chip"]
-        rows.append(
-            {
-                "symbol": symbol,
-                "name": info.get(symbol, {}).get("name", ""),
-                "industry": info.get(symbol, {}).get("industry", ""),
-                "date": last["date"],
-                "close": last["close"],
-                "wavg": last["wavg"],
-                "winner": last["winner"],
-                "dispersion": last["dispersion"],
-                "peak_dev": last["peak_dev"],
-                "peak_share": last["peak_share"],
-                "s_chip": last["s_chip"],
-                "entropy_change_20": entropy_change,
-                "concentration_perf": last.get("concentration_perf"),
-                "flags": _risk_flags(last, entropy_change),
-            }
-        )
+        row = _build_row(symbol, series, info.get(symbol))
+        rows.append(row)
         histories[symbol] = [
             {
                 "date": item["date"],
@@ -225,6 +386,7 @@ def chip_monitor_latest(history: int = Query(120, ge=20, le=500)):
                 "dispersion": item["dispersion"],
                 "s_chip": item["s_chip"],
                 "peak_dev": item["peak_dev"],
+                "concentration_perf": item.get("concentration_perf"),
             }
             for item in series
         ]

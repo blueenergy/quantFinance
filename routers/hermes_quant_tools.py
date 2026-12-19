@@ -1283,57 +1283,113 @@ async def hermes_industry_chain_simulate(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _mcp_chip_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "symbol": row.get("symbol"),
+        "name": row.get("name"),
+        "industry": row.get("industry"),
+        "date": row.get("date"),
+        "close": _round_or_none(row.get("close")),
+        "wavg": _round_or_none(row.get("wavg")),
+        "winner": _round_or_none(row.get("winner"), 2),
+        "dispersion": _round_or_none(row.get("dispersion")),
+        "peak_dev": _round_or_none(row.get("peak_dev")),
+        "s_chip": _round_or_none(row.get("s_chip")),
+        "entropy_change_20": _round_or_none(row.get("entropy_change_20")),
+        "concentration_perf": _round_or_none(row.get("concentration_perf")),
+        "cost_5pct": _round_or_none(row.get("cost_5pct")),
+        "cost_95pct": _round_or_none(row.get("cost_95pct")),
+        "weight_avg": _round_or_none(row.get("weight_avg")),
+        "flags": row.get("flags") or [],
+        "source": row.get("source"),
+    }
+
+
+def _mcp_chip_history(series: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return [
+        {
+            "date": item.get("date"),
+            "close": item.get("close"),
+            "winner": item.get("winner"),
+            "dispersion": item.get("dispersion"),
+            "s_chip": item.get("s_chip"),
+            "peak_dev": item.get("peak_dev"),
+            "concentration_perf": item.get("concentration_perf"),
+        }
+        for item in (series or [])
+    ]
+
+
 @read_router.get("/market/chip-monitor", operation_id="chip_monitor_latest", tags=[MCP_READ_TAG])
 async def hermes_chip_monitor_latest(
-    symbols: Optional[str] = Query(None, description="只看指定代码，逗号分隔；缺省=自选+持仓"),
+    symbols: Optional[str] = Query(
+        None,
+        description="只看指定代码，逗号分隔；缺省=自选+持仓。支持不在自选/持仓的代码（自动回退 cyq_perf 聚合指标）",
+    ),
     history: int = Query(20, ge=20, le=120, description="每个代码取多少天历史"),
     include_history: bool = Query(False, description="是否返回逐日历史"),
     _: bool = Depends(require_hermes_quant_internal_key),
 ):
-    """获取自选+持仓 A 股的筹码结构（获利盘、集中度、主峰偏离、熵、风险标记）。
+    """获取筹码结构（获利盘、集中度、主峰偏离、熵、风险标记）。
 
     何时用：判断套牢盘/支撑峰、筹码集中或发散时。
     何时不用：只看价格/成交用行情工具。
-    返回：date、rows（每票最新指标 + flags）；include_history=true 时附逐日历史。
+    返回：date、rows（每票最新指标 + flags + source）；include_history=true 时附逐日历史。
+    symbols 缺省返回自选+持仓；显式传入时可按需查询任意 A 股：优先 cyq_chips
+    逐价位明细（source=cyq_chips），缺失时回退全市场 cyq_perf 聚合指标
+    （source=cyq_perf，dispersion/peak_dev/s_chip 为 null，仅有 winner /
+    cost_5pct / cost_95pct / weight_avg / concentration_perf）。
     """
-    from routers.chip_monitor import chip_monitor_latest as _chip_latest
+    from routers.chip_monitor import (
+        _build_row,
+        _stock_info,
+        chip_monitor_latest as _chip_latest,
+        load_symbol_series,
+    )
 
-    payload = _chip_latest(history=history)
-    data = payload.get("data") or {}
-    rows = [
-        {
-            "symbol": row.get("symbol"),
-            "name": row.get("name"),
-            "industry": row.get("industry"),
-            "date": row.get("date"),
-            "close": _round_or_none(row.get("close")),
-            "winner": _round_or_none(row.get("winner"), 2),
-            "dispersion": _round_or_none(row.get("dispersion")),
-            "peak_dev": _round_or_none(row.get("peak_dev")),
-            "s_chip": _round_or_none(row.get("s_chip")),
-            "entropy_change_20": _round_or_none(row.get("entropy_change_20")),
-            "flags": row.get("flags") or [],
+    tokens = [s.strip().upper() for s in (symbols or "").split(",") if s.strip()]
+    if not tokens:
+        payload = _chip_latest(history=history)
+        data = payload.get("data") or {}
+        rows = [_mcp_chip_row(row) for row in (data.get("rows") or [])]
+        result: Dict[str, Any] = {
+            "success": True,
+            "date": data.get("date"),
+            "count": len(rows),
+            "rows": rows,
         }
-        for row in (data.get("rows") or [])
-    ]
+        if include_history:
+            result["history"] = {
+                key: _mcp_chip_history(value)
+                for key, value in (data.get("history") or {}).items()
+            }
+        return result
 
-    wanted: Optional[set] = None
-    if symbols:
-        wanted = {s.strip().upper() for s in symbols.split(",") if s.strip()}
-        rows = [row for row in rows if str(row.get("symbol", "")).upper() in wanted]
+    rows: List[Dict[str, Any]] = []
+    history_map: Dict[str, List[Dict[str, Any]]] = {}
+    missing: List[str] = []
+    for token in tokens:
+        candidates = _valuation_symbol_candidates(token)
+        loaded = load_symbol_series(candidates, history)
+        if not loaded or not loaded.get("series"):
+            missing.append(token)
+            continue
+        resolved = str(loaded["symbol"])
+        series = loaded["series"]
+        source = loaded["source"]
+        info = _stock_info([resolved] + candidates).get(resolved) or {}
+        rows.append(_mcp_chip_row(_build_row(resolved, series, info, source=source)))
+        if include_history:
+            history_map[resolved] = _mcp_chip_history(series)
 
-    result: Dict[str, Any] = {
+    result = {
         "success": True,
-        "date": data.get("date"),
+        "date": max((row["date"] for row in rows if row.get("date")), default=None),
         "count": len(rows),
         "rows": rows,
+        "missing": missing,
     }
     if include_history:
-        history_map = data.get("history") or {}
-        if wanted is not None:
-            history_map = {
-                key: value for key, value in history_map.items() if key.upper() in wanted
-            }
         result["history"] = history_map
     return result
 
