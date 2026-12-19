@@ -446,6 +446,42 @@ def list_model_training_jobs(
     return {"data": rows}
 
 
+@router.get("/shadow-runs")
+def list_model_shadow_runs(
+    status: Optional[str] = Query(default=None),
+    model_id: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    current_user: dict = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Shadow-batch run log written by quant-model-trainer (``model_shadow_jobs``).
+
+    The daily cron refits do not create ``model_training_jobs`` documents, so
+    this endpoint is what the factory page uses to show in-flight and recent
+    shadow runs (including walk-forward refits).
+    """
+    _ = current_user
+    collections = get_ml_db_collections()
+    coll = collections.get("model_shadow_jobs")
+    if coll is None:
+        return {"data": []}
+    query: Dict[str, Any] = {}
+    if status:
+        query["status"] = status
+    rows = list(
+        coll.find(query, {"_id": 0})
+        .sort("created_at", DESCENDING)
+        .limit(limit)
+    )
+    if model_id:
+        wanted = str(model_id)
+        rows = [
+            row
+            for row in rows
+            if str(row.get("model_id") or (row.get("params") or {}).get("model_id") or "") == wanted
+        ]
+    return {"data": rows}
+
+
 @router.get("/jobs/{job_id}")
 def get_model_training_job(job_id: str, current_user: dict = Depends(get_current_user)) -> Dict[str, Any]:
     collections = get_ml_db_collections()

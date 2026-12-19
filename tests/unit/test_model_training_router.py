@@ -791,6 +791,42 @@ def test_retrain_requires_completed_source(monkeypatch):
     assert exc_info.value.status_code == 409
 
 
+def test_list_model_shadow_runs_filters_and_orders(monkeypatch):
+    runs = _Collection()
+    runs.docs = [
+        {"job_id": "r1", "kind": "daily_shadow_batch", "model_id": "wf-csi1000-raw5-defensive-20d",
+         "status": "completed", "created_at": "2026-12-18T14:19:00"},
+        {"job_id": "r2", "kind": "daily_shadow_batch", "model_id": "promo-hs300-b7618410",
+         "status": "failed", "error_message": "boom", "created_at": "2026-12-19T01:00:00"},
+        {"job_id": "r3", "kind": "daily_shadow_batch", "model_id": "wf-csi1000-raw5-defensive-20d",
+         "status": "running", "created_at": "2026-12-19T02:00:00"},
+    ]
+    monkeypatch.setattr(
+        model_training,
+        "get_ml_db_collections",
+        lambda: {"model_shadow_jobs": runs},
+    )
+
+    response = model_training.list_model_shadow_runs(
+        status=None, model_id=None, limit=50, current_user={"id": "u1"}
+    )
+    assert [row["job_id"] for row in response["data"]] == ["r3", "r2", "r1"]
+
+    filtered = model_training.list_model_shadow_runs(
+        status="completed", model_id="wf-csi1000-raw5-defensive-20d", limit=50,
+        current_user={"id": "u1"},
+    )
+    assert [row["job_id"] for row in filtered["data"]] == ["r1"]
+
+
+def test_list_model_shadow_runs_handles_missing_collection(monkeypatch):
+    monkeypatch.setattr(model_training, "get_ml_db_collections", lambda: {})
+    response = model_training.list_model_shadow_runs(
+        status=None, model_id=None, limit=50, current_user={"id": "u1"}
+    )
+    assert response["data"] == []
+
+
 def test_retrain_rejects_synthetic_source_without_panel(monkeypatch):
     source = _retrain_source()
     source["params"]["data_source"] = "synthetic"
