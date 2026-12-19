@@ -6,6 +6,7 @@ without Mongo; kline loading is injected so router tests can stub prices.
 
 from __future__ import annotations
 
+import math
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -275,6 +276,50 @@ def kline_window(
     return start, end
 
 
+def _finite_number(value: Any) -> Optional[float]:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return number
+
+
+def _pct_change(close: float, pre_close: Any, prev_close: Any = None) -> Optional[float]:
+    """Percentage change vs pre_close, falling back to the prior bar's close."""
+    for base in (pre_close, prev_close):
+        base_value = _finite_number(base)
+        if base_value is not None and base_value > 0:
+            return (close - base_value) / base_value * 100.0
+    return None
+
+
+def _build_kline_records(rows: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    records: List[Dict[str, Any]] = []
+    prev_close: Optional[float] = None
+    for row in rows:
+        close = _finite_number(row.get("close"))
+        if close is None:
+            continue
+        volume = row.get("volume")
+        if volume is None:
+            volume = row.get("vol")
+        records.append(
+            {
+                "trade_date": yyyymmdd(row.get("trade_date")),
+                "open": row.get("open"),
+                "high": row.get("high"),
+                "low": row.get("low"),
+                "close": close,
+                "volume": volume,
+                "pct_change": _pct_change(close, row.get("pre_close"), prev_close),
+            }
+        )
+        prev_close = close
+    return records
+
+
 def load_adjusted_kline(
     symbol: str,
     start_date: str,
@@ -290,26 +335,7 @@ def load_adjusted_kline(
     frame = dao.load_adjusted_ohlc(symbol, start_date, end_date, adjust=adjust)
     if frame is None or getattr(frame, "empty", True):
         return []
-    frame = frame.reset_index(drop=True)
-    records: List[Dict[str, Any]] = []
-    for row in frame.to_dict("records"):
-        close = row.get("close")
-        if close is None:
-            continue
-        volume = row.get("volume")
-        if volume is None:
-            volume = row.get("vol")
-        records.append(
-            {
-                "trade_date": yyyymmdd(row.get("trade_date")),
-                "open": row.get("open"),
-                "high": row.get("high"),
-                "low": row.get("low"),
-                "close": close,
-                "volume": volume,
-            }
-        )
-    return records
+    return _build_kline_records(frame.reset_index(drop=True).to_dict("records"))
 
 
 def serialize_round(round_: Dict[str, Any]) -> Dict[str, Any]:

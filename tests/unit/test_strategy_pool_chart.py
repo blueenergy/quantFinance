@@ -3,6 +3,7 @@
 import pytest
 
 from services.strategy_pool_chart import (
+    _build_kline_records,
     build_chart_context,
     build_markers,
     forward_returns,
@@ -126,3 +127,28 @@ def test_build_chart_context_payload_shape():
     assert any(m["highlighted"] for m in payload["markers"])
     assert payload["forward_returns"]["horizons"][0]["available"] is True
     assert yyyymmdd("2026-01-09") == "20260109"
+
+
+def test_build_kline_records_attaches_pct_change_from_pre_close_and_prev_close():
+    rows = [
+        {"trade_date": "20260108", "open": 9.8, "high": 10.2, "low": 9.7, "close": 10.0, "pre_close": 9.8, "volume": 100},
+        {"trade_date": "20260109", "open": 10.0, "high": 11.0, "low": 9.9, "close": 11.0, "pre_close": 10.0, "volume": 120},
+        {"trade_date": "20260110", "open": 11.0, "high": 11.5, "low": 10.8, "close": 11.2, "pre_close": float("nan"), "volume": 90},
+    ]
+    records = _build_kline_records(rows)
+    assert len(records) == 3
+    assert records[0]["pct_change"] == pytest.approx((10.0 - 9.8) / 9.8 * 100)
+    assert records[1]["pct_change"] == pytest.approx(10.0)
+    # Missing pre_close falls back to the previous bar's close.
+    assert records[2]["pct_change"] == pytest.approx((11.2 - 11.0) / 11.0 * 100)
+    assert records[0]["trade_date"] == "20260108"
+
+
+def test_build_kline_records_pct_change_is_none_without_any_base():
+    rows = [
+        {"trade_date": "20260108", "open": 9.8, "high": 10.2, "low": 9.7, "close": 10.0, "pre_close": None, "volume": 100},
+        {"trade_date": "20260109", "open": 10.0, "high": 11.0, "low": 9.9, "close": 11.0, "pre_close": 0, "volume": 120},
+    ]
+    records = _build_kline_records(rows)
+    assert records[0]["pct_change"] is None
+    assert records[1]["pct_change"] == pytest.approx(10.0)
