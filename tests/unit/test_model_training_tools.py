@@ -262,6 +262,11 @@ def test_get_registry_entry_requires_owned_job():
         mod.get_registry_entry(collections, "u1", "model-b")
     assert exc_info.value.status_code == 404
 
+    admin_payload = mod.get_registry_entry(
+        collections, "admin1", "model-b", is_admin=True
+    )
+    assert admin_payload["model"]["model_id"] == "model-b"
+
     with pytest.raises(HTTPException) as exc_info:
         mod.get_registry_entry(collections, "u1", "missing")
     assert exc_info.value.status_code == 404

@@ -363,6 +363,24 @@ def build_options_payload(
                 ),
             },
             "allowed_labels": list(ALLOWED_LABELS),
+            "shadow_registration": {
+                "admin_only": True,
+                "tools": [
+                    "prepare_model_shadow_profile",
+                    "submit_model_shadow_profile",
+                ],
+                "requires_effective_passed": True,
+                "requires_source_artifact": True,
+                "creates": [
+                    "prediction_sets(kind=shadow,status=active)",
+                    "model_shadow_profiles(enabled=true)",
+                ],
+                "transitions": "research -> validated -> shadow (audited); or validated -> shadow",
+                "prediction_timing": (
+                    "weekday 20:00 shadow_loop; verify with model_registry_entry "
+                    "after the run"
+                ),
+            },
             "feature_sets": FEATURE_SETS,
             "limits": {
                 "train_days": {"min": 5, "max": 500},
@@ -514,16 +532,21 @@ def get_training_result(
 
 
 def get_registry_entry(
-    collections: Dict[str, Any], user_id: str, model_id: str
+    collections: Dict[str, Any],
+    user_id: str,
+    model_id: str,
+    *,
+    is_admin: bool = False,
 ) -> Dict[str, Any]:
     model_id = str(model_id or "").strip()
     if not model_id:
         raise HTTPException(status_code=404, detail="model not found")
-    owned = collections["model_training_jobs"].find_one(
-        {"user_id": str(user_id), "params.model_id": model_id}, {"_id": 0}
-    )
-    if not owned:
-        raise HTTPException(status_code=404, detail="model not found")
+    if not is_admin:
+        owned = collections["model_training_jobs"].find_one(
+            {"user_id": str(user_id), "params.model_id": model_id}, {"_id": 0}
+        )
+        if not owned:
+            raise HTTPException(status_code=404, detail="model not found")
     models_coll = collections.get("models")
     doc = None
     if models_coll is not None:

@@ -108,6 +108,11 @@ from services.model_training_actions import (
     prepare_model_training_job as prepare_model_training_job_action,
     submit_model_training_job as submit_model_training_job_action,
 )
+from services.model_shadow_actions import (
+    ModelShadowProfilePlan,
+    prepare_model_shadow_profile as prepare_model_shadow_profile_action,
+    submit_model_shadow_profile as submit_model_shadow_profile_action,
+)
 from services.model_training_tools import (
     build_options_payload as build_model_training_options_payload,
     count_active_jobs as count_model_training_active_jobs,
@@ -6408,6 +6413,61 @@ async def submit_model_training_job_endpoint(
     )
 
 
+class SubmitModelShadowProfileRequest(BaseModel):
+    prepare_id: str = Field(
+        ..., min_length=8, description="prepare_model_shadow_profile 返回的 id"
+    )
+    confirmed: bool = Field(
+        default=False,
+        description="必须在用户明确确认后传 true；服务端拒绝未确认提交",
+    )
+
+
+@research_router.post(
+    "/model-shadow/prepare",
+    operation_id="prepare_model_shadow_profile",
+    tags=[MCP_RESEARCH_TAG],
+)
+async def prepare_model_shadow_profile_endpoint(
+    plan: ModelShadowProfilePlan,
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """校验 shadow profile 登记/进入 Shadow 的计划；仅管理员，不写库。
+
+    两段式确认第一段：要求 model 的 promotion_context.effective 已通过
+    （group 级），选定有 artifact 的已完成训练任务，检查/预计创建 active
+    shadow prediction_set 与 model_shadow_profiles，并返回 profile_id、
+    prediction_set_id、source_job_id、状态转换与 warnings。把 preview 展示
+    给用户，等用户明确确认后才调用 submit_model_shadow_profile。
+    """
+    user = _require_mcp_user_token(x_user_token)
+    return prepare_model_shadow_profile_action(user, plan)
+
+
+@research_router.post(
+    "/model-shadow/submit",
+    operation_id="submit_model_shadow_profile",
+    tags=[MCP_RESEARCH_TAG],
+)
+async def submit_model_shadow_profile_endpoint(
+    payload: SubmitModelShadowProfileRequest,
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """消费 prepare_id，创建 shadow prediction set/profile 并进入 Shadow。
+
+    仅管理员可用；用户明确确认后传 confirmed=true。服务端会重新校验
+    effective gate 与冲突，写 state_history（actor=dsh:<user>），并返回
+    model_id/state/profile_id/prediction_set_id；随后用
+    model_registry_entry(model_id) 复核，预测由工作日 20:00 shadow_loop 生成。
+    """
+    user = _require_mcp_user_token(x_user_token)
+    return submit_model_shadow_profile_action(
+        user, payload.prepare_id, payload.confirmed
+    )
+
+
 # ---------------------------------------------------------------------------
 # 模型工厂只读工具（DSH 诊断用；用户级 X-User-Token，绝不创建任务）
 # ---------------------------------------------------------------------------
@@ -6537,8 +6597,8 @@ async def hermes_model_registry_entry(
 
     返回包含 effective_promotion 与 promotion_context（与训练任务同源的双池门禁）；
     operational_gate 是 worker 写入的单池诊断，旧文档可能仍是 legacy 结果，应以
-    effective_promotion 为准。只返回出现在当前用户训练任务 params.model_id 中的模型；
-    其它 model_id 返回 404。
+    effective_promotion 为准。普通用户只返回出现在本人训练任务 params.model_id 中的模型；
+    管理员可读取任意模型；其它 model_id 返回 404。
     """
     user = _require_mcp_user_token(x_user_token)
     collections = get_ml_db_collections()
@@ -6546,6 +6606,7 @@ async def hermes_model_registry_entry(
         collections,
         str(user.get("id") or ""),
         model_id,
+        is_admin=bool(user.get("is_admin")),
     )
 
 

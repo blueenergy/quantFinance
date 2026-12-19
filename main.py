@@ -219,6 +219,8 @@ _RESEARCH_MCP_ALLOWED_PATHS = {
     "/api/hermes-tools/portfolio-research/submit",
     "/api/hermes-tools/model-training/prepare",
     "/api/hermes-tools/model-training/submit",
+    "/api/hermes-tools/model-shadow/prepare",
+    "/api/hermes-tools/model-shadow/submit",
 }
 
 
