@@ -2524,12 +2524,47 @@ def _cash_flow_caliber_block(
     }
 
 
+_MAINBZ_TOTAL_ROW_NAMES = {
+    "P": {"产品", "按产品"},
+    "D": {"地区", "按地区"},
+    "I": {"行业", "按行业"},
+}
+
+
+def _mainbz_leaf_rows(rows: List[Dict[str, Any]], bz_type: str) -> List[Dict[str, Any]]:
+    """过滤 Tushare fina_mainbz 的维度合计行与小计行，只留可加总的叶子分部。
+
+    Tushare 在 P/D/I 每个维度里会同时返回：
+      - 维度合计行：``bz_item`` 等于 ``产品`` / ``地区`` / ``行业``；
+      - 小计行：如 ``创新业务`` 与明细 ``创新业务：热成像业务`` 同时存在。
+    这些行若参与分母/占比，会与明细重复计算，故按名称关系剔除。
+    """
+    type_rows = [r for r in rows if str(r.get("bz_type") or "") == bz_type]
+    if not type_rows:
+        return []
+    total_labels = _MAINBZ_TOTAL_ROW_NAMES.get(bz_type, set()) | {_MAINBZ_TYPE_LABELS.get(bz_type, "")}
+    names = {str(r.get("bz_item") or "") for r in type_rows}
+    out: List[Dict[str, Any]] = []
+    for row in type_rows:
+        name = str(row.get("bz_item") or "")
+        if name and name in total_labels:
+            continue
+        if name and any(
+            other != name and (other.startswith(f"{name}：") or other.startswith(f"{name}:"))
+            for other in names
+        ):
+            continue
+        out.append(row)
+    return out
+
+
 def _mainbz_segments_for_valuation(
     collection: Any, candidates: List[str], *, limit: int = 300
 ) -> Dict[str, Any]:
     """读取最新一期主营构成，按 P/D/I 维度归一化为分部收入占比。
 
-    占比以该维度内 bz_sales 净额(含抵消负项)为分母，使各项占比之和约等于 100；
+    先剔除 Tushare 的维度合计行与小计行（见 ``_mainbz_leaf_rows``），再以叶子分部
+    bz_sales 净额(含抵消负项)为分母，使各项占比之和约等于 100；
     分母 <= 0 时不输出占比。无数据返回空结构。
     """
     rows = _recent_docs_for_valuation(
@@ -2556,7 +2591,7 @@ def _mainbz_segments_for_valuation(
 
     by_type: Dict[str, Any] = {}
     for bz_type in ("P", "D", "I"):
-        type_rows = [r for r in latest_rows if str(r.get("bz_type") or "") == bz_type]
+        type_rows = _mainbz_leaf_rows(latest_rows, bz_type)
         if not type_rows:
             continue
         total_sales = sum(
@@ -2620,15 +2655,16 @@ def _mainbz_segments_series(
     prior_rows = [r for r in rows if prior_period and str(r.get("end_date") or "") == prior_period]
 
     prior_sales: Dict[tuple[str, str], float] = {}
-    for row in prior_rows:
-        key = (str(row.get("bz_type") or ""), str(row.get("bz_item") or ""))
-        sales = _to_float_or_none(row.get("bz_sales"))
-        if sales is not None:
-            prior_sales[key] = sales
+    for bz_type in ("P", "D", "I"):
+        for row in _mainbz_leaf_rows(prior_rows, bz_type):
+            key = (bz_type, str(row.get("bz_item") or ""))
+            sales = _to_float_or_none(row.get("bz_sales"))
+            if sales is not None:
+                prior_sales[key] = sales
 
     by_type: Dict[str, Any] = {}
     for bz_type in ("P", "D", "I"):
-        type_rows = [r for r in latest_rows if str(r.get("bz_type") or "") == bz_type]
+        type_rows = _mainbz_leaf_rows(latest_rows, bz_type)
         if not type_rows:
             continue
         items: List[Dict[str, Any]] = []

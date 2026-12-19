@@ -250,6 +250,70 @@ def test_stock_valuation_metrics_marks_missing_mainbz():
     assert "financial_mainbz" in payload["missing_notes"]
 
 
+def test_stock_valuation_metrics_excludes_mainbz_total_and_subtotal_rows():
+    data = {
+        "financial_daily_basic": _Collection(
+            [{"ts_code": "002415.SZ", "trade_date": "20260619", "ps_ttm": 3.0}]
+        ),
+        "financial_indicator": _Collection(
+            [{"ts_code": "002415.SZ", "end_date": "20251231", "tr_yoy": 10.0}]
+        ),
+        "financial_income": _Collection(
+            [{"ts_code": "002415.SZ", "end_date": "20251231", "revenue": 1000.0}]
+        ),
+        "stock_info": _Collection([{"ts_code": "002415.SZ", "name": "合计行样本"}]),
+        "financial_mainbz": _Collection(
+            [
+                # 去年同期的明细行，用于 YoY
+                {"ts_code": "002415.SZ", "end_date": "20241231", "bz_type": "P", "bz_item": "创新业务：热成像", "bz_sales": 200.0},
+                {"ts_code": "002415.SZ", "end_date": "20241231", "bz_type": "P", "bz_item": "创新业务：汽车", "bz_sales": 150.0},
+                {"ts_code": "002415.SZ", "end_date": "20241231", "bz_type": "P", "bz_item": "创新业务", "bz_sales": 350.0},
+                {"ts_code": "002415.SZ", "end_date": "20241231", "bz_type": "P", "bz_item": "主业产品及服务", "bz_sales": 500.0},
+                {"ts_code": "002415.SZ", "end_date": "20241231", "bz_type": "P", "bz_item": "产品", "bz_sales": 850.0},
+                # 最新一期：明细 + 小计 + 合计同时存在，占比分母不能重复计数
+                {"ts_code": "002415.SZ", "end_date": "20251231", "bz_type": "P", "bz_item": "创新业务：热成像", "bz_sales": 250.0},
+                {"ts_code": "002415.SZ", "end_date": "20251231", "bz_type": "P", "bz_item": "创新业务：汽车", "bz_sales": 150.0},
+                {"ts_code": "002415.SZ", "end_date": "20251231", "bz_type": "P", "bz_item": "创新业务", "bz_sales": 400.0},
+                {"ts_code": "002415.SZ", "end_date": "20251231", "bz_type": "P", "bz_item": "主业产品及服务", "bz_sales": 600.0},
+                {"ts_code": "002415.SZ", "end_date": "20251231", "bz_type": "P", "bz_item": "产品", "bz_sales": 1000.0},
+                {"ts_code": "002415.SZ", "end_date": "20251231", "bz_type": "D", "bz_item": "境内", "bz_sales": 700.0},
+                {"ts_code": "002415.SZ", "end_date": "20251231", "bz_type": "D", "bz_item": "境外", "bz_sales": 300.0},
+                {"ts_code": "002415.SZ", "end_date": "20251231", "bz_type": "D", "bz_item": "地区", "bz_sales": 1000.0},
+                {"ts_code": "002415.SZ", "end_date": "20251231", "bz_type": "I", "bz_item": "智能物联产品及服务", "bz_sales": 1000.0},
+                {"ts_code": "002415.SZ", "end_date": "20251231", "bz_type": "I", "bz_item": "行业", "bz_sales": 1000.0},
+            ]
+        ),
+    }
+
+    payload = _stock_valuation_metrics_payload("002415.SZ", data_collections=data)
+
+    product = payload["segments"]["by_type"]["P"]
+    assert product["item_count"] == 3
+    assert product["total_sales_yuan"] == pytest.approx(1000.0)
+    shares = {item["bz_item"]: item["share_pct"] for item in product["items"]}
+    assert shares["主业产品及服务"] == pytest.approx(60.0)
+    assert shares["创新业务：热成像"] == pytest.approx(25.0)
+    assert shares["创新业务：汽车"] == pytest.approx(15.0)
+    assert "创新业务" not in shares and "产品" not in shares
+
+    region = payload["segments"]["by_type"]["D"]
+    assert region["item_count"] == 2
+    assert region["total_sales_yuan"] == pytest.approx(1000.0)
+    assert "地区" not in {item["bz_item"] for item in region["items"]}
+
+    industry = payload["segments"]["by_type"]["I"]
+    assert industry["item_count"] == 1
+    assert industry["items"][0]["share_pct"] == pytest.approx(100.0)
+
+    series_items = {
+        item["bz_item"]: item
+        for item in payload["segments_series"]["by_type"]["P"]["items"]
+    }
+    assert set(series_items) == {"创新业务：热成像", "创新业务：汽车", "主业产品及服务"}
+    assert series_items["创新业务：热成像"]["yoy_pct"] == pytest.approx(25.0)
+    assert series_items["主业产品及服务"]["yoy_pct"] == pytest.approx(20.0)
+
+
 def test_stock_valuation_metrics_computes_history_percentiles():
     daily = []
     for idx in range(40):
