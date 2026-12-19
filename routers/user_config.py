@@ -4,8 +4,11 @@ from pydantic import BaseModel, EmailStr
 from typing import Optional, List, Any, Dict
 from datetime import datetime, timedelta
 import jwt
+import json
 import os
 import logging
+import time
+import requests
 from auth import (
     get_current_active_user,
     users_collection,
@@ -54,6 +57,192 @@ def _safe_created_at_iso(value: Any) -> Optional[str]:
         except Exception:
             return str(value)
     return str(value)
+
+
+# ── LLM 账号有效性探测 ─────────────────────────────────────────────
+
+_LLM_PROBE_TIMEOUT_SEC = 30.0
+_LLM_PROBE_MAX_TOKENS = 16
+
+_PROVIDER_BASE_URLS = {
+    "openai": "https://api.openai.com/v1",
+    "deepseek": "https://api.deepseek.com/v1",
+    "qwen": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "dashscope": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "minimax": "https://api.minimax.io/v1",
+}
+
+_PROVIDER_DEFAULT_MODELS = {
+    "openai": "gpt-3.5-turbo",
+    "deepseek": "deepseek-chat",
+    "qwen": "qwen-plus",
+    "dashscope": "qwen-plus",
+    "minimax": "MiniMax-M2.7",
+}
+
+
+def _default_base_url_for_provider(provider: str) -> str:
+    p = (provider or "").strip().lower()
+    if p in _PROVIDER_BASE_URLS:
+        return _PROVIDER_BASE_URLS[p]
+    return (os.getenv("OPENAI_BASE_URL", "") or "https://api.openai.com/v1").rstrip("/")
+
+
+def _default_model_for_provider(provider: str) -> str:
+    p = (provider or "").strip().lower()
+    return _PROVIDER_DEFAULT_MODELS.get(p, "gpt-3.5-turbo")
+
+
+def _llm_probe_payload(model: str) -> Dict[str, Any]:
+    """Minimal chat request; mirrors quantAnalyzer's per-family reasoning switches.
+
+    MiniMax-M3 needs ``reasoning_effort=low`` or thinking eats the completion
+    budget; deepseek/qwen get thinking turned off (same as suppress_thinking).
+    """
+    payload: Dict[str, Any] = {
+        "model": model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": _LLM_PROBE_MAX_TOKENS,
+        "temperature": 0,
+    }
+    lowered = model.lower()
+    if lowered.startswith("minimax-m3"):
+        payload["reasoning_effort"] = os.getenv("LLM_REASONING_EFFORT", "low") or "low"
+    elif lowered.startswith("deepseek"):
+        payload["reasoning_effort"] = "none"
+    elif lowered.startswith(("qwen", "qwq")):
+        payload["enable_thinking"] = False
+    return payload
+
+
+def _llm_probe_error_label(status: int) -> str:
+    if status in (401, 403):
+        return "API 密钥无效或无权限"
+    if status == 402:
+        return "余额不足"
+    if status == 429:
+        return "额度用尽或触发限流"
+    if status == 404:
+        return "base_url 或模型名不存在"
+    if status == 400:
+        return "请求被拒绝（模型名或参数不兼容）"
+    if status >= 500:
+        return "上游服务异常"
+    return f"HTTP {status}"
+
+
+def _extract_llm_error(body_text: str) -> str:
+    """Pull a human-readable message out of common provider error shapes."""
+    text = (body_text or "").strip()
+    if not text:
+        return ""
+    try:
+        data = json.loads(text)
+    except Exception:
+        return text[:300]
+    if isinstance(data, dict):
+        err = data.get("error")
+        candidates = [
+            err.get("message") if isinstance(err, dict) else None,
+            data.get("message"),
+            (data.get("base_resp") or {}).get("status_msg")
+            if isinstance(data.get("base_resp"), dict) else None,
+            err if isinstance(err, str) else None,
+            data.get("detail") if isinstance(data.get("detail"), str) else None,
+        ]
+        for item in candidates:
+            if item:
+                return str(item)[:300]
+    return text[:300]
+
+
+def probe_llm_config(config: Dict[str, Any]) -> Dict[str, Any]:
+    """Verify a saved LLM config by sending one minimal chat completion.
+
+    Never returns the api_key. Failure reasons are mapped from the HTTP status
+    (401/402/429/404/...) so the UI can show why an account is unusable.
+    """
+    provider = str(config.get("provider") or "").strip()
+    api_key = str(config.get("api_key") or "").strip()
+    raw_model = str(config.get("model") or "")
+    model = raw_model.strip() or _default_model_for_provider(provider)
+    base_url = (
+        str(config.get("base_url") or "").strip().rstrip("/")
+        or _default_base_url_for_provider(provider)
+    )
+    result: Dict[str, Any] = {
+        "success": False,
+        "message": "",
+        "provider": provider,
+        "model": model,
+        "base_url": base_url,
+        "status_code": None,
+        "latency_ms": None,
+        "detail": None,
+        "checked_at": datetime.utcnow().isoformat() + "Z",
+    }
+    if not api_key:
+        result["message"] = "配置缺少 API 密钥"
+        return result
+
+    url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    payload = _llm_probe_payload(model)
+
+    started = time.perf_counter()
+    try:
+        response = requests.post(
+            url, headers=headers, json=payload, timeout=_LLM_PROBE_TIMEOUT_SEC
+        )
+    except requests.exceptions.Timeout:
+        result["latency_ms"] = int((time.perf_counter() - started) * 1000)
+        result["message"] = f"请求超时（{_LLM_PROBE_TIMEOUT_SEC:.0f}s）：{url}"
+        return result
+    except requests.exceptions.RequestException as exc:
+        result["latency_ms"] = int((time.perf_counter() - started) * 1000)
+        result["message"] = f"网络请求失败：{str(exc)[:200]}"
+        result["detail"] = str(exc)[:300]
+        return result
+
+    result["latency_ms"] = int((time.perf_counter() - started) * 1000)
+    result["status_code"] = response.status_code
+    body_text = (response.text or "")[:2000]
+    if api_key:
+        body_text = body_text.replace(api_key, "***")
+
+    if response.status_code != 200:
+        detail = _extract_llm_error(body_text)
+        result["detail"] = detail
+        result["message"] = (
+            f"HTTP {response.status_code}"
+            f"（{_llm_probe_error_label(response.status_code)}）：{detail}"
+        )
+        return result
+
+    try:
+        data = response.json()
+    except Exception:
+        result["message"] = "HTTP 200 但响应不是 JSON（base_url 可能指向了普通网页）"
+        result["detail"] = body_text[:300]
+        return result
+    if not isinstance(data, dict) or not isinstance(data.get("choices"), list):
+        result["message"] = "HTTP 200 但不是 OpenAI 兼容的 chat 响应（缺少 choices）"
+        result["detail"] = body_text[:300]
+        return result
+
+    choice = data["choices"][0] if data["choices"] else {}
+    finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
+    result["success"] = True
+    message = f"连接成功（{model}，{result['latency_ms']}ms）"
+    if finish_reason == "length":
+        message += f"；finish_reason=length（输出吃满 max_tokens={_LLM_PROBE_MAX_TOKENS}）"
+    if raw_model != model:
+        message += f"；模型名首尾空格已忽略（{raw_model!r} → {model!r}）"
+    result["message"] = message
+    return result
 
 class UpdateProfileRequest(BaseModel):
     full_name: Optional[str] = None
@@ -763,3 +952,32 @@ def activate_llm_config(
         return {"success": True, "message": "配置激活成功"}
     else:
         raise HTTPException(status_code=400, detail="激活配置失败")
+
+@router.post("/llm-configs/{config_id}/test")
+def test_saved_llm_config(
+    config_id: str,
+    current_user: dict = Depends(get_current_active_user),
+):
+    """用已保存的配置真实调用一次 chat completion，验证账号是否有效。
+
+    返回 ``success`` + 可读的 ``message``（401 密钥无效 / 402 余额不足 /
+    429 额度限流 / 404 模型或 base_url 错等），API 密钥不会出现在响应里。
+    """
+    try:
+        ObjectId(config_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="无效的配置ID")
+
+    user = users_collection.find_one({"_id": ObjectId(current_user["id"])})
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+
+    config = None
+    for cfg in user.get("llm_configs") or []:
+        if isinstance(cfg, dict) and _llm_config_ids_equal(cfg.get("_id"), config_id):
+            config = cfg
+            break
+    if config is None:
+        raise HTTPException(status_code=404, detail="配置不存在")
+
+    return probe_llm_config(config)

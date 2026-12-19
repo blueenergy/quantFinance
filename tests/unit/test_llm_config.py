@@ -375,3 +375,221 @@ def test_delete_nonexistent_config(monkeypatch):
     assert "配置不存在" in body["detail"] or "配置" in body["detail"]
 
     client.app.dependency_overrides.pop(get_current_active_user, None)
+
+
+# ── 已保存 LLM 配置的「测试有效性」接口 ──────────────────────────────
+
+class _FakeHttpResponse:
+    def __init__(self, status_code=200, body="", json_data=None):
+        self.status_code = status_code
+        self.text = body
+        self._json_data = json_data
+        self._has_json = json_data is not None
+
+    def json(self):
+        if not self._has_json:
+            raise ValueError("not json")
+        return self._json_data
+
+
+def _make_llm_config_user(api_key="sk-test-key", model="deepseek-chat",
+                          base_url="https://api.deepseek.com/v1", provider="deepseek"):
+    user_id = str(ObjectId())
+    config_id = str(ObjectId())
+    fake_users = FakeUsersCollection([
+        {
+            "_id": user_id,
+            "username": "testuser",
+            "llm_configs": [
+                {
+                    "_id": ObjectId(config_id),
+                    "name": "Test Config",
+                    "provider": provider,
+                    "api_key": api_key,
+                    "base_url": base_url,
+                    "model": model,
+                }
+            ],
+        }
+    ])
+    return user_id, config_id, fake_users
+
+
+@pytest.mark.unit
+def test_saved_llm_config_test_success(monkeypatch):
+    user_id, config_id, fake_users = _make_llm_config_user()
+    monkeypatch.setattr(user_router, "users_collection", fake_users)
+
+    calls = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        calls.append({"url": url, "headers": headers, "json": json, "timeout": timeout})
+        return _FakeHttpResponse(
+            200,
+            '{"choices":[{"message":{"content":"pong"},"finish_reason":"stop"}]}',
+            {"choices": [{"message": {"content": "pong"}, "finish_reason": "stop"}]},
+        )
+
+    monkeypatch.setattr(user_router.requests, "post", fake_post)
+
+    client = TestClient(app)
+    client.app.dependency_overrides[get_current_active_user] = lambda: {"id": user_id, "username": "testuser"}
+    resp = client.post(f"/api/user/llm-configs/{config_id}/test")
+    client.app.dependency_overrides.pop(get_current_active_user, None)
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["success"] is True
+    assert "连接成功" in body["message"]
+    assert body["model"] == "deepseek-chat"
+    assert body["base_url"] == "https://api.deepseek.com/v1"
+    assert body["status_code"] == 200
+    assert "sk-test-key" not in resp.text
+    assert len(calls) == 1
+    assert calls[0]["url"] == "https://api.deepseek.com/v1/chat/completions"
+    assert calls[0]["json"]["model"] == "deepseek-chat"
+    assert calls[0]["headers"]["Authorization"] == "Bearer sk-test-key"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("status,expected", [
+    (401, "密钥无效"),
+    (402, "余额不足"),
+    (429, "额度用尽"),
+    (404, "base_url 或模型名不存在"),
+])
+def test_saved_llm_config_test_http_failures(monkeypatch, status, expected):
+    user_id, config_id, fake_users = _make_llm_config_user()
+    monkeypatch.setattr(user_router, "users_collection", fake_users)
+    monkeypatch.setattr(
+        user_router.requests, "post",
+        lambda *a, **kw: _FakeHttpResponse(status, '{"error":{"message":"boom"}}'),
+    )
+
+    client = TestClient(app)
+    client.app.dependency_overrides[get_current_active_user] = lambda: {"id": user_id, "username": "testuser"}
+    resp = client.post(f"/api/user/llm-configs/{config_id}/test")
+    client.app.dependency_overrides.pop(get_current_active_user, None)
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["success"] is False
+    assert body["status_code"] == status
+    assert expected in body["message"]
+    assert "boom" in body["message"]
+
+
+@pytest.mark.unit
+def test_saved_llm_config_test_missing_api_key(monkeypatch):
+    user_id, config_id, fake_users = _make_llm_config_user(api_key="")
+    monkeypatch.setattr(user_router, "users_collection", fake_users)
+
+    called = []
+    monkeypatch.setattr(user_router.requests, "post", lambda *a, **kw: called.append(1))
+
+    client = TestClient(app)
+    client.app.dependency_overrides[get_current_active_user] = lambda: {"id": user_id, "username": "testuser"}
+    resp = client.post(f"/api/user/llm-configs/{config_id}/test")
+    client.app.dependency_overrides.pop(get_current_active_user, None)
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["success"] is False
+    assert "缺少 API 密钥" in body["message"]
+    assert called == []
+
+
+@pytest.mark.unit
+def test_saved_llm_config_test_unknown_config(monkeypatch):
+    user_id, config_id, fake_users = _make_llm_config_user()
+    monkeypatch.setattr(user_router, "users_collection", fake_users)
+
+    client = TestClient(app)
+    client.app.dependency_overrides[get_current_active_user] = lambda: {"id": user_id, "username": "testuser"}
+    resp = client.post(f"/api/user/llm-configs/{ObjectId()}/test")
+    client.app.dependency_overrides.pop(get_current_active_user, None)
+
+    assert resp.status_code == 404
+
+
+@pytest.mark.unit
+def test_saved_llm_config_test_minimax_injects_reasoning_effort(monkeypatch):
+    user_id, config_id, fake_users = _make_llm_config_user(
+        model="MiniMax-M3.1-Flash", base_url="https://api.minimax.io/v1", provider="Minimax"
+    )
+    monkeypatch.setattr(user_router, "users_collection", fake_users)
+    captured = {}
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured.update(json or {})
+        return _FakeHttpResponse(200, "{}", {"choices": [{"finish_reason": "stop"}]})
+
+    monkeypatch.setattr(user_router.requests, "post", fake_post)
+
+    client = TestClient(app)
+    client.app.dependency_overrides[get_current_active_user] = lambda: {"id": user_id, "username": "testuser"}
+    resp = client.post(f"/api/user/llm-configs/{config_id}/test")
+    client.app.dependency_overrides.pop(get_current_active_user, None)
+
+    assert resp.status_code == 200
+    assert resp.json()["success"] is True
+    assert captured.get("reasoning_effort") == "low"
+
+
+@pytest.mark.unit
+def test_saved_llm_config_test_200_non_json(monkeypatch):
+    user_id, config_id, fake_users = _make_llm_config_user()
+    monkeypatch.setattr(user_router, "users_collection", fake_users)
+    monkeypatch.setattr(
+        user_router.requests, "post",
+        lambda *a, **kw: _FakeHttpResponse(200, "<html>login page</html>"),
+    )
+
+    client = TestClient(app)
+    client.app.dependency_overrides[get_current_active_user] = lambda: {"id": user_id, "username": "testuser"}
+    resp = client.post(f"/api/user/llm-configs/{config_id}/test")
+    client.app.dependency_overrides.pop(get_current_active_user, None)
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["success"] is False
+    assert "不是 JSON" in body["message"]
+
+
+@pytest.mark.unit
+def test_saved_llm_config_test_timeout(monkeypatch):
+    user_id, config_id, fake_users = _make_llm_config_user()
+    monkeypatch.setattr(user_router, "users_collection", fake_users)
+
+    def fake_post(*a, **kw):
+        raise user_router.requests.exceptions.Timeout("read timed out")
+
+    monkeypatch.setattr(user_router.requests, "post", fake_post)
+
+    client = TestClient(app)
+    client.app.dependency_overrides[get_current_active_user] = lambda: {"id": user_id, "username": "testuser"}
+    resp = client.post(f"/api/user/llm-configs/{config_id}/test")
+    client.app.dependency_overrides.pop(get_current_active_user, None)
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["success"] is False
+    assert "超时" in body["message"]
+
+
+@pytest.mark.unit
+def test_saved_llm_config_test_redacts_api_key(monkeypatch):
+    user_id, config_id, fake_users = _make_llm_config_user(api_key="sk-secret-xyz")
+    monkeypatch.setattr(user_router, "users_collection", fake_users)
+    monkeypatch.setattr(
+        user_router.requests, "post",
+        lambda *a, **kw: _FakeHttpResponse(401, '{"error":{"message":"bad key sk-secret-xyz"}}'),
+    )
+
+    client = TestClient(app)
+    client.app.dependency_overrides[get_current_active_user] = lambda: {"id": user_id, "username": "testuser"}
+    resp = client.post(f"/api/user/llm-configs/{config_id}/test")
+    client.app.dependency_overrides.pop(get_current_active_user, None)
+
+    assert resp.status_code == 200
+    assert "sk-secret-xyz" not in resp.text
