@@ -828,6 +828,92 @@ def test_list_model_shadow_runs_handles_missing_collection(monkeypatch):
     assert response["data"] == []
 
 
+def test_list_periodic_model_tasks_combines_profiles_and_schedules(monkeypatch):
+    profiles = _Collection()
+    profiles.docs = [
+        {
+            "profile_id": "csi1000-wf-raw5-defensive-20d",
+            "model_id": "wf-csi1000-raw5-defensive-20d",
+            "index_code": "csi1000",
+            "enabled": True,
+            "params": {"train_mode": "walk_forward_expanding"},
+        },
+        {
+            "profile_id": "csi1000-live-raw5",
+            "model_id": "research-csi1000-clean-raw5",
+            "index_code": "csi1000",
+            "enabled": True,
+            "params": {"use_saved_artifact": True, "artifact_uri": "/tmp/model.joblib"},
+        },
+        {
+            "profile_id": "hs300-20d-ridge",
+            "model_id": "promo-hs300-b7618410",
+            "index_code": "hs300",
+            "enabled": False,
+            "params": {"model_kind": "ridge"},
+        },
+    ]
+    runs = _Collection()
+    runs.docs = [
+        {"job_id": "r1", "profile_id": "csi1000-wf-raw5-defensive-20d", "status": "completed",
+         "created_at": "2026-12-18T14:19:00", "trade_date": "20261218"},
+        {"job_id": "r2", "profile_id": "csi1000-wf-raw5-defensive-20d", "status": "running",
+         "created_at": "2026-12-19T10:40:00", "trade_date": "20261219"},
+    ]
+    schedules = _Collection()
+    schedules.docs = [
+        {"schedule_id": "csi1000-clean-raw5-quarterly", "family_id": "csi1000-clean-raw5",
+         "cadence": "quarterly", "enabled": True, "next_run_date": "20270104",
+         "last_run_date": "20261001", "last_job_id": "j1", "last_model_id": "csi1000-clean-raw5-2026Q4"},
+        {"schedule_id": "csi1000-clean-raw5-monthly", "family_id": "csi1000-clean-raw5",
+         "cadence": "monthly", "enabled": False, "next_run_date": "20261201"},
+    ]
+    jobs = _Collection()
+    jobs.docs = [{"job_id": "j1", "status": "completed", "created_at": "2026-10-01T09:00:00"}]
+    monkeypatch.setattr(
+        model_training,
+        "get_ml_db_collections",
+        lambda: {
+            "model_shadow_profiles": profiles,
+            "model_shadow_jobs": runs,
+            "model_retrain_schedules": schedules,
+            "model_training_jobs": jobs,
+        },
+    )
+
+    response = model_training.list_periodic_model_tasks(current_user={"id": "u1"})
+    data = response["data"]
+    by_profile = {row["profile_id"]: row for row in data["shadow_profiles"]}
+    wf = by_profile["csi1000-wf-raw5-defensive-20d"]
+    assert wf["enabled"] is True
+    assert wf["execution_mode"] == "walk_forward_refit"
+    assert wf["run_slots"] == ["early", "full"]
+    assert wf["last_run"]["job_id"] == "r2"
+    assert wf["last_run"]["status"] == "running"
+
+    live = by_profile["csi1000-live-raw5"]
+    assert live["execution_mode"] == "artifact_inference"
+    assert live["run_slots"] == ["early", "full"]
+
+    hs300 = by_profile["hs300-20d-ridge"]
+    assert hs300["enabled"] is False
+    assert hs300["execution_mode"] == "full_sample_refit"
+    assert hs300["run_slots"] == ["full"]
+    assert hs300["last_run"] is None
+
+    schedules_by_id = {row["schedule_id"]: row for row in data["retrain_schedules"]}
+    quarterly = schedules_by_id["csi1000-clean-raw5-quarterly"]
+    assert quarterly["enabled"] is True
+    assert quarterly["last_job_status"] == "completed"
+    assert schedules_by_id["csi1000-clean-raw5-monthly"]["enabled"] is False
+
+
+def test_list_periodic_model_tasks_handles_missing_collections(monkeypatch):
+    monkeypatch.setattr(model_training, "get_ml_db_collections", lambda: {})
+    response = model_training.list_periodic_model_tasks(current_user={"id": "u1"})
+    assert response["data"] == {"shadow_profiles": [], "retrain_schedules": []}
+
+
 def test_retrain_rejects_synthetic_source_without_panel(monkeypatch):
     source = _retrain_source()
     source["params"]["data_source"] = "synthetic"

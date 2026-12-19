@@ -453,6 +453,152 @@ def list_model_shadow_runs(
     return {"data": rows}
 
 
+@router.get("/periodic-tasks")
+def list_periodic_model_tasks(
+    current_user: dict = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Read-only periodic training definitions for the Model Factory page.
+
+    Phase 1 exposes the two sources of periodic work side by side:
+    ``model_shadow_profiles`` (daily shadow batch profiles, controlled by
+    ``enabled``) and ``model_retrain_schedules`` (monthly/quarterly retrain
+    schedules). Latest shadow run info is attached per profile so the page can
+    show what last executed without turning this into a run log endpoint.
+    """
+    _ = current_user
+    collections = get_ml_db_collections()
+    profiles_coll = collections.get("model_shadow_profiles")
+    shadow_jobs = collections.get("model_shadow_jobs")
+    schedules_coll = collections.get("model_retrain_schedules")
+    training_jobs = collections.get("model_training_jobs")
+
+    shadow_profiles: List[Dict[str, Any]] = []
+    if profiles_coll is not None:
+        for doc in profiles_coll.find({}, {"_id": 0}):
+            params = dict(doc.get("params") or {})
+            model_id = str(doc.get("model_id") or params.get("model_id") or "")
+            profile_id = str(doc.get("profile_id") or params.get("profile_id") or model_id)
+            train_mode = str(
+                params.get("train_mode")
+                or params.get("deploy_mode")
+                or doc.get("train_mode")
+                or "full_sample"
+            ).lower()
+            if train_mode in {"walk_forward", "walk_forward_expanding"}:
+                execution_mode = "walk_forward_refit"
+            elif params.get("use_saved_artifact") and params.get("artifact_uri"):
+                execution_mode = "artifact_inference"
+            else:
+                execution_mode = "full_sample_refit"
+            labels = {
+                profile_id,
+                model_id,
+                str(params.get("profile_id") or ""),
+                str(params.get("model_id") or ""),
+            }
+            run_slots = (
+                ["early", "full"]
+                if labels & {"research-csi1000-clean-raw5", "wf-csi1000-raw5-defensive-20d"}
+                else ["full"]
+            )
+            last_run = None
+            if shadow_jobs is not None:
+                query = (
+                    {"profile_id": profile_id}
+                    if doc.get("profile_id") or params.get("profile_id")
+                    else {"model_id": model_id}
+                )
+                rows = list(
+                    shadow_jobs.find(query, {"_id": 0})
+                    .sort("created_at", DESCENDING)
+                    .limit(1)
+                )
+                if rows:
+                    row = rows[0]
+                    last_run = {
+                        key: row.get(key)
+                        for key in (
+                            "job_id",
+                            "status",
+                            "execution_mode",
+                            "model_id",
+                            "profile_id",
+                            "trade_date",
+                            "trigger",
+                            "worker_id",
+                            "created_at",
+                            "started_at",
+                            "completed_at",
+                            "updated_at",
+                            "error_message",
+                        )
+                        if key in row
+                    }
+            shadow_profiles.append(
+                {
+                    "profile_id": profile_id,
+                    "model_id": model_id,
+                    "index_code": doc.get("index_code") or params.get("index_code"),
+                    "enabled": doc.get("enabled") is not False,
+                    "execution_mode": execution_mode,
+                    "train_mode": train_mode,
+                    "run_slots": run_slots,
+                    "source_job_id": doc.get("source_job_id") or params.get("source_job_id"),
+                    "created_at": doc.get("created_at"),
+                    "updated_at": doc.get("updated_at"),
+                    "last_run": last_run,
+                }
+            )
+
+    retrain_schedules: List[Dict[str, Any]] = []
+    if schedules_coll is not None:
+        rows = sorted(
+            list(schedules_coll.find({}, {"_id": 0})),
+            key=lambda row: str(row.get("schedule_id") or ""),
+        )
+        for row in rows:
+            item = {
+                key: row.get(key)
+                for key in (
+                    "schedule_id",
+                    "family_id",
+                    "model_id_prefix",
+                    "source_job_id",
+                    "cadence",
+                    "next_run_date",
+                    "last_run_date",
+                    "last_model_id",
+                    "last_job_id",
+                    "last_skipped",
+                    "last_error",
+                    "created_at",
+                    "updated_at",
+                )
+                if key in row
+            }
+            item["enabled"] = row.get("enabled") is not False
+            last_job_id = row.get("last_job_id")
+            if last_job_id and training_jobs is not None:
+                job = training_jobs.find_one(
+                    {"job_id": str(last_job_id)},
+                    {"_id": 0, "status": 1, "created_at": 1, "completed_at": 1, "error_message": 1},
+                )
+                if job:
+                    item["last_job_status"] = job.get("status")
+                    item["last_job_created_at"] = job.get("created_at")
+                    item["last_job_completed_at"] = job.get("completed_at")
+                    if job.get("error_message"):
+                        item["last_job_error"] = job.get("error_message")
+            retrain_schedules.append(item)
+
+    return {
+        "data": {
+            "shadow_profiles": shadow_profiles,
+            "retrain_schedules": retrain_schedules,
+        }
+    }
+
+
 @router.get("/jobs/{job_id}")
 def get_model_training_job(job_id: str, current_user: dict = Depends(get_current_user)) -> Dict[str, Any]:
     collections = get_ml_db_collections()
