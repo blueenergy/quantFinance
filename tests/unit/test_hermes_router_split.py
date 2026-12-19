@@ -20,6 +20,11 @@ def test_read_mode_mounts_only_read_routes():
     assert "/api/hermes-tools/market/summary" in paths
     assert "/api/hermes-tools/portfolio-research/options" in paths
     assert "/api/hermes-tools/portfolio-research/status/{job_id}" in paths
+    assert "/api/hermes-tools/model-training/options" in paths
+    assert "/api/hermes-tools/model-training/jobs" in paths
+    assert "/api/hermes-tools/model-training/jobs/{job_id}/result" in paths
+    assert "/api/hermes-tools/model-training/snapshots" in paths
+    assert "/api/hermes-tools/model-registry/models/{model_id}" in paths
     assert "/api/hermes-tools/analysis/deep" not in paths
     assert "/api/hermes-tools/user/llm-config" not in paths
 
@@ -36,6 +41,7 @@ def test_research_mode_mounts_only_research_routes():
     assert "/api/hermes-tools/portfolio-research/prepare" in paths
     assert "/api/hermes-tools/portfolio-research/submit" in paths
     assert "/api/hermes-tools/portfolio-research/options" not in paths
+    assert "/api/hermes-tools/model-training/options" not in paths
     assert "/api/hermes-tools/market/summary" not in paths
     assert "/api/hermes-tools/analysis/deep" not in paths
 

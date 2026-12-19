@@ -46,6 +46,13 @@ internal_router 只挂主 API（llm-config / dsh-quota / dsh-audit）。
   GET  /hermes-tools/portfolio-research/jobs            — 列出组合研究任务，定位 job_id
   GET  /hermes-tools/portfolio-research/result/{job_id} — 结果 + 按轴归因（稳定性 + 配对比较）
 
+  — 模型工厂只读诊断端点（需 X-User-Token）—
+  GET  /hermes-tools/model-training/options              — 选项/门禁阈值/特征集/周额度
+  GET  /hermes-tools/model-training/jobs                 — 当前用户训练任务列表
+  GET  /hermes-tools/model-training/jobs/{job_id}/result — 参数/每折结果/晋升上下文/注册表
+  GET  /hermes-tools/model-training/snapshots            — 已登记数据快照列表
+  GET  /hermes-tools/model-registry/models/{model_id}    — 当前用户关联的注册表条目
+
   — 个人化端点（需先 user_login 获取 token 并设置 X-User-Token header）—
   POST /hermes-tools/user/login            — 用户登录，返回 JWT token
   GET  /hermes-tools/user/profile          — 当前用户账户信息
@@ -70,7 +77,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from auth import get_user, get_user_from_header_token, require_hermes_quant_internal_key
-from db import data_db, db, get_analyzer_db, get_data_db, get_db_collections, get_trading_db_collections
+from db import data_db, db, get_analyzer_db, get_data_db, get_db_collections, get_ml_db_collections, get_trading_db_collections
 from models.analysis_task import AnalysisMode
 from routers.market import (
     fetch_market_analysis_result,
@@ -95,6 +102,13 @@ from services.portfolio_research_tools import (
     portfolio_research_status as get_portfolio_research_status,
     prepare_portfolio_research as prepare_portfolio_research_action,
     submit_portfolio_research as submit_portfolio_research_action,
+)
+from services.model_training_tools import (
+    build_options_payload as build_model_training_options_payload,
+    get_registry_entry as get_model_registry_entry_payload,
+    get_training_result as get_model_training_result_payload,
+    list_dataset_snapshots_payload as list_model_training_snapshots_payload,
+    list_training_jobs as list_model_training_jobs_payload,
 )
 from services.score_dates import pinned_index_score_date
 from services.institutional_holdings import build_institutional_holdings_summary
@@ -6242,6 +6256,131 @@ async def submit_portfolio_research_endpoint(
     user = _require_mcp_user_token(x_user_token)
     return submit_portfolio_research_action(
         user, payload.prepare_id, payload.confirmed
+    )
+
+
+# ---------------------------------------------------------------------------
+# 模型工厂只读工具（DSH 诊断用；用户级 X-User-Token，绝不创建任务）
+# ---------------------------------------------------------------------------
+
+
+@read_router.get(
+    "/model-training/options",
+    operation_id="model_training_options",
+    tags=[MCP_READ_TAG],
+)
+async def hermes_model_training_options(
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """返回模型工厂诊断所需选项：可用池/模型类型/数据源/默认窗口/晋升门禁/特征集/周额度。
+
+    何时用：诊断训练任务前先读一次，确认字段取值、门禁阈值与本周剩余额度。
+    只读；不会创建训练任务，也不消耗额度。
+    """
+    user = _require_mcp_user_token(x_user_token)
+    return build_model_training_options_payload(user)
+
+
+@read_router.get(
+    "/model-training/jobs",
+    operation_id="model_training_jobs",
+    tags=[MCP_READ_TAG],
+)
+async def hermes_model_training_jobs(
+    status: Optional[str] = Query(None, description="按状态过滤：pending / running / completed / failed"),
+    index_code: Optional[str] = Query(None, description="按指数池过滤：hs300 / a500 / csi1000 / csi2000"),
+    limit: int = Query(20, ge=1, le=100, description="返回条数"),
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """列出当前用户的模型训练任务（按创建时间倒序），用于定位要诊断的 job_id。
+
+    返回含 params 摘要与单池晋升摘要（passed / reason / model_mean_ic / baseline_mean_ic）。
+    """
+    user = _require_mcp_user_token(x_user_token)
+    collections = get_ml_db_collections()
+    return list_model_training_jobs_payload(
+        collections,
+        str(user.get("id") or ""),
+        status=status,
+        index_code=index_code,
+        limit=limit,
+    )
+
+
+@read_router.get(
+    "/model-training/jobs/{job_id}/result",
+    operation_id="model_training_result",
+    tags=[MCP_READ_TAG],
+)
+async def hermes_model_training_result(
+    job_id: str,
+    include_folds: bool = Query(True, description="是否包含每折 walk-forward 明细；false 只返回折数"),
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """读取单个模型训练任务的参数、结果、晋升上下文与关联模型注册表。
+
+    返回：
+      - job：任务文档（status、params、result_id、error_message）
+      - result：每折 baseline/model 指标（mean_ic / ic_ir / n_days / avg_turnover / slippage_cost）、
+        promotion、permutation_p、baseline_ic；未完成或失败时可能为 null
+      - promotion_context.single_pool / group：单池门禁与同配方跨池晋升（≥2 池）
+      - registry：若 params.model_id 已注册，返回生命周期状态、验证与健康摘要
+    只能读当前用户自己的任务。
+    """
+    user = _require_mcp_user_token(x_user_token)
+    collections = get_ml_db_collections()
+    return get_model_training_result_payload(
+        collections,
+        str(user.get("id") or ""),
+        job_id,
+        include_folds=include_folds,
+    )
+
+
+@read_router.get(
+    "/model-training/snapshots",
+    operation_id="model_training_snapshots",
+    tags=[MCP_READ_TAG],
+)
+async def hermes_model_training_snapshots(
+    index_code: Optional[str] = Query(None, description="按指数池过滤"),
+    limit: int = Query(50, ge=1, le=200, description="返回条数"),
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """列出已登记的数据快照（dataset_manifests），用于建议换快照或确认日期覆盖范围。"""
+    _require_mcp_user_token(x_user_token)
+    collections = get_ml_db_collections()
+    return list_model_training_snapshots_payload(
+        collections,
+        index_code=index_code,
+        limit=limit,
+    )
+
+
+@read_router.get(
+    "/model-registry/models/{model_id}",
+    operation_id="model_registry_entry",
+    tags=[MCP_READ_TAG],
+)
+async def hermes_model_registry_entry(
+    model_id: str,
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """读取当前用户训练任务关联的模型注册表条目（生命周期状态、验证证据、健康度）。
+
+    只返回出现在当前用户训练任务 params.model_id 中的模型；其它 model_id 返回 404。
+    """
+    user = _require_mcp_user_token(x_user_token)
+    collections = get_ml_db_collections()
+    return get_model_registry_entry_payload(
+        collections,
+        str(user.get("id") or ""),
+        model_id,
     )
 
 

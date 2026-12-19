@@ -22,6 +22,10 @@ from services.model_training_promotion import (
     find_recipe_sibling_jobs,
     recipe_fingerprint,
 )
+from services.model_training_tools import (
+    normalize_feature_names,
+    normalize_model_params,
+)
 
 router = APIRouter(prefix="/model-training", tags=["model-training"])
 logger = logging.getLogger(__name__)
@@ -49,6 +53,35 @@ class CreateModelTrainingJobRequest(BaseModel):
         description="Optional registry model_id; the training worker creates a research-state model entry.",
     )
     family_id: Optional[str] = Field(default=None, max_length=200)
+    feature_names: Optional[List[str]] = Field(
+        default=None,
+        description="Optional ordered feature list; omit to let the worker use the default registry.",
+    )
+    model_params: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Optional model hyper-parameters; keys are validated per model_kind.",
+    )
+    label_col: Optional[Literal["label_fwd_20d"]] = Field(
+        default=None,
+        description="Optional label column; protocol currently locks label_fwd_20d.",
+    )
+
+    @field_validator("feature_names")
+    @classmethod
+    def _validate_feature_names(cls, value: Optional[List[str]]) -> Optional[List[str]]:
+        try:
+            return normalize_feature_names(value)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from exc
+
+    @field_validator("model_params")
+    @classmethod
+    def _validate_model_params(cls, value: Optional[Dict[str, Any]], info) -> Optional[Dict[str, Any]]:
+        kind = str(info.data.get("model_kind") or "ridge")
+        try:
+            return normalize_model_params(kind, value)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from exc
 
 
 class RetrainModelTrainingJobRequest(BaseModel):
@@ -107,7 +140,9 @@ def create_model_training_job(
         "name": body.name,
         "status": "pending",
         "created_at": now,
-        "params": body.model_dump(),
+        # Omit unset optional fields: worker code reads ``params.get(k, default)``
+        # and an explicit ``label_col: None`` would become the literal "None".
+        "params": body.model_dump(exclude_none=True),
     }
     collections["model_training_jobs"].insert_one(doc)
     consume_module_quota(current_user, "model-training")

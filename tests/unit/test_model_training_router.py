@@ -2,6 +2,7 @@ import asyncio
 
 import pytest
 from fastapi import HTTPException
+from pydantic import ValidationError
 
 from routers import model_training
 
@@ -845,3 +846,51 @@ def test_retrain_rejects_synthetic_source_without_panel(monkeypatch):
             current_user={"id": "u1"},
         )
     assert exc_info.value.status_code == 422
+
+
+def test_create_job_accepts_optional_recipe_fields(monkeypatch):
+    jobs = _Collection()
+    monkeypatch.setattr(
+        model_training,
+        "get_ml_db_collections",
+        lambda: {"model_training_jobs": jobs, "model_training_results": _Collection()},
+    )
+    body = model_training.CreateModelTrainingJobRequest(
+        name="recipe",
+        index_code="csi1000",
+        model_kind="ridge",
+        feature_names=["momentum_20d", "momentum_60d"],
+        model_params={"alpha": 2},
+        label_col="label_fwd_20d",
+    )
+    model_training.create_model_training_job(body, current_user={"id": "u1"})
+    params = jobs.docs[0]["params"]
+    assert params["feature_names"] == ["momentum_20d", "momentum_60d"]
+    assert params["model_params"] == {"alpha": 2.0}
+    assert params["label_col"] == "label_fwd_20d"
+
+
+def test_create_job_omits_unset_optional_params(monkeypatch):
+    jobs = _Collection()
+    monkeypatch.setattr(
+        model_training,
+        "get_ml_db_collections",
+        lambda: {"model_training_jobs": jobs, "model_training_results": _Collection()},
+    )
+    body = model_training.CreateModelTrainingJobRequest(name="plain", index_code="csi1000")
+    model_training.create_model_training_job(body, current_user={"id": "u1"})
+    params = jobs.docs[0]["params"]
+    assert "label_col" not in params
+    assert "feature_names" not in params
+    assert "model_params" not in params
+
+
+def test_create_job_rejects_invalid_recipe_fields():
+    with pytest.raises(ValidationError):
+        model_training.CreateModelTrainingJobRequest(feature_names=["bad-name"])
+    with pytest.raises(ValidationError):
+        model_training.CreateModelTrainingJobRequest(model_kind="ridge", model_params={"num_leaves": 15})
+    with pytest.raises(ValidationError):
+        model_training.CreateModelTrainingJobRequest(model_kind="lightgbm", model_params={"learning_rate": 2})
+    with pytest.raises(ValidationError):
+        model_training.CreateModelTrainingJobRequest(label_col="not_a_label")
