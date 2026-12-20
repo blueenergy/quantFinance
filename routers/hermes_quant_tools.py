@@ -103,6 +103,30 @@ from services.portfolio_research_tools import (
     prepare_portfolio_research as prepare_portfolio_research_action,
     submit_portfolio_research as submit_portfolio_research_action,
 )
+from services.factor_incremental_tools import (
+    FactorIncrementalPlan,
+    SubmitFactorIncrementalRequest,
+    factor_incremental_jobs as list_factor_incremental_jobs_payload,
+    factor_incremental_options as get_factor_incremental_options_payload,
+    factor_incremental_result as get_factor_incremental_result_payload,
+    factor_incremental_status as get_factor_incremental_status_payload,
+    prepare_factor_incremental as prepare_factor_incremental_action,
+    submit_factor_incremental as submit_factor_incremental_action,
+)
+from services.factor_research_tools import (
+    CreateFactorBacktestJobRequest,
+    SubmitFactorBacktestRequest,
+    factor_backtest_jobs as list_factor_backtest_jobs_payload,
+    factor_backtest_result as get_factor_backtest_result_payload,
+    factor_backtest_status as get_factor_backtest_status_payload,
+    factor_catalog as get_factor_catalog_payload,
+    factor_registry_detail as get_factor_registry_detail_payload,
+    factor_registry_list as list_factor_registry_payload,
+    factor_registry_summary as get_factor_registry_summary_payload,
+    factor_research_options as get_factor_research_options_payload,
+    prepare_factor_backtest as prepare_factor_backtest_action,
+    submit_factor_backtest as submit_factor_backtest_action,
+)
 from services.model_training_actions import (
     ModelTrainingPlan,
     prepare_model_training_job as prepare_model_training_job_action,
@@ -6467,6 +6491,336 @@ async def submit_model_shadow_profile_endpoint(
     """
     user = _require_mcp_user_token(x_user_token)
     return submit_model_shadow_profile_action(
+        user, payload.prepare_id, payload.confirmed
+    )
+
+
+# ---------------------------------------------------------------------------
+# 因子研究工具（目录 / 注册表只读 + 单因子健康检查两段式提交）
+# ---------------------------------------------------------------------------
+
+
+@read_router.get(
+    "/factor-research/options",
+    operation_id="factor_research_options",
+    tags=[MCP_READ_TAG],
+)
+async def hermes_factor_research_options(
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """返回因子研究选项：股票池、factor_sets、默认参数、限制与本周额度。
+
+    何时用：第一次做因子健康检查或不确定 factor_set/factor 名称/额度时。
+    只读；不会创建任务，也不消耗额度。
+    """
+    user = _require_mcp_user_token(x_user_token)
+    return get_factor_research_options_payload(user)
+
+
+@read_router.get(
+    "/factor-research/catalog",
+    operation_id="factor_catalog",
+    tags=[MCP_READ_TAG],
+)
+async def hermes_factor_catalog(
+    factor_set: Optional[str] = Query(None, description="alpha8 / alpha158 / alpha101；不传返回全部"),
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """读取 factor_catalog：因子表达式、家族、窗口与说明。
+
+    何时用：选因子、核对因子名，或准备单因子回测前确认可用因子。
+    """
+    user = _require_mcp_user_token(x_user_token)
+    return get_factor_catalog_payload(user, factor_set)
+
+
+@read_router.get(
+    "/factor-research/registry/summary",
+    operation_id="factor_registry_summary",
+    tags=[MCP_READ_TAG],
+)
+async def hermes_factor_registry_summary(
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """因子注册表概览：总数、状态分布、来源、已测试数量。"""
+    user = _require_mcp_user_token(x_user_token)
+    return get_factor_registry_summary_payload(user)
+
+
+@read_router.get(
+    "/factor-research/registry/factors",
+    operation_id="factor_registry_list",
+    tags=[MCP_READ_TAG],
+)
+async def hermes_factor_registry_list(
+    status: Optional[str] = Query(None, description="状态过滤，可逗号分隔"),
+    source: Optional[str] = Query(None, description="来源过滤"),
+    family: Optional[str] = Query(None, description="因子家族过滤"),
+    q: Optional[str] = Query(None, description="按因子 id / name 模糊搜索"),
+    tested: Optional[bool] = Query(None, description="true 只看已有测试证据；false 只看未测试"),
+    limit: int = Query(200, ge=1, le=500),
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """筛选因子注册表，返回每个因子的状态、覆盖率、测试次数与最新结论。"""
+    user = _require_mcp_user_token(x_user_token)
+    return list_factor_registry_payload(
+        user,
+        status=status,
+        source=source,
+        family=family,
+        q=q,
+        tested=tested,
+        limit=limit,
+    )
+
+
+@read_router.get(
+    "/factor-research/registry/factors/{factor_id}",
+    operation_id="factor_registry_detail",
+    tags=[MCP_READ_TAG],
+)
+async def hermes_factor_registry_detail(
+    factor_id: str,
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """单个因子的定义、测试证据账本（含关联 job）与引用模型。"""
+    user = _require_mcp_user_token(x_user_token)
+    return get_factor_registry_detail_payload(user, factor_id)
+
+
+@read_router.get(
+    "/factor-backtest/jobs",
+    operation_id="factor_backtest_jobs",
+    tags=[MCP_READ_TAG],
+)
+async def hermes_factor_backtest_jobs(
+    status: Optional[str] = Query(None, description="pending / running / completed / failed"),
+    factor_set: Optional[str] = Query(None, description="alpha8 / alpha158 / alpha101"),
+    index_code: Optional[str] = Query(None, description="hs300 / a500 / csi1000 / csi2000"),
+    limit: int = Query(50, ge=1, le=200),
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """列出当前用户的因子回测任务（按创建时间倒序）。"""
+    user = _require_mcp_user_token(x_user_token)
+    return list_factor_backtest_jobs_payload(
+        user,
+        status=status,
+        factor_set=factor_set,
+        index_code=index_code,
+        limit=limit,
+    )
+
+
+@read_router.get(
+    "/factor-backtest/jobs/{job_id}",
+    operation_id="factor_backtest_status",
+    tags=[MCP_READ_TAG],
+)
+async def hermes_factor_backtest_status(
+    job_id: str,
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """查询单个因子回测任务的排队/运行进度与结果摘要。"""
+    user = _require_mcp_user_token(x_user_token)
+    return get_factor_backtest_status_payload(user, job_id)
+
+
+@read_router.get(
+    "/factor-backtest/jobs/{job_id}/result",
+    operation_id="factor_backtest_result",
+    tags=[MCP_READ_TAG],
+)
+async def hermes_factor_backtest_result(
+    job_id: str,
+    factors: Optional[str] = Query(
+        None, description="逗号分隔因子名；不传返回本次全部因子"
+    ),
+    compact: bool = Query(
+        True, description="true 返回紧凑 factor_health；false 返回完整 report"
+    ),
+    include_full_report: bool = Query(
+        False, description="true 时返回 worker 原始 report（较大）"
+    ),
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """读取因子回测结果：默认 compact 的 RankIC/ICIR/t/MDE80/分层收益/排序。
+
+    何时用：factor_backtest_status 显示完成后读取。先看 factor_health 与
+    screen.ranked；需要逐年 IC 或原始结构时再传 include_full_report=true。
+    """
+    user = _require_mcp_user_token(x_user_token)
+    return get_factor_backtest_result_payload(
+        user,
+        job_id,
+        factors=factors,
+        compact=compact,
+        include_full_report=include_full_report,
+    )
+
+
+@research_router.post(
+    "/factor-backtest/prepare",
+    operation_id="prepare_factor_backtest",
+    tags=[MCP_RESEARCH_TAG],
+)
+async def prepare_factor_backtest_endpoint(
+    plan: CreateFactorBacktestJobRequest,
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """校验因子健康检查计划并返回 prepare_id；不创建任务、不扣额度。
+
+    两段式确认第一段：把 spec、selected_factors/factor_count、warnings、
+    quota 展示给用户，等用户明确确认后才调用 submit_factor_backtest。
+    """
+    user = _require_mcp_user_token(x_user_token)
+    return prepare_factor_backtest_action(user, plan)
+
+
+@research_router.post(
+    "/factor-backtest/submit",
+    operation_id="submit_factor_backtest",
+    tags=[MCP_RESEARCH_TAG],
+)
+async def submit_factor_backtest_endpoint(
+    payload: SubmitFactorBacktestRequest,
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """消费 prepare_id 并创建因子回测任务；单次使用、绑定当前用户。
+
+    不要在没有用户明确确认时调用；服务端也会拒绝 confirmed != true。
+    """
+    user = _require_mcp_user_token(x_user_token)
+    return submit_factor_backtest_action(
+        user, payload.prepare_id, payload.confirmed
+    )
+
+
+# ---------------------------------------------------------------------------
+# 因子增量 A/B（配对 walk-forward；两段式提交）
+# ---------------------------------------------------------------------------
+
+
+@read_router.get(
+    "/factor-incremental/options",
+    operation_id="factor_incremental_options",
+    tags=[MCP_READ_TAG],
+)
+async def hermes_factor_incremental_options(
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """返回因子增量 A/B 选项：可用 raw 特征、默认 baseline、限制与本周额度。
+
+    何时用：用户问「某个因子加进模型有没有增量」但还没确定 baseline/候选特征时。
+    只读；不会创建任务，也不消耗额度。
+    """
+    user = _require_mcp_user_token(x_user_token)
+    return get_factor_incremental_options_payload(user)
+
+
+@read_router.get(
+    "/factor-incremental/jobs",
+    operation_id="factor_incremental_jobs",
+    tags=[MCP_READ_TAG],
+)
+async def hermes_factor_incremental_jobs(
+    status: Optional[str] = Query(None, description="pending / running / completed / failed"),
+    index_code: Optional[str] = Query(None, description="hs300 / a500 / csi1000 / csi2000"),
+    limit: int = Query(20, ge=1, le=100),
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """列出当前用户的因子增量 A/B 任务（按创建时间倒序）。"""
+    user = _require_mcp_user_token(x_user_token)
+    return list_factor_incremental_jobs_payload(
+        user, status=status, index_code=index_code, limit=limit
+    )
+
+
+@read_router.get(
+    "/factor-incremental/jobs/{job_id}",
+    operation_id="factor_incremental_status",
+    tags=[MCP_READ_TAG],
+)
+async def hermes_factor_incremental_status(
+    job_id: str,
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """查询单个因子增量 A/B 任务的排队/运行进度与结果摘要。"""
+    user = _require_mcp_user_token(x_user_token)
+    return get_factor_incremental_status_payload(user, job_id)
+
+
+@read_router.get(
+    "/factor-incremental/jobs/{job_id}/result",
+    operation_id="factor_incremental_result",
+    tags=[MCP_READ_TAG],
+)
+async def hermes_factor_incremental_result(
+    job_id: str,
+    include_per_fold: bool = Query(
+        False, description="是否返回逐折明细；默认只返回 aggregate / verdicts"
+    ),
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """读取因子增量 A/B 结果：配对 ΔIC / t / MDE80 / top-K 超额 / verdict。
+
+    何时用：factor_incremental_status 显示完成后读取。先看 verdicts 与
+    aggregate；需要逐折核对时传 include_per_fold=true。
+    """
+    user = _require_mcp_user_token(x_user_token)
+    return get_factor_incremental_result_payload(
+        user, job_id, include_per_fold=include_per_fold
+    )
+
+
+@research_router.post(
+    "/factor-incremental/prepare",
+    operation_id="prepare_factor_incremental",
+    tags=[MCP_RESEARCH_TAG],
+)
+async def prepare_factor_incremental_endpoint(
+    plan: FactorIncrementalPlan,
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """校验因子增量 A/B 计划并返回 prepare_id；不创建任务、不扣额度。
+
+    两段式确认第一段：把 spec、estimated_folds、warnings、quota 展示给用户，
+    等用户明确确认后才调用 submit_factor_incremental。
+    """
+    user = _require_mcp_user_token(x_user_token)
+    return prepare_factor_incremental_action(user, plan)
+
+
+@research_router.post(
+    "/factor-incremental/submit",
+    operation_id="submit_factor_incremental",
+    tags=[MCP_RESEARCH_TAG],
+)
+async def submit_factor_incremental_endpoint(
+    payload: SubmitFactorIncrementalRequest,
+    x_user_token: str = Header(..., alias="X-User-Token"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """消费 prepare_id 并创建因子增量 A/B 任务；单次使用、绑定当前用户。
+
+    不要在没有用户明确确认时调用；服务端也会拒绝 confirmed != true。
+    """
+    user = _require_mcp_user_token(x_user_token)
+    return submit_factor_incremental_action(
         user, payload.prepare_id, payload.confirmed
     )
 

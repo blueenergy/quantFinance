@@ -395,6 +395,8 @@ def get_ml_db_collections() -> Dict[str, Collection]:
         "model_shadow_profiles": ml_db["model_shadow_profiles"],
         "model_retrain_schedules": ml_db["model_retrain_schedules"],
         "model_training_worker_status": ml_db["model_training_worker_status"],
+        "factor_incremental_jobs": ml_db["factor_incremental_jobs"],
+        "factor_incremental_results": ml_db["factor_incremental_results"],
     }
 
 

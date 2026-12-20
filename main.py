@@ -221,6 +221,10 @@ _RESEARCH_MCP_ALLOWED_PATHS = {
     "/api/hermes-tools/model-training/submit",
     "/api/hermes-tools/model-shadow/prepare",
     "/api/hermes-tools/model-shadow/submit",
+    "/api/hermes-tools/factor-backtest/prepare",
+    "/api/hermes-tools/factor-backtest/submit",
+    "/api/hermes-tools/factor-incremental/prepare",
+    "/api/hermes-tools/factor-incremental/submit",
 }
 
 
