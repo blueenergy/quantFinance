@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field
 from db import get_data_db, get_ml_db_collections
 from services.model_registry_lifecycle import transition_model
 from services.model_training_promotion import promotion_context_for_model_doc
+from services.model_visibility import owner_user_id, visibility_of
 from services.research_preparations import (
     compute_spec_hash,
     consume_preparation,
@@ -647,6 +648,8 @@ def _embed_profile_into_model(
     pid = str(profile_doc.get("profile_id") or "")
     entry = {
         "profile_id": pid,
+        "owner_user_id": profile_doc.get("owner_user_id"),
+        "visibility": profile_doc.get("visibility") or visibility_of(doc),
         "enabled": profile_doc.get("enabled") is not False,
         "source_job_id": profile_doc.get("source_job_id"),
         "created_at": profile_doc.get("created_at"),
@@ -682,6 +685,8 @@ def _prediction_set_summary(set_doc: Dict[str, Any]) -> Dict[str, Any]:
         "date_count": int(set_doc.get("date_count") or 0),
         "prediction_count": int(set_doc.get("prediction_count") or 0),
         "source_segments": segments,
+        "owner_user_id": set_doc.get("owner_user_id"),
+        "visibility": set_doc.get("visibility") or "public",
     }
 
 
@@ -804,6 +809,9 @@ def submit_model_shadow_profile(
         "transitions": [],
     }
 
+    model_context = _find_model(collections, model_id)
+    lineage_owner = owner_user_id(model_context)
+    lineage_visibility = visibility_of(model_context)
     sets_coll = collections["prediction_sets"]
     if plan["prediction_set"]["action"] == "create":
         sets_coll.insert_one(
@@ -814,6 +822,8 @@ def submit_model_shadow_profile(
                 "kind": "shadow",
                 "status": "active",
                 "model_state": plan["current_state"],
+                "owner_user_id": lineage_owner,
+                "visibility": lineage_visibility,
                 "window": None,
                 "first_trade_date": None,
                 "last_trade_date": None,
@@ -834,6 +844,8 @@ def submit_model_shadow_profile(
             "source_job_id": source_job_id,
             "model_id": model_id,
             "index_code": plan["index_code"],
+            "owner_user_id": lineage_owner,
+            "visibility": lineage_visibility,
             "enabled": True,
             "params": merged,
             "created_at": now,
@@ -849,6 +861,10 @@ def submit_model_shadow_profile(
         profile_doc.setdefault("profile_id", pid)
         profile_doc.setdefault("source_job_id", source_job_id)
         profile_doc.setdefault("model_id", model_id)
+        if lineage_owner:
+            profile_doc.setdefault("owner_user_id", lineage_owner)
+        if lineage_visibility and "visibility" not in profile_doc:
+            profile_doc["visibility"] = lineage_visibility
         profile_doc.setdefault("enabled", True)
         profile_doc.setdefault("created_at", now)
         profile_doc["updated_at"] = now

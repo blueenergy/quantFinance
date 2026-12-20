@@ -120,3 +120,46 @@ def test_catalog_exposes_research_and_shadow_sets_separately():
     assert sets["research"]["last_trade_date"] == "20160923"
     assert sets["shadow"]["first_trade_date"] == "20261119"
     assert sets["shadow"]["last_trade_date"] == "20261120"
+
+
+def test_catalog_hides_private_models_from_non_owners():
+    predictions = _Predictions(
+        _rows("private-model", ["20261113"]) + _rows("public-model", ["20261113"])
+    )
+    registry = _Registry(
+        [
+            {
+                "model_id": "private-model",
+                "state": "research",
+                "owner_user_id": "u1",
+                "visibility": "private",
+            },
+            {
+                "model_id": "public-model",
+                "state": "research",
+                "owner_user_id": "u9",
+                "visibility": "public",
+            },
+            {
+                # Legacy document without visibility: stays public.
+                "model_id": "legacy-model",
+                "state": "research",
+            },
+        ]
+    )
+    predictions.rows.extend(_rows("legacy-model", ["20261113"]))
+
+    owner_rows = {row["model_id"] for row in list_model_catalog(
+        predictions, registry=registry, user={"id": "u1"}
+    )}
+    assert owner_rows == {"private-model", "public-model", "legacy-model"}
+
+    other_rows = {row["model_id"] for row in list_model_catalog(
+        predictions, registry=registry, user={"id": "u2"}
+    )}
+    assert other_rows == {"public-model", "legacy-model"}
+
+    admin_rows = {row["model_id"] for row in list_model_catalog(
+        predictions, registry=registry, user={"id": "admin", "is_admin": True}
+    )}
+    assert admin_rows == {"private-model", "public-model", "legacy-model"}

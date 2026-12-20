@@ -3295,3 +3295,101 @@ def test_activate_live_preview_blocks_unsupported_research_features(monkeypatch)
         feature.startswith("entry_filter:") for feature in exc.value.detail["unsupported_features"]
     )
     assert collections["portfolio_strategy_activations"].docs == []
+
+
+@pytest.mark.unit
+def test_private_model_research_job_is_owner_only(monkeypatch):
+    collections = _collections()
+    predictions = _ml_predictions(
+        [
+            {
+                "model_id": "research-private",
+                "trade_date": "20250102",
+                "ts_code": "000001.SZ",
+                "score": 0.1,
+                "prediction_set_id": "ps-research-research-private",
+            },
+            {
+                "model_id": "research-private",
+                "trade_date": "20250131",
+                "ts_code": "000001.SZ",
+                "score": 0.2,
+                "prediction_set_id": "ps-research-research-private",
+            },
+        ],
+        sets=[
+            {
+                "_id": "ps-research-research-private",
+                "prediction_set_id": "ps-research-research-private",
+                "model_id": "research-private",
+                "kind": "research",
+                "status": "active",
+                "owner_user_id": "user-1",
+                "visibility": "private",
+                "first_trade_date": "20250102",
+                "last_trade_date": "20250131",
+            }
+        ],
+    )
+    predictions["models"] = _Collection(
+        [
+            {
+                "model_id": "research-private",
+                "state": "research",
+                "owner_user_id": "user-1",
+                "visibility": "private",
+            }
+        ]
+    )
+    monkeypatch.setattr(portfolio_research, "get_trading_db_collections", lambda: collections)
+    monkeypatch.setattr(portfolio_research, "get_ml_db_collections", lambda: predictions)
+
+    request = portfolio_research.CreateResearchJobRequest(
+        start_date="20250101",
+        end_date="20250131",
+        model_id="research-private",
+    )
+    job = portfolio_research._build_research_job_document("user-1", request)
+    assert job["params"]["prediction_set_id"] == "ps-research-research-private"
+
+    with pytest.raises(HTTPException) as exc:
+        portfolio_research._build_research_job_document("user-2", request)
+    assert exc.value.status_code == 404
+
+
+@pytest.mark.unit
+def test_private_model_without_set_is_hidden_from_non_owner(monkeypatch):
+    predictions = _ml_predictions(
+        [
+            {
+                "model_id": "research-private",
+                "trade_date": "20250102",
+                "ts_code": "000001.SZ",
+                "score": 0.1,
+            }
+        ]
+    )
+    predictions["models"] = _Collection(
+        [
+            {
+                "model_id": "research-private",
+                "state": "research",
+                "owner_user_id": "user-1",
+                "visibility": "private",
+            }
+        ]
+    )
+    monkeypatch.setattr(
+        portfolio_research, "get_ml_db_collections", lambda: predictions
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        portfolio_research._build_research_job_document(
+            "user-2",
+            portfolio_research.CreateResearchJobRequest(
+                start_date="20250101",
+                end_date="20250131",
+                model_id="research-private",
+            ),
+        )
+    assert exc.value.status_code == 404

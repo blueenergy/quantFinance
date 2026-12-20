@@ -24,6 +24,7 @@ from services.model_training_promotion import (
     promotion_context_for_job,
     promotion_context_for_model_doc,
 )
+from services.model_visibility import can_view, find_model_doc
 from services.module_registry import quota_profile
 from services.quota_manager import QuotaManager
 
@@ -512,13 +513,13 @@ def get_training_result(
     registry = None
     model_id = str(params.get("model_id") or "").strip()
     if model_id:
-        models_coll = collections.get("models")
-        if models_coll is not None:
-            reg = models_coll.find_one({"model_id": model_id})
-            if reg is None:
-                reg = models_coll.find_one({"_id": model_id})
-            if reg is not None:
-                registry = _registry_payload(reg)
+        reg = find_model_doc(collections.get("models"), model_id)
+        if reg is not None and not can_view(reg, user_id=user_id):
+            # Another user's private model: the job is visible, the registry
+            # entry is not.
+            reg = None
+        if reg is not None:
+            registry = _registry_payload(reg)
     return jsonable_encoder(
         {
             "success": True,
@@ -541,20 +542,18 @@ def get_registry_entry(
     model_id = str(model_id or "").strip()
     if not model_id:
         raise HTTPException(status_code=404, detail="model not found")
-    if not is_admin:
-        owned = collections["model_training_jobs"].find_one(
-            {"user_id": str(user_id), "params.model_id": model_id}, {"_id": 0}
-        )
-        if not owned:
-            raise HTTPException(status_code=404, detail="model not found")
-    models_coll = collections.get("models")
-    doc = None
-    if models_coll is not None:
-        doc = models_coll.find_one({"model_id": model_id})
-        if doc is None:
-            doc = models_coll.find_one({"_id": model_id})
+    doc = find_model_doc(collections.get("models"), model_id)
     if doc is None:
         raise HTTPException(status_code=404, detail="model not found")
+    if not is_admin:
+        if not can_view(doc, user_id=user_id):
+            # Keep the legacy owner-via-training-job escape hatch for
+            # documents that predate ownership backfill.
+            owned = collections["model_training_jobs"].find_one(
+                {"user_id": str(user_id), "params.model_id": model_id}, {"_id": 0}
+            )
+            if not owned:
+                raise HTTPException(status_code=404, detail="model not found")
     promotion_context = promotion_context_for_model_doc(collections, doc)
     payload = _registry_payload(doc)
     payload["effective_promotion"] = (

@@ -249,8 +249,18 @@ def test_get_registry_entry_requires_owned_job():
         ),
         models=_Coll(
             [
-                {"model_id": "model-a", "state": "research"},
-                {"model_id": "model-b", "state": "shadow"},
+                {
+                    "model_id": "model-a",
+                    "state": "research",
+                    "owner_user_id": "u1",
+                    "visibility": "private",
+                },
+                {
+                    "model_id": "model-b",
+                    "state": "shadow",
+                    "owner_user_id": "u2",
+                    "visibility": "private",
+                },
             ]
         ),
     )
@@ -261,6 +271,12 @@ def test_get_registry_entry_requires_owned_job():
     with pytest.raises(HTTPException) as exc_info:
         mod.get_registry_entry(collections, "u1", "model-b")
     assert exc_info.value.status_code == 404
+
+    # A public model is readable by everyone, regardless of ownership.
+    payload_public = mod.get_registry_entry(
+        collections, "u1", "model-a"
+    )
+    assert payload_public["model"]["model_id"] == "model-a"
 
     admin_payload = mod.get_registry_entry(
         collections, "admin1", "model-b", is_admin=True

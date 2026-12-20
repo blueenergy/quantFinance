@@ -18,13 +18,18 @@ from typing import Any, Dict, List, Literal, Optional
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from db import get_db_collections, get_trading_db_collections
+from db import get_db_collections, get_ml_db_collections, get_trading_db_collections
 from routers.portfolio_research import (
     ALLOWED_REGIME_RULES,
     ALLOWED_SCORE_COLUMNS,
     CreateResearchJobRequest,
     _build_research_job_document,
     _ensure_research_indexes,
+)
+from services.model_visibility import (
+    can_use_prediction_set,
+    can_view,
+    visibility_of,
 )
 from services.module_registry import (
     consume_module_quota,
@@ -60,15 +65,18 @@ UNIVERSE_LABELS: Dict[str, str] = {
     "a500": "中证A500",
 }
 
-# Deliberately narrower than CreateResearchJobRequest. Model scores, weighted
-# score specs and ``force`` stay out of the DSH surface in v1; they need
-# prediction-set resolution or would lower the confirmation bar.
+# Deliberately narrower than CreateResearchJobRequest. Custom weighted score
+# specs and ``force`` stay out of the DSH surface; model_id/prediction-set
+# resolution is supported since v1.1.
 class PortfolioResearchPlan(BaseModel):
     name: Optional[str] = Field(default=None, max_length=200)
     universe_index: Literal["csi1000", "csi2000", "hs300", "a500"] = "csi1000"
     start_date: str
     end_date: str
     score_column: str = "composite_growth_cycle_score"
+    model_id: Optional[str] = Field(default=None, max_length=200)
+    prediction_kind: Optional[Literal["research", "shadow"]] = None
+    prediction_set_id: Optional[str] = Field(default=None, max_length=200)
     top_n_values: List[int] = Field(default_factory=lambda: [10, 20, 50])
     max_positions: int = Field(default=20, ge=1)
     horizon: int = Field(default=20, ge=1)
@@ -100,10 +108,10 @@ class PortfolioResearchPlan(BaseModel):
     @classmethod
     def _validate_score_column(cls, value: str) -> str:
         column = str(value or "").strip()
+        if column == "model_score":
+            return column
         if column not in ALLOWED_SCORE_COLUMNS:
             raise ValueError(f"unsupported score_column: {column}")
-        if column == "model_score":
-            raise ValueError("model_score is not supported in DSH v1; use a rule score column")
         return column
 
     @field_validator("top_n_values")
@@ -167,17 +175,41 @@ class PortfolioResearchPlan(BaseModel):
             raise ValueError("start_date must be <= end_date")
         if (end - start).days > MAX_YEARS * 366:
             raise ValueError(f"date span exceeds {MAX_YEARS} years")
+        model_flow = bool(self.model_id or self.prediction_set_id)
+        if self.prediction_kind and not model_flow:
+            raise ValueError("prediction_kind requires model_id or prediction_set_id")
+        if self.model_id and "score_column" in self.model_fields_set:
+            if self.score_column != "model_score":
+                raise ValueError("model_id requires score_column='model_score'")
+        if self.prediction_set_id and self.score_column not in (
+            "model_score",
+            "composite_growth_cycle_score",
+        ) and "score_column" in self.model_fields_set:
+            raise ValueError(
+                "prediction_set_id requires score_column='model_score'"
+            )
+        if (
+            "score_column" in self.model_fields_set
+            and self.score_column == "model_score"
+            and not model_flow
+        ):
+            raise ValueError("score_column='model_score' requires model_id or prediction_set_id")
         return self
 
     def to_create_request(self) -> CreateResearchJobRequest:
         benchmark = UNIVERSE_BENCHMARKS[self.universe_index]
-        weights = ["30:70"] if self.score_column == "composite_growth_cycle_score" else []
+        model_flow = bool(self.model_id or self.prediction_set_id)
+        score_column = "model_score" if model_flow else self.score_column
+        weights = ["30:70"] if score_column == "composite_growth_cycle_score" else []
         return CreateResearchJobRequest(
             name=self.name or "DSH 组合回测",
             universe_index=self.universe_index,
             start_date=self.start_date,
             end_date=self.end_date,
-            score_column=self.score_column,
+            score_column=score_column,
+            model_id=self.model_id,
+            prediction_kind=self.prediction_kind,
+            prediction_set_id=self.prediction_set_id,
             growth_cycle_weights=weights,
             top_n_values=self.top_n_values,
             selection_mode=self.selection_mode,
@@ -198,21 +230,19 @@ class PortfolioResearchPlan(BaseModel):
 
 
 def _validate_create_request(request: CreateResearchJobRequest) -> None:
-    """Defensive v1 gate for a reconstructed stored spec."""
-    if request.model_id or request.prediction_set_id or request.prediction_kind:
-        raise HTTPException(
-            status_code=422,
-            detail="model_id/prediction_set_id 暂未开放给 DSH；v1 只支持 score_column",
-        )
+    """Defensive DSH gate for a reconstructed stored spec.
+
+    Model scores are allowed since v1.1, but custom ``score_specs`` and
+    ``force`` stay closed. Ownership/visibility is enforced by
+    ``_build_research_job_document`` with the calling user.
+    """
     if request.score_specs:
         raise HTTPException(
             status_code=422,
-            detail="score_specs 暂未开放给 DSH；v1 只支持 score_column",
+            detail="score_specs 暂未开放给 DSH；只支持 score_column 或 model_id",
         )
     if request.force:
         raise HTTPException(status_code=422, detail="force is not allowed via DSH")
-    if request.score_column == "model_score":
-        raise HTTPException(status_code=422, detail="model_score is not supported in DSH v1")
     if request.universe_index not in UNIVERSE_BENCHMARKS:
         raise HTTPException(
             status_code=422,
@@ -355,6 +385,96 @@ def _warnings(request: CreateResearchJobRequest, estimate: Dict[str, Any]) -> Li
     return warnings
 
 
+def _visible_models(user: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Models (own private + public) and their active prediction sets."""
+    try:
+        ml = get_ml_db_collections()
+    except Exception:
+        return []
+    models_coll = ml.get("models")
+    if models_coll is None:
+        return []
+    is_admin = bool(user.get("is_admin"))
+    try:
+        raw_models = list(
+            models_coll.find(
+                {},
+                {
+                    "model_id": 1,
+                    "display_name": 1,
+                    "index_code": 1,
+                    "state": 1,
+                    "accepted": 1,
+                    "owner_user_id": 1,
+                    "owner_user_ids": 1,
+                    "visibility": 1,
+                },
+            )
+        )
+    except Exception:
+        return []
+    model_docs = {
+        str(doc.get("model_id") or doc.get("_id")): doc
+        for doc in raw_models
+        if (doc.get("model_id") or doc.get("_id"))
+        and can_view(doc, user, is_admin=is_admin)
+    }
+    sets_by_model: Dict[str, List[Dict[str, Any]]] = {}
+    sets_coll = ml.get("prediction_sets")
+    if sets_coll is not None and model_docs:
+        try:
+            set_docs = list(
+                sets_coll.find(
+                    {
+                        "model_id": {"$in": sorted(model_docs)},
+                        "status": "active",
+                    }
+                )
+            )
+        except Exception:
+            set_docs = []
+        for doc in set_docs:
+            model_id = str(doc.get("model_id") or "")
+            parent = model_docs.get(model_id)
+            if not can_use_prediction_set(
+                doc, user, model_doc=parent, is_admin=is_admin
+            ):
+                continue
+            sets_by_model.setdefault(model_id, []).append(
+                {
+                    "prediction_set_id": doc.get("prediction_set_id") or doc.get("_id"),
+                    "kind": doc.get("kind"),
+                    "status": doc.get("status") or "active",
+                    "first_trade_date": doc.get("first_trade_date"),
+                    "last_trade_date": doc.get("last_trade_date"),
+                    "date_count": int(doc.get("date_count") or 0),
+                    "prediction_count": int(doc.get("prediction_count") or 0),
+                    "visibility": visibility_of(doc, parent=parent),
+                }
+            )
+    rows = []
+    for model_id, doc in sorted(model_docs.items()):
+        sets = sets_by_model.get(model_id) or []
+        sets.sort(
+            key=lambda row: (
+                str(row.get("kind") or ""),
+                str(row.get("first_trade_date") or ""),
+            )
+        )
+        rows.append(
+            {
+                "model_id": model_id,
+                "display_name": doc.get("display_name"),
+                "index_code": doc.get("index_code"),
+                "state": doc.get("state"),
+                "accepted": bool(doc.get("accepted")),
+                "visibility": visibility_of(doc),
+                "prediction_sets": sets,
+            }
+        )
+    return rows
+
+
 def build_portfolio_research_options(user: Dict[str, Any]) -> Dict[str, Any]:
     today = date.today()
     suggested_start = today - timedelta(days=3 * 365)
@@ -373,9 +493,8 @@ def build_portfolio_research_options(user: Dict[str, Any]) -> Dict[str, Any]:
             }
             for key in ("csi1000", "csi2000", "hs300", "a500")
         ],
-        "score_columns": sorted(
-            column for column in ALLOWED_SCORE_COLUMNS if column != "model_score"
-        ),
+        "score_columns": sorted(set(ALLOWED_SCORE_COLUMNS) | {"model_score"}),
+        "models": _visible_models(user),
         "regime_modes": ["off", "bull_g60_else_cash"],
         "regime_rules": sorted(ALLOWED_REGIME_RULES),
         "selection_modes": ["fixed_top_n", "dynamic_score_threshold"],
@@ -399,7 +518,9 @@ def build_portfolio_research_options(user: Dict[str, Any]) -> Dict[str, Any]:
         },
         "quota": _quota_payload(user),
         "supported": {
-            "model_id": False,
+            "model_id": True,
+            "prediction_kind": True,
+            "prediction_set_id": True,
             "score_specs": False,
             "force": False,
             "activation": False,
@@ -408,6 +529,7 @@ def build_portfolio_research_options(user: Dict[str, Any]) -> Dict[str, Any]:
             "结果均为样本内参数扫描，不是实盘预期；推荐需另行验证。",
             "提交后由 quant-portfolio-researcher 异步执行；用 portfolio_research_status 轮询。",
             "完整结果与按轴归因用 portfolio_research_result 读取。",
+            "模型研究（model_id）只列出你有权使用的私有模型与平台公开模型；预测集需 active。",
         ],
     }
 
@@ -423,7 +545,17 @@ def prepare_portfolio_research(
 
     # Reuse the existing job builder for date/parameter validation. It does not
     # write anything; submit rebuilds the document from the consumed spec.
-    _build_research_job_document(str(user["id"]), request)
+    built = _build_research_job_document(
+        str(user["id"]), request, is_admin=bool(user.get("is_admin"))
+    )
+    resolved_params = built.get("params") or {}
+    if request.model_id or request.prediction_set_id:
+        if resolved_params.get("model_id"):
+            request.model_id = str(resolved_params["model_id"])
+        if resolved_params.get("prediction_kind"):
+            request.prediction_kind = str(resolved_params["prediction_kind"])
+        if resolved_params.get("prediction_set_id"):
+            request.prediction_set_id = str(resolved_params["prediction_set_id"])
 
     estimate = estimate_grid(request)
     if estimate["estimated_rows"] > MAX_ROWS:
@@ -481,7 +613,9 @@ def submit_portfolio_research(
 
     collections = get_trading_db_collections()
     _ensure_research_indexes(collections)
-    job = _build_research_job_document(str(user["id"]), request)
+    job = _build_research_job_document(
+        str(user["id"]), request, is_admin=bool(user.get("is_admin"))
+    )
     job.update(
         {
             "source": "dsh",

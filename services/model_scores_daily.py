@@ -13,6 +13,13 @@ from datetime import date as _date
 from datetime import datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from services.model_visibility import (
+    annotate_visibility,
+    can_use_prediction_set,
+    can_view,
+    visibility_of,
+)
+
 MAX_MODELS = 6
 DEFAULT_TOP_N = 20
 DEFAULT_LIMIT = 300
@@ -113,6 +120,9 @@ def _prediction_sets(
     predictions,
     model_id: str,
     prediction_sets=None,
+    *,
+    user: Optional[Dict[str, Any]] = None,
+    model_doc: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Per-kind prediction sets for the research picker.
 
@@ -134,6 +144,8 @@ def _prediction_sets(
         if docs:
             rows: List[Dict[str, Any]] = []
             for doc in docs:
+                if not can_use_prediction_set(doc, user, model_doc=model_doc):
+                    continue
                 set_id = str(doc.get("prediction_set_id") or doc.get("_id") or "")
                 dates = sorted(
                     str(value)
@@ -160,6 +172,8 @@ def _prediction_sets(
                         "source": first_segment.get("source"),
                         "window": doc.get("window") or first_segment.get("window"),
                         "segments": segments,
+                        "owner_user_id": doc.get("owner_user_id"),
+                        "visibility": visibility_of(doc, parent=model_doc),
                     }
                 )
             rows.sort(key=lambda row: (row["status"] != "active", str(row["kind"] or ""), row["first_trade_date"] or ""))
@@ -200,6 +214,8 @@ def list_model_catalog(
     registry=None,
     prediction_sets=None,
     recent_days: int = RECENT_DAYS,
+    user: Optional[Dict[str, Any]] = None,
+    is_admin: bool = False,
 ) -> List[Dict[str, Any]]:
     """Every ``model_id`` in ``model_predictions`` with its coverage.
 
@@ -229,6 +245,9 @@ def list_model_catalog(
                         "accepted": 1,
                         "accepted_reasons": 1,
                         "latest_validation": 1,
+                        "owner_user_id": 1,
+                        "owner_user_ids": 1,
+                        "visibility": 1,
                     },
                 )
                 if doc.get("model_id") or doc.get("_id")
@@ -253,6 +272,9 @@ def list_model_catalog(
             continue
         dates = sorted(predictions.distinct("trade_date", {"model_id": model_id}) or [])
         registry_doc = registry_by_model.get(str(model_id))
+        if registry_doc and not can_view(registry_doc, user, is_admin=is_admin):
+            # Private, non-owner model: don't disclose it in the catalog.
+            continue
         if registry_doc:
             reasons = list(registry_doc.get("accepted_reasons") or [])
             accepted_flag = bool(registry_doc.get("accepted")) or bool(reasons)
@@ -273,8 +295,13 @@ def list_model_catalog(
                 "date_count": len(dates),
                 "prediction_count": predictions.count_documents({"model_id": model_id}),
                 "prediction_sets": _prediction_sets(
-                    predictions, model_id, prediction_sets=prediction_sets
+                    predictions,
+                    model_id,
+                    prediction_sets=prediction_sets,
+                    user=user,
+                    model_doc=registry_doc,
                 ),
+                **(annotate_visibility(registry_doc) if registry_doc else {}),
                 "research": bool((last or {}).get("research")),
                 "shadow": bool((last or {}).get("shadow")),
                 "source": (last or {}).get("source"),

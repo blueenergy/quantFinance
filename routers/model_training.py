@@ -16,6 +16,12 @@ from services.module_registry import require_module_quota, consume_module_quota
 from services.model_retrain import RetrainError, build_retrain_job_doc
 from services.model_retrain_scheduler import initial_next_run_date, run_due_retrains
 from services.model_scores_daily import accepted_model_reasons, _prediction_sets
+from services.model_visibility import (
+    annotate_visibility,
+    can_use_prediction_set,
+    can_view,
+    find_model_doc,
+)
 from services.model_training_promotion import promotion_context_for_job
 from services.model_training_schemas import (
     CreateModelTrainingJobRequest,
@@ -292,9 +298,10 @@ def list_prediction_models(
         trading_collections.get("portfolio_strategy_activations"),
     )
     registry_docs = {}
+    all_registry_docs = {}
     models_coll = collections.get("models")
     if models_coll is not None:
-        registry_docs = {
+        all_registry_docs = {
             str(doc.get("model_id") or doc.get("_id")): doc
             for doc in models_coll.find(
                 {},
@@ -304,9 +311,17 @@ def list_prediction_models(
                     "accepted": 1,
                     "accepted_reasons": 1,
                     "latest_validation": 1,
+                    "owner_user_id": 1,
+                    "owner_user_ids": 1,
+                    "visibility": 1,
                 },
             )
             if doc.get("model_id") or doc.get("_id")
+        }
+        registry_docs = {
+            model_id: doc
+            for model_id, doc in all_registry_docs.items()
+            if can_view(doc, current_user, is_admin=bool(current_user.get("is_admin")))
         }
 
     def reasons_for(model_id: str) -> List[str]:
@@ -381,12 +396,24 @@ def list_prediction_models(
             reasons_for(str(doc.get("_id"))),
             registry_docs.get(str(doc.get("_id"))),
         )
+        model_id = str(row.get("model_id") or "")
+        model_doc = registry_docs.get(model_id)
         row["prediction_sets"] = _prediction_sets(
             collections["model_predictions"],
-            str(row.get("model_id") or ""),
+            model_id,
             prediction_sets=collections.get("prediction_sets"),
+            user=current_user,
+            model_doc=model_doc,
         )
+        if model_doc:
+            row.update(annotate_visibility(model_doc))
         rows.append(row)
+    rows = [
+        row
+        for row in rows
+        if str(row.get("model_id") or "") not in all_registry_docs
+        or str(row.get("model_id") or "") in registry_docs
+    ]
     if allowed_ids is not None:
         # ``$match`` already filters in production; the Python guard keeps the
         # contract true for test doubles and any pipeline that ignores ``$in``.
@@ -426,7 +453,6 @@ def list_model_shadow_runs(
     this endpoint is what the factory page uses to show in-flight and recent
     shadow runs (including walk-forward refits).
     """
-    _ = current_user
     collections = get_ml_db_collections()
     coll = collections.get("model_shadow_jobs")
     if coll is None:
@@ -439,14 +465,24 @@ def list_model_shadow_runs(
         .sort("created_at", DESCENDING)
         .limit(limit)
     )
-    if model_id:
-        wanted = str(model_id)
-        rows = [
-            row
-            for row in rows
-            if str(row.get("model_id") or (row.get("params") or {}).get("model_id") or "") == wanted
-        ]
-    return {"data": rows}
+    models_coll = collections.get("models")
+    is_admin = bool(current_user.get("is_admin"))
+    visible_cache: Dict[str, bool] = {}
+    filtered = []
+    for row in rows:
+        row_model_id = str(row.get("model_id") or (row.get("params") or {}).get("model_id") or "")
+        if row_model_id:
+            if row_model_id not in visible_cache:
+                model_doc = find_model_doc(models_coll, row_model_id)
+                visible_cache[row_model_id] = model_doc is None or can_view(
+                    model_doc, current_user, is_admin=is_admin
+                )
+            if not visible_cache[row_model_id]:
+                continue
+        if model_id and row_model_id != str(model_id):
+            continue
+        filtered.append(row)
+    return {"data": filtered}
 
 
 @router.get("/periodic-tasks")
@@ -461,7 +497,6 @@ def list_periodic_model_tasks(
     schedules). Latest shadow run info is attached per profile so the page can
     show what last executed without turning this into a run log endpoint.
     """
-    _ = current_user
     collections = get_ml_db_collections()
     profiles_coll = collections.get("model_shadow_profiles")
     shadow_jobs = collections.get("model_shadow_jobs")
@@ -470,9 +505,14 @@ def list_periodic_model_tasks(
 
     shadow_profiles: List[Dict[str, Any]] = []
     if profiles_coll is not None:
+        models_coll = collections.get("models")
+        is_admin = bool(current_user.get("is_admin"))
         for doc in profiles_coll.find({}, {"_id": 0}):
             params = dict(doc.get("params") or {})
             model_id = str(doc.get("model_id") or params.get("model_id") or "")
+            model_doc = find_model_doc(models_coll, model_id) if model_id else None
+            if not can_use_prediction_set(doc, current_user, model_doc=model_doc, is_admin=is_admin):
+                continue
             profile_id = str(doc.get("profile_id") or params.get("profile_id") or model_id)
             train_mode = str(
                 params.get("train_mode")

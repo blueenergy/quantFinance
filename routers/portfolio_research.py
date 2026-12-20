@@ -30,6 +30,12 @@ from services.portfolio_lineage_state import (
 from db import get_db_collections, get_ml_db_collections, get_trading_db_collections
 from services import portfolio_research_s3 as research_s3
 from services.model_registry_lifecycle import transition_model
+from services.model_visibility import (
+    can_use_prediction_set,
+    can_view,
+    find_model_doc,
+    find_prediction_set,
+)
 
 
 router = APIRouter(prefix="/portfolio-research", tags=["portfolio-research"])
@@ -2598,7 +2604,9 @@ async def create_portfolio_research_job(request: CreateResearchJobRequest, curre
     collections = get_trading_db_collections()
     _ensure_research_indexes(collections)
     user_id = _current_user_id(current_user)
-    job = _build_research_job_document(user_id, request)
+    job = _build_research_job_document(
+        user_id, request, is_admin=bool(current_user.get("is_admin"))
+    )
     collections["portfolio_research_jobs"].insert_one(job)
     consume_module_quota(current_user, "portfolio-research")
     return {"success": True, "data": _jsonable(job)}
@@ -2609,6 +2617,8 @@ def _resolve_prediction_set(
     model_id: str,
     prediction_kind: Optional[str],
     prediction_set_id: Optional[str],
+    user_id: Optional[str] = None,
+    is_admin: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Resolve the exact prediction set for a research job.
 
@@ -2616,22 +2626,36 @@ def _resolve_prediction_set(
     resolved. Zero or multiple active sets are rejected so a model with a
     segmented or ambiguous stream can never be silently merged.
     """
-    sets = get_ml_db_collections().get("prediction_sets")
+    ml = get_ml_db_collections()
+    sets = ml.get("prediction_sets")
+    models_coll = ml.get("models")
+    parent_model = find_model_doc(models_coll, model_id) if model_id else None
+    if parent_model is not None and not can_view(
+        parent_model, user_id=user_id, is_admin=is_admin
+    ):
+        raise HTTPException(status_code=404, detail="model not found")
     if sets is None:
         if prediction_set_id:
             raise HTTPException(status_code=422, detail="prediction_sets collection unavailable")
         return None
     if prediction_set_id:
-        doc = sets.find_one({"_id": prediction_set_id})
+        doc = find_prediction_set(sets, prediction_set_id)
         if not doc:
             raise HTTPException(status_code=422, detail=f"unknown prediction_set_id: {prediction_set_id}")
+        set_model = str(doc.get("model_id") or "")
+        set_parent = parent_model or (
+            find_model_doc(models_coll, set_model) if set_model else None
+        )
+        if not can_use_prediction_set(
+            doc, user_id=user_id, model_doc=set_parent, is_admin=is_admin
+        ):
+            raise HTTPException(status_code=404, detail="prediction_set not found")
         status = str(doc.get("status") or "")
         if status != "active":
             raise HTTPException(
                 status_code=422,
                 detail=f"prediction_set_id {prediction_set_id} is {status or 'not active'}",
             )
-        set_model = str(doc.get("model_id") or "")
         if model_id and set_model and set_model != model_id:
             raise HTTPException(
                 status_code=422,
@@ -2647,9 +2671,13 @@ def _resolve_prediction_set(
     if not model_id:
         return None
     kind = prediction_kind or "research"
-    candidates = list(
-        sets.find({"model_id": model_id, "kind": kind, "status": "active"})
-    )
+    candidates = [
+        doc
+        for doc in sets.find({"model_id": model_id, "kind": kind, "status": "active"})
+        if can_use_prediction_set(
+            doc, user_id=user_id, model_doc=parent_model, is_admin=is_admin
+        )
+    ]
     if not candidates:
         raise HTTPException(
             status_code=422,
@@ -2811,7 +2839,12 @@ def _validate_live_model_score(candidate: Dict[str, Any], base_date: str) -> Non
         )
 
 
-def _build_research_job_document(user_id: str, request: CreateResearchJobRequest) -> Dict[str, Any]:
+def _build_research_job_document(
+    user_id: str,
+    request: CreateResearchJobRequest,
+    *,
+    is_admin: bool = False,
+) -> Dict[str, Any]:
     start_date = _normalize_date(request.start_date)
     end_date = _normalize_date(request.end_date)
     if start_date > end_date:
@@ -2824,6 +2857,8 @@ def _build_research_job_document(user_id: str, request: CreateResearchJobRequest
         model_id=model_id,
         prediction_kind=prediction_kind,
         prediction_set_id=requested_set_id,
+        user_id=user_id,
+        is_admin=is_admin,
     )
     if set_doc:
         model_id = model_id or str(set_doc.get("model_id") or "")
@@ -2838,6 +2873,11 @@ def _build_research_job_document(user_id: str, request: CreateResearchJobRequest
         # New model jobs default to the PIT research stream. Legacy jobs in the
         # database have no prediction_kind and the worker keeps their old
         # all-rows behaviour; only jobs created through this API are stamped.
+        model_doc = find_model_doc(get_ml_db_collections().get("models"), model_id)
+        if model_doc is not None and not can_view(
+            model_doc, user_id=user_id, is_admin=is_admin
+        ):
+            raise HTTPException(status_code=404, detail="model not found")
         prediction_kind = prediction_kind or "research"
         _validate_model_id_coverage(model_id, start_date, end_date, prediction_kind)
     elif requested_set_id:
@@ -3101,7 +3141,9 @@ async def rerun_portfolio_research_job(
 
     options = request or RerunResearchJobRequest()
     create_request = _create_request_from_job(source, options=options)
-    job = _build_research_job_document(user_id, create_request)
+    job = _build_research_job_document(
+        user_id, create_request, is_admin=bool(current_user.get("is_admin"))
+    )
     job["rerun_of_job_id"] = job_id
     _carry_fixed_combo_holdout(source, job)
     collections["portfolio_research_jobs"].insert_one(job)

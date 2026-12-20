@@ -477,6 +477,8 @@ def test_list_prediction_models_prefers_registry_set_ids(monkeypatch):
                     "prediction_count": 2,
                 }
             ],
+            "owner_user_id": None,
+            "visibility": "public",
         }
     ]
 
@@ -982,3 +984,77 @@ def test_create_job_rejects_invalid_recipe_fields():
         model_training.CreateModelTrainingJobRequest(model_kind="lightgbm", model_params={"learning_rate": 2})
     with pytest.raises(ValidationError):
         model_training.CreateModelTrainingJobRequest(label_col="not_a_label")
+
+
+def test_list_prediction_models_hides_private_models_from_non_owners(monkeypatch):
+    predictions = _AggregateCollection(
+        [
+            {
+                "_id": "private-model",
+                "index_code": "csi1000",
+                "first_trade_date": "20250102",
+                "last_trade_date": "20250131",
+                "date_count": 20,
+                "prediction_count": 100,
+                "research": True,
+                "shadow": False,
+            },
+            {
+                "_id": "public-model",
+                "index_code": "csi1000",
+                "first_trade_date": "20250102",
+                "last_trade_date": "20250131",
+                "date_count": 20,
+                "prediction_count": 100,
+                "research": True,
+                "shadow": False,
+            },
+        ]
+    )
+    models = _Collection()
+    models.docs = [
+        {
+            "model_id": "private-model",
+            "state": "research",
+            "owner_user_id": "u1",
+            "visibility": "private",
+        },
+        {
+            "model_id": "public-model",
+            "state": "research",
+            "owner_user_id": "u9",
+            "visibility": "public",
+        },
+    ]
+    monkeypatch.setattr(
+        model_training,
+        "get_ml_db_collections",
+        lambda: {"model_predictions": predictions, "models": models},
+    )
+    monkeypatch.setattr(
+        model_training,
+        "get_trading_db_collections",
+        lambda: {"portfolio_strategy_activations": _Collection()},
+    )
+
+    owner = model_training.list_prediction_models(
+        index_code=None,
+        kind="all",
+        limit=100,
+        current_user={"id": "u1"},
+    )
+    assert {row["model_id"] for row in owner["data"]} == {
+        "private-model",
+        "public-model",
+    }
+    assert next(
+        row for row in owner["data"] if row["model_id"] == "private-model"
+    )["visibility"] == "private"
+
+    other = model_training.list_prediction_models(
+        index_code=None,
+        kind="all",
+        limit=100,
+        current_user={"id": "u2"},
+    )
+    assert {row["model_id"] for row in other["data"]} == {"public-model"}

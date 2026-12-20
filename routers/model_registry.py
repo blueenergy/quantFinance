@@ -21,6 +21,7 @@ from auth import get_current_admin_user, get_current_user
 from db import get_ml_db_collections, get_trading_db_collections
 from services.model_registry_lifecycle import ALLOWED_TRANSITIONS, transition_model
 from services.model_training_promotion import promotion_context_for_model_doc
+from services.model_visibility import annotate_visibility, can_view
 
 router = APIRouter(prefix="/model-registry", tags=["model-registry"])
 
@@ -71,6 +72,7 @@ def _list_row(
     health = doc.get("health") or {}
     return {
         "model_id": doc.get("model_id") or doc.get("_id"),
+        **annotate_visibility(doc),
         "display_name": doc.get("display_name"),
         "family_id": doc.get("family_id"),
         "index_code": doc.get("index_code"),
@@ -123,9 +125,23 @@ def model_registry_summary(
     docs = list(
         _models().find(
             {},
-            {"state": 1, "accepted": 1, "health": 1, "backfilled_at": 1},
+            {
+                "state": 1,
+                "accepted": 1,
+                "health": 1,
+                "backfilled_at": 1,
+                "model_id": 1,
+                "owner_user_id": 1,
+                "owner_user_ids": 1,
+                "visibility": 1,
+            },
         )
     )
+    docs = [
+        doc
+        for doc in docs
+        if can_view(doc, current_user, is_admin=bool(current_user.get("is_admin")))
+    ]
     states = {name: 0 for name in STATE_ORDER}
     accepted = 0
     active_stale = 0
@@ -192,6 +208,11 @@ def list_registry_models(
 
     ml = get_ml_db_collections()
     docs = list(ml["models"].find(query).sort("updated_at", DESCENDING))
+    docs = [
+        doc
+        for doc in docs
+        if can_view(doc, current_user, is_admin=bool(current_user.get("is_admin")))
+    ]
     docs.sort(
         key=lambda doc: (
             STATE_RANK.get(str(doc.get("state") or ""), len(STATE_ORDER)),
@@ -217,11 +238,11 @@ def get_registry_model(
     current_user: dict = Depends(get_current_user),
 ) -> Dict[str, Any]:
     doc = _find_model_doc(model_id)
-    if not doc:
+    if not doc or not can_view(doc, current_user, is_admin=bool(current_user.get("is_admin"))):
         raise HTTPException(status_code=404, detail="model not found")
     ml = get_ml_db_collections()
     promotion_context = promotion_context_for_model_doc(ml, doc)
-    payload = dict(doc)
+    payload = annotate_visibility(doc)
     payload.pop("_id", None)
     payload["effective_promotion"] = (
         promotion_context.get("effective") if promotion_context else None
@@ -238,9 +259,23 @@ def list_registry_families(
     docs = list(
         _models().find(
             {},
-            {"model_id": 1, "family_id": 1, "state": 1, "updated_at": 1, "legacy": 1},
+            {
+                "model_id": 1,
+                "family_id": 1,
+                "state": 1,
+                "updated_at": 1,
+                "legacy": 1,
+                "owner_user_id": 1,
+                "owner_user_ids": 1,
+                "visibility": 1,
+            },
         )
     )
+    docs = [
+        doc
+        for doc in docs
+        if can_view(doc, current_user, is_admin=bool(current_user.get("is_admin")))
+    ]
     grouped: Dict[str, List[Dict[str, Any]]] = {}
     for doc in docs:
         family_id = str(doc.get("family_id") or doc.get("model_id") or doc.get("_id") or "")
@@ -278,7 +313,7 @@ def get_registry_allowed_transitions(
     current_user: dict = Depends(get_current_user),
 ) -> Dict[str, Any]:
     doc = _find_model_doc(model_id)
-    if not doc:
+    if not doc or not can_view(doc, current_user, is_admin=bool(current_user.get("is_admin"))):
         raise HTTPException(status_code=404, detail="model not found")
     state = str(doc.get("state") or "research")
     return {

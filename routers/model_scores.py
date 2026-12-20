@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from auth import get_current_active_user
 from db import get_db_collections, get_data_db, get_ml_db_collections, get_trading_db_collections
+from services.model_visibility import can_view, find_model_doc
 from services.model_scores_daily import (
     DEFAULT_LIMIT,
     DEFAULT_TOP_N,
@@ -52,8 +53,7 @@ def _position_symbols(user_id: str) -> List[str]:
 def list_model_score_models(
     current_user: dict = Depends(get_current_active_user),
 ) -> Dict[str, Any]:
-    """Model ids in ``model_predictions`` with coverage and recent dates."""
-    _ = current_user
+    """Model ids in ``model_predictions`` visible to the current user."""
     ml = get_ml_db_collections()
     models = list_model_catalog(
         ml["model_predictions"],
@@ -61,6 +61,8 @@ def list_model_score_models(
         activations=get_trading_db_collections().get("portfolio_strategy_activations"),
         registry=ml.get("models"),
         prediction_sets=ml.get("prediction_sets"),
+        user=current_user,
+        is_admin=bool(current_user.get("is_admin")),
     )
     return {"success": True, "data": {"models": models}}
 
@@ -82,10 +84,18 @@ def get_daily_model_scores(
     if not model_ids_parsed:
         raise HTTPException(status_code=400, detail="model_ids is required")
 
+    ml = get_ml_db_collections()
+    for requested_model_id in model_ids_parsed:
+        registry_doc = find_model_doc(ml.get("models"), requested_model_id)
+        if registry_doc is not None and not can_view(
+            registry_doc, current_user, is_admin=bool(current_user.get("is_admin"))
+        ):
+            raise HTTPException(status_code=404, detail="model not found")
+
     user_id = str(current_user.get("id") or "")
     try:
         payload = build_daily_model_scores(
-            get_ml_db_collections()["model_predictions"],
+            ml["model_predictions"],
             get_data_db()["stock_info"],
             model_ids=model_ids_parsed,
             trade_date=date,

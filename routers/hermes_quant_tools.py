@@ -6288,9 +6288,10 @@ async def hermes_portfolio_research_options(
     x_user_token: str = Header(..., alias="X-User-Token"),
     _: bool = Depends(require_hermes_quant_internal_key),
 ):
-    """返回 DSH 组合回测 v1 的可选股票池、评分列、regime 规则、默认值与周额度。
+    """返回 DSH 组合回测 v1.1 的可选股票池、评分列、可见模型/预测集、regime 规则、默认值与周额度。
 
     何时用：用户第一次要做组合回测，或不确定 score_column/top_n/active_caps 时。
+    models 只列当前用户可见的模型（自己的私有 + 平台公开）及其 active 预测集。
     何时不用：已经有明确 spec 时直接 prepare；复盘用 portfolio_research_result。
     """
     user = _require_mcp_user_token(x_user_token)
@@ -6336,6 +6337,8 @@ async def prepare_portfolio_research_endpoint(
 ):
     """校验组合回测计划并返回 prepare_id；不创建任务。
 
+    支持规则评分（score_column）与模型评分（model_id + prediction_kind /
+    prediction_set_id，score_column=model_score）；私有模型仅 owner 可用。
     这是两段式确认的第一段：把返回的 spec、estimated_rows、warnings、
     quota 展示给用户，等用户明确说「跑/确认」后才 submit。
     """
