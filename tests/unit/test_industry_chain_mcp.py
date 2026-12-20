@@ -21,8 +21,30 @@ EDGES = [
     {"from_node": "anode", "to_node": "wire", "weight": 0.5, "confidence": 0.8, "relation": "input_of", "weight_source": "manual_v0", "io_coefficient": None},
 ]
 COMPANIES = [
-    {"ts_code": "601899.SH", "name": "紫金矿业", "node_id": "ore", "confidence": 0.9, "revenue_share": None, "profit_share": 0.43},
-    {"ts_code": "600362.SH", "name": "江西铜业", "node_id": "anode", "confidence": 0.6, "revenue_share": 0.2, "profit_share": None},
+    {
+        "ts_code": "601899.SH",
+        "name": "紫金矿业",
+        "node_id": "ore",
+        "confidence": 0.9,
+        "revenue_share": None,
+        "revenue_share_period": "20251231",
+        "revenue_share_source": "tushare_fina_mainbz",
+        "profit_share": 0.43,
+        "profit_share_period": "20251231",
+        "profit_share_source": "tushare_fina_mainbz",
+    },
+    {
+        "ts_code": "600362.SH",
+        "name": "江西铜业",
+        "node_id": "anode",
+        "confidence": 0.6,
+        "revenue_share": 0.2,
+        "revenue_share_period": "20251231",
+        "revenue_share_source": "tushare_fina_mainbz",
+        "profit_share": None,
+        "profit_share_period": None,
+        "profit_share_source": None,
+    },
 ]
 EVENTS = [
     {"event_id": "2023-11-28", "name": "Cobre Panama 停产", "date": "2023-11-28", "shocked_node": "ore", "shock_type": "supply", "shock": 0.0146, "realized_by_stage": {"miner": 4.03}, "realized_n": {"miner": 4}, "realized_source": "reports/copper.md"},
@@ -148,6 +170,11 @@ def test_get_chain_returns_graph_with_stage_companies_events():
     assert nodes["ore"]["stage"] == "miner"
     assert nodes["ore"]["aliases"] == ["铜精矿"]
     assert nodes["ore"]["companies"][0]["ts_code"] == "601899.SH"
+    assert nodes["ore"]["companies"][0]["profit_share"] == 0.43
+    assert nodes["ore"]["companies"][0]["profit_share_period"] == "20251231"
+    assert nodes["ore"]["companies"][0]["profit_share_source"] == "tushare_fina_mainbz"
+    assert nodes["anode"]["companies"][0]["revenue_share"] == 0.2
+    assert nodes["anode"]["companies"][0]["revenue_share_period"] == "20251231"
     assert nodes["ore"]["covered"] is True
     assert nodes["ore"]["companies"][0]["sw_l2"] == "工业金属"
     assert nodes["ore"]["sw_indices"] == [
@@ -163,6 +190,7 @@ def test_get_chain_returns_graph_with_stage_companies_events():
     assert data["edges"][0]["io"] == 0.42
     assert data["events"][0]["realized_by_stage"] == {"miner": 4.03}
     assert "模型 v0 未通过" in payload["notes"][3]
+    assert "2025 年报主营构成" in payload["notes"][4]
     assert "sw_indices" in payload["notes"][5]
 
 

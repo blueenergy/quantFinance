@@ -34,7 +34,7 @@ CAVEATS: List[str] = [
     "节点标签层（layer）与环节角色（stage）来自 taxonomy；设备类投入按 capex 输入建模。",
     "事件传导模型 v0 未通过事件级验证（15 个历史事件节点 IC≈0）：simulate 结果只表示链路上的方向与"
     "相对量级（impact=上游冲击 × edge.weight × pass_through 逐跳衰减），不是收益预测，也不构成交易信号。",
-    "公司映射只是候选暴露：revenue_share / profit_share 多数为空，且行业相关性不能替代公司基本面核验。",
+    "公司映射只是候选暴露：revenue_share / profit_share 多数为空（当前仅铜链部分公司回填了 2025 年报主营构成），且行业相关性不能替代公司基本面核验。",
     "nodes[].sw_indices 是把节点映射公司的 stock_info 申万行业（SW2021）按最深层级归并得到的多数行业指数，"
     "只是近似映射（覆盖公司数见 company_count），不是图谱自带归属；行业指数还包含链外公司。",
 ]
@@ -170,7 +170,11 @@ def get_chain_payload(
                 "name": company.get("name"),
                 "confidence": company.get("confidence"),
                 "revenue_share": company.get("revenue_share"),
+                "revenue_share_period": company.get("revenue_share_period"),
+                "revenue_share_source": company.get("revenue_share_source"),
                 "profit_share": company.get("profit_share"),
+                "profit_share_period": company.get("profit_share_period"),
+                "profit_share_source": company.get("profit_share_source"),
             }
         )
     sw_by_code = _stock_sw_map(

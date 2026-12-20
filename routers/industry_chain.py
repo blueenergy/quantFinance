@@ -143,6 +143,11 @@ def get_chain(
                 "name": company.get("name"),
                 "confidence": company.get("confidence"),
                 "revenue_share": company.get("revenue_share"),
+                "revenue_share_period": company.get("revenue_share_period"),
+                "revenue_share_source": company.get("revenue_share_source"),
+                "profit_share": company.get("profit_share"),
+                "profit_share_period": company.get("profit_share_period"),
+                "profit_share_source": company.get("profit_share_source"),
             }
         )
 
