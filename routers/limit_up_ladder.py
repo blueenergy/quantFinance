@@ -279,9 +279,17 @@ async def get_indicators(
     # 最新一天的指标
     latest = ladders[0].get("indicators", {})
     
-    # 额外获取跌停数以计算比例
-    limit_down_col = data_collections["daily_limit_down"]
-    total_limit_down = limit_down_col.count_documents({"date": ladders[0]["date"]})
+    # 额外获取跌停数用于涨跌停比。优先用当日 limit_down_ladder 的最新快照
+    # （与涨停天梯同一次同步的东财跌停池口径）；daily_limit_down 会残留当天
+    # 盘中开板后不在最新池子里的旧记录，直接 count 会偏大。
+    ladder_date = ladders[0]["date"]
+    limit_down_ladder = data_collections["limit_down_ladder"].find_one({"date": ladder_date})
+    if limit_down_ladder and limit_down_ladder.get("total_count") is not None:
+        total_limit_down = int(limit_down_ladder["total_count"])
+    else:
+        total_limit_down = data_collections["daily_limit_down"].count_documents(
+            {"date": ladder_date, "status": "limit_down"}
+        )
     
     return {
         "success": True,
