@@ -3,10 +3,16 @@
 import hashlib
 from datetime import datetime, timedelta
 
+import jwt
 from fastapi.testclient import TestClient
 
 import main
-from auth import get_current_active_user, require_hermes_quant_internal_key
+from auth import (
+    ALGORITHM,
+    SECRET_KEY,
+    get_current_active_user,
+    require_hermes_quant_internal_key,
+)
 from routers import sso as mod
 
 
@@ -62,6 +68,44 @@ def test_code_is_single_use(monkeypatch):
 
         second = client.post("/api/sso/dsh-exchange", json={"code": code})
         assert second.json()["success"] is False
+    finally:
+        main.app.dependency_overrides.clear()
+
+
+def test_code_carries_prompt_and_user_token(monkeypatch):
+    client, _ = _client(monkeypatch)
+    try:
+        created = client.post(
+            "/api/sso/dsh-code",
+            json={"prompt": "安恒信息 补涨：龙头格尔软件，中军用友网络"},
+        )
+        assert created.status_code == 200
+        code = created.json()["code"]
+
+        exchanged = client.post("/api/sso/dsh-exchange", json={"code": code})
+        assert exchanged.status_code == 200
+        body = exchanged.json()
+        assert body["success"] is True
+        assert body["prompt"] == "安恒信息 补涨：龙头格尔软件，中军用友网络"
+        assert body["user_token"]
+        payload = jwt.decode(body["user_token"], SECRET_KEY, algorithms=[ALGORITHM])
+        assert payload["sub"] == "blue_energy"
+    finally:
+        main.app.dependency_overrides.clear()
+
+
+def test_code_truncates_oversized_prompt(monkeypatch):
+    client, _ = _client(monkeypatch)
+    try:
+        created = client.post(
+            "/api/sso/dsh-code",
+            json={"prompt": "x" * (mod.MAX_HANDOFF_PROMPT_CHARS + 10)},
+        )
+        assert created.status_code == 200
+        code = created.json()["code"]
+
+        exchanged = client.post("/api/sso/dsh-exchange", json={"code": code})
+        assert len(exchanged.json()["prompt"]) == mod.MAX_HANDOFF_PROMPT_CHARS
     finally:
         main.app.dependency_overrides.clear()
 
