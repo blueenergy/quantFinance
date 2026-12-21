@@ -5,6 +5,7 @@
 
 from datetime import datetime, timedelta
 from typing import Optional
+import hmac
 from fastapi import Depends, HTTPException, status, Header
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, EmailStr
@@ -355,6 +356,18 @@ def log_admin_action(admin_user: dict, action: str, target_user_id: Optional[str
     admin_logs_collection.insert_one(admin_action)
 
 
+def is_valid_internal_key(provided: Optional[str]) -> bool:
+    """校验内部服务共享密钥（HERMES_QUANT_INTERNAL_KEY）。
+
+    未配置密钥或请求未带 key 时返回 False；比较使用常量时间。
+    """
+    expected = os.getenv("HERMES_QUANT_INTERNAL_KEY", "").strip()
+    provided = (provided or "").strip()
+    if not expected or not provided:
+        return False
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+
 def require_hermes_quant_internal_key(
     x_hermes_quant_key: Optional[str] = Header(None, alias="X-Hermes-Quant-Key"),
     x_quant_client_key: Optional[str] = Header(None, alias="X-Quant-Client-Key"),
@@ -370,7 +383,7 @@ def require_hermes_quant_internal_key(
             detail="HERMES_QUANT_INTERNAL_KEY is not configured",
         )
     provided = (x_quant_client_key or x_hermes_quant_key or "").strip()
-    if not provided or provided != expected:
+    if not is_valid_internal_key(provided):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing X-Quant-Client-Key / X-Hermes-Quant-Key",

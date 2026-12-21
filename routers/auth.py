@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict
 
 from bson import ObjectId
-from fastapi import APIRouter, Depends, Request, HTTPException
+from fastapi import APIRouter, Depends, Request, Response, HTTPException
 from pydantic import BaseModel, EmailStr
 
 from models.all_models import UserCreate, UserLogin, UserResponse, Token
@@ -21,15 +21,23 @@ from auth import (
     authenticate_user,
     create_access_token,
     get_current_active_user,
+    is_valid_internal_key,
     log_login_attempt,
     ACCESS_TOKEN_EXPIRE_MINUTES,
     issue_account_activation_jwt,
     users_collection,
 )
+from services.captcha import create_captcha as create_captcha_challenge, verify_captcha
 
 from services.email_service import email_service
 
 router = APIRouter()
+
+
+class CaptchaResponse(BaseModel):
+    captcha_id: str
+    image: str
+    expires_in: int
 
 
 class ActivateAccountRequest(BaseModel):
@@ -199,13 +207,41 @@ def resend_activation_email(body: ResendActivationRequest) -> Any:
     }
 
 
+@router.get("/captcha", response_model=CaptchaResponse)
+def get_captcha(response: Response):
+    """生成登录图形验证码（一次性挑战，默认 5 分钟有效）。"""
+    response.headers["Cache-Control"] = "no-store, max-age=0"
+    return create_captcha_challenge()
+
+
 @router.post("/login", response_model=Token)
 def login(user_data: UserLogin, request: Request):
     """用户登录"""
     # 获取客户端信息
     ip_address = request.client.host if request.client else "unknown"
     user_agent = request.headers.get("user-agent", "unknown")
-    
+
+    # 内部服务（如 DSH 网关）用共享密钥直通，不走图形验证码
+    internal_key = (
+        request.headers.get("x-quant-client-key")
+        or request.headers.get("x-hermes-quant-key")
+    )
+    if not is_valid_internal_key(internal_key):
+        if not (user_data.captcha_id and user_data.captcha_code):
+            raise HTTPException(status_code=400, detail="请输入验证码")
+        if not verify_captcha(user_data.captcha_id, user_data.captcha_code):
+            log_login_attempt(
+                username=user_data.username,
+                ip_address=ip_address,
+                user_agent=user_agent,
+                success=False,
+                failure_reason="Invalid or expired captcha",
+            )
+            raise HTTPException(
+                status_code=400,
+                detail="验证码错误或已过期，请刷新后重试",
+            )
+
     user = authenticate_user(user_data.username, user_data.password)
     if not user:
         # 记录失败的登录尝试

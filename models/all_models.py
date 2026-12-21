@@ -18,6 +18,9 @@ class UserCreate(UserBase):
 class UserLogin(BaseModel):
     username: str
     password: str
+    # 图形验证码（GET /api/auth/captcha 获取）；内部服务用 X-Hermes-Quant-Key 免验证码
+    captcha_id: Optional[str] = None
+    captcha_code: Optional[str] = None
 
 class ChangePasswordRequest(BaseModel):
     old_password: str
