@@ -72,9 +72,11 @@ class EmailService:
             html_part = MIMEText(html_body, 'html', 'utf-8')
             msg.attach(html_part)
             
-            # Send email
-            with smtplib.SMTP(self.smtp_host, self.smtp_port) as server:
-                server.starttls()
+            # Send email. Port 465 uses implicit TLS (SMTP_SSL); 587/25 use STARTTLS.
+            smtp_cls = smtplib.SMTP_SSL if self.smtp_port == 465 else smtplib.SMTP
+            with smtp_cls(self.smtp_host, self.smtp_port, timeout=15) as server:
+                if smtp_cls is smtplib.SMTP:
+                    server.starttls()
                 server.login(self.smtp_user, self.smtp_password)
                 server.send_message(msg)
             
@@ -542,6 +544,60 @@ Worker 明细:
             subject="请确认并开通您的悟空量化账户",
             html_body=html,
             text_body=text
+        )
+
+    def send_password_reset_email(
+        self,
+        to_email: str,
+        username: str,
+        reset_link: str,
+    ) -> bool:
+        """Send password reset email with the given reset link."""
+        text = f"""您好 {username}，
+
+我们收到了重置您账户密码的请求。请点击以下链接重置密码：
+
+{reset_link}
+
+此链接将在1小时后过期。
+
+如果您没有请求重置密码，请忽略此邮件，您的密码不会被更改。
+
+此致，
+服务团队"""
+        html = "<br>".join(text.splitlines())
+        return self.send_email(
+            to_email=to_email,
+            subject="密码重置 - 重置您的账户密码",
+            html_body=html,
+            text_body=text,
+        )
+
+    def send_email_verification(
+        self,
+        to_email: str,
+        username: str,
+        verification_link: str,
+    ) -> bool:
+        """Send email address verification email with the given link."""
+        text = f"""您好 {username}，
+
+感谢您注册我们的服务。请点击以下链接验证您的邮箱地址：
+
+{verification_link}
+
+此链接将在24小时后过期。
+
+如果您没有注册我们的服务，请忽略此邮件。
+
+此致，
+服务团队"""
+        html = "<br>".join(text.splitlines())
+        return self.send_email(
+            to_email=to_email,
+            subject="邮箱验证 - 请验证您的邮箱地址",
+            html_body=html,
+            text_body=text,
         )
 
     def send_never_logged_in_reminder(

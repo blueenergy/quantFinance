@@ -18,9 +18,7 @@ from auth import (
 )
 from models.all_models import UpdateLLMConfigRequest
 from bson.objectid import ObjectId
-import smtplib
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
+from services.email_service import email_service
 
 router = APIRouter()
 _log = logging.getLogger(__name__)
@@ -309,47 +307,11 @@ def send_verification_email(email: str, username: str):
         host_part = f"{public_host}:{port}" if port else public_host
         base = f"{scheme}://{host_part}"
     verification_link = f"{base}/api/user/verify-email?token={verification_token}"
-    
-    # 发送邮件的逻辑 (这里使用伪代码，实际需要配置邮件服务器)
-    try:
-        # 邮件内容
-        msg = MIMEMultipart()
-        msg['Subject'] = '邮箱验证 - 请验证您的邮箱地址'
-        msg['From'] = os.getenv('SMTP_FROM_EMAIL', 'noreply@yourdomain.com')
-        msg['To'] = email
-        
-        body = f"""
-        您好 {username}，
-        
-        感谢您注册我们的服务。请点击以下链接验证您的邮箱地址：
-        
-        {verification_link}
-        
-        此链接将在24小时后过期。
-        
-        如果您没有注册我们的服务，请忽略此邮件。
-        
-        此致，
-        服务团队
-        """
-        
-        msg.attach(MIMEText(body, 'plain', 'utf-8'))
-        
-        # 发送邮件 (需要配置SMTP服务器)
-        smtp_server = os.getenv('SMTP_SERVER', 'localhost')
-        smtp_port = int(os.getenv('SMTP_PORT', '587'))
-        smtp_username = os.getenv('SMTP_USERNAME')
-        smtp_password = os.getenv('SMTP_PASSWORD')
-        
-        with smtplib.SMTP(smtp_server, smtp_port) as server:
-            server.starttls()
-            server.login(smtp_username, smtp_password)
-            server.send_message(msg)
-            
-        return True
-    except Exception as e:
-        print(f"发送验证邮件失败: {str(e)}")
-        return False
+
+    ok = email_service.send_email_verification(email, username, verification_link)
+    if not ok:
+        _log.error("发送验证邮件失败: to=%s configured=%s", email, email_service.enabled)
+    return ok
 
 @router.get("/profile")
 def get_user_profile(current_user: dict = Depends(get_current_active_user)):
@@ -482,44 +444,11 @@ def send_password_reset_email(email: str, username: str):
     # 构建重置链接
     frontend_url = os.getenv("FRONTEND_URL", "http://localhost:5173")
     reset_link = f"{frontend_url}/reset-password?token={reset_token}"
-    
-    try:
-        msg = MIMEMultipart()
-        msg['Subject'] = '密码重置 - 重置您的账户密码'
-        msg['From'] = os.getenv('SMTP_FROM_EMAIL', 'noreply@yourdomain.com')
-        msg['To'] = email
-        
-        body = f"""
-        您好 {username}，
-        
-        我们收到了重置您账户密码的请求。请点击以下链接重置密码：
-        
-        {reset_link}
-        
-        此链接将在1小时后过期。
-        
-        如果您没有请求重置密码，请忽略此邮件，您的密码不会被更改。
-        
-        此致，
-        服务团队
-        """
-        
-        msg.attach(MIMEText(body, 'plain', 'utf-8'))
-        
-        smtp_server = os.getenv('SMTP_SERVER', 'localhost')
-        smtp_port = int(os.getenv('SMTP_PORT', '587'))
-        smtp_username = os.getenv('SMTP_USERNAME')
-        smtp_password = os.getenv('SMTP_PASSWORD')
-        
-        with smtplib.SMTP(smtp_server, smtp_port) as server:
-            server.starttls()
-            server.login(smtp_username, smtp_password)
-            server.send_message(msg)
-            
-        return True
-    except Exception as e:
-        print(f"发送密码重置邮件失败: {str(e)}")
-        return False
+
+    ok = email_service.send_password_reset_email(email, username, reset_link)
+    if not ok:
+        _log.error("发送密码重置邮件失败: to=%s configured=%s", email, email_service.enabled)
+    return ok
 
 @router.post("/forgot-password")
 def forgot_password(
