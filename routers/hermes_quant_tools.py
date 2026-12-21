@@ -8,6 +8,7 @@ internal_router 只挂主 API（llm-config / dsh-quota / dsh-audit）。
 端点一览：
   GET  /hermes-tools/ladder/daily          — 连板天梯
   GET  /hermes-tools/ladder/narrative      — 涨停分析（LLM 叙事，盘后可用）
+  GET  /hermes-tools/ladder/reasoning      — 个股涨停/炸板 AI 归因详情（含龙头/中军/补涨跟风依据）
   GET  /hermes-tools/market/summary        — AI 大盘分析（市场总结）
   GET  /hermes-tools/market/spectrum       — 市场阴阳谱日频序列（MCP 精简版）
   GET  /hermes-tools/market/spectrum-minute — 当日盘中 1 分钟阴阳谱快照
@@ -241,6 +242,94 @@ async def hermes_ladder_daily(
     返回：涨停/跌停/炸板列表、连板分层计数；数据来自已入库日线，非实时行情。
     """
     return build_daily_ladder_payload(date)
+
+
+def _normalize_limit_up_symbol(symbol: str) -> str:
+    raw = str(symbol or "").strip()
+    if not raw:
+        return ""
+    if "." in raw:
+        return raw
+    bare = raw.split(".")[0]
+    if len(bare) != 6:
+        return raw
+    if bare.startswith(("30", "00", "12")):
+        return f"{bare}.SZ"
+    if bare.startswith(("60", "68", "11")):
+        return f"{bare}.SH"
+    if bare.startswith(("8", "4", "92")):
+        return f"{bare}.BJ"
+    return raw
+
+
+@read_router.get("/ladder/reasoning", operation_id="limit_up_reasoning", tags=[MCP_READ_TAG])
+async def hermes_limit_up_reasoning(
+    symbol: str = Query(..., description="股票代码，支持 688023 或 688023.SH"),
+    date: Optional[str] = Query(None, description="交易日 YYYYMMDD，默认该股最新一条归因"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """获取个股涨停/炸板 AI 归因详情（复用连板天梯已有分析上下文）。
+
+    何时用：在连板天梯/涨停复盘中，需要读取某只股票此前生成的涨停归因、
+    龙头/中军/补涨跟风判定、新闻上下文与天梯字段时。
+    返回：``analysis``（原 reasoning 完整字段，含 tag/reason/core_reason/logic_chain/
+    sector_role/leader_*/core_*/follow_basis）、``news_context`` 以及当日
+    ``daily`` 天梯字段；未生成归因时返回 success=false。
+    """
+    ts_code = _normalize_limit_up_symbol(symbol)
+    if not ts_code:
+        return {"success": False, "error": "symbol 不能为空"}
+
+    target_date = str(date).replace("-", "").strip() if date else None
+    analysis_col = get_analyzer_db()["limit_up_analysis"]
+    query = {"symbol": ts_code}
+    if target_date:
+        query["date"] = target_date
+        doc = analysis_col.find_one(query)
+    else:
+        doc = analysis_col.find_one(query, sort=[("date", -1)])
+    if not doc:
+        return {
+            "success": False,
+            "symbol": ts_code,
+            "date": target_date,
+            "status": "not_found",
+            "message": f"{ts_code} 在 {target_date or '最新交易日'} 暂无涨停归因记录",
+        }
+
+    doc_date = doc.get("date")
+    daily = get_data_db()["daily_limit_up"].find_one(
+        {"symbol": ts_code, "date": doc_date}
+    )
+    created_at = doc.get("created_at")
+    payload = {
+        "success": True,
+        "symbol": doc.get("symbol", ts_code),
+        "name": doc.get("name"),
+        "date": doc_date,
+        "industry": doc.get("industry"),
+        "stock_status": doc.get("stock_status"),
+        "analysis": doc.get("reasoning") or {},
+        "news_context": doc.get("news_context") or [],
+        "created_at": created_at.isoformat() if isinstance(created_at, datetime) else created_at,
+    }
+    if daily:
+        payload["daily"] = {
+            key: daily.get(key)
+            for key in (
+                "streak",
+                "prev_streak",
+                "status",
+                "primary_sector",
+                "limit_up_time",
+                "seal_amount",
+                "turnover_ratio",
+                "open_count",
+                "limit_reason",
+                "analysis",
+            )
+        }
+    return payload
 
 
 # ---------------------------------------------------------------------------
