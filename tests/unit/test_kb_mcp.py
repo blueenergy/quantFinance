@@ -28,6 +28,14 @@ class FakeClient:
         return SearchResponse(hits=self.hits)
 
 
+class FakeDataDb:
+    def __init__(self):
+        self._db = mongomock.MongoClient()["quant_data"]
+
+    def __getitem__(self, name):
+        return self._db[name]
+
+
 class FakeDb:
     def __init__(self):
         self._db = mongomock.MongoClient()["finance"]
@@ -62,6 +70,42 @@ def _hit():
 @pytest.fixture
 def app(monkeypatch):
     monkeypatch.setattr(hq, "db", FakeDb())
+    data = FakeDataDb()
+    data["research_facts"].insert_many(
+        [
+            {
+                "fact_id": "f-b01",
+                "doc_id": "B01",
+                "ts_code": "600519.SH",
+                "period": "20261231",
+                "period_basis": "forecast",
+                "metric": "revenue",
+                "caliber": "reported",
+                "unit": "CNY",
+                "currency": "CNY",
+                "value_num": "175300000000",
+                "value_cny": "175300000000",
+                "page": 2,
+                "quote": "2026E 营业收入 1753 亿元",
+            },
+            {
+                "fact_id": "f-b02",
+                "doc_id": "B02",
+                "ts_code": "600519.SH",
+                "period": "20261231",
+                "period_basis": "forecast",
+                "metric": "revenue",
+                "caliber": "reported",
+                "unit": "CNY",
+                "currency": "CNY",
+                "value_num": "174700000000",
+                "value_cny": "174700000000",
+                "page": 2,
+                "quote": "2026E 营业收入 1747 亿元",
+            },
+        ]
+    )
+    monkeypatch.setattr(hq, "data_db", data)
     monkeypatch.setattr(
         "services.kb.config.get_settings", lambda: KbSettings(weknora_kb_id=KB)
     )
@@ -113,7 +157,30 @@ def test_kb_tools_are_read_only():
         for route in hq.read_router.routes
         if getattr(route, "operation_id", None)
     }
-    assert {"knowledge_search", "knowledge_get", "knowledge_list_collections"} <= operations
+    assert {
+        "knowledge_search",
+        "knowledge_get",
+        "knowledge_list_collections",
+        "knowledge_compare",
+    } <= operations
     # no write/upload surface on the read router
     paths = {route.path for route in hq.read_router.routes}
     assert not any("upload" in path for path in paths)
+
+
+def test_knowledge_compare_tool_returns_deterministic_diff(app):
+    client = TestClient(app)
+    resp = client.get(
+        "/api/hermes-tools/knowledge/compare",
+        params=[
+            ("left_doc_ids", "B01"),
+            ("right_doc_ids", "B02"),
+            ("ts_code", "600519.SH"),
+            ("period", "2026-12-31"),
+        ],
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["success"] is True
+    assert body["diff"]["summary"]["value_diff"] == 1
+    assert body["diff"]["items"][0]["abs_diff"] == "600000000"

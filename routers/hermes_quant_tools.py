@@ -71,6 +71,7 @@ import logging
 import math
 import os
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -7574,3 +7575,69 @@ async def knowledge_list_collections(
             }
         ],
     }
+
+@read_router.get(
+    "/knowledge/compare",
+    operation_id="knowledge_compare",
+    tags=[MCP_READ_TAG],
+)
+async def knowledge_compare(
+    left_doc_ids: List[str] = Query(..., description="左侧文档 ID 列表"),
+    right_doc_ids: List[str] = Query(..., description="右侧文档 ID 列表"),
+    ts_code: Optional[str] = Query(None, description="证券代码，如 600519.SH"),
+    period: Optional[str] = Query(None, description="报告期，如 2025-12-31"),
+    metrics: Optional[List[str]] = Query(None, description="限定指标名列表"),
+    absolute_tolerance: str = Query("0", description="绝对容差（Decimal 字符串）"),
+    relative_tolerance: str = Query("0", description="相对容差（Decimal 字符串）"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """对比两份/多份文档的结构化 research_facts，返回确定性 diff（只读）。
+
+    何时用：需要比较研报预测差异、实际值 vs 预测/预告、业绩快报 vs 年报时。
+    何时不用：需要生成自然语言解释/落库对比报告时用 /api/kb/compare。
+    返回：diff JSON（match/value_diff/missing/completions 等）；不调用 LLM、不写报告。
+    """
+    from services.kb import audit as kb_audit
+    from services.kb.compare_report import load_side_facts
+    from services.kb.fact_diff import diff_facts
+
+    started = time.monotonic()
+    request_id = kb_audit.new_request_id()
+    collection = data_db["research_facts"]
+    left_facts = load_side_facts(
+        collection,
+        doc_ids=list(left_doc_ids or []),
+        ts_code=ts_code,
+        period=period,
+        metrics=metrics,
+    )
+    right_facts = load_side_facts(
+        collection,
+        doc_ids=list(right_doc_ids or []),
+        ts_code=ts_code,
+        period=period,
+        metrics=metrics,
+    )
+    try:
+        diff = diff_facts(
+            left_facts,
+            right_facts,
+            absolute_tolerance=absolute_tolerance,
+            relative_tolerance=relative_tolerance,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"invalid diff input: {exc}") from exc
+    kb_audit.write_audit(
+        {
+            "request_id": request_id,
+            "user_id": "mcp",
+            "endpoint": "mcp_knowledge_compare",
+            "query": f"compare:{left_doc_ids}->{right_doc_ids}",
+            "filters": {"ts_code": ts_code, "period": period, "metrics": metrics},
+            "retrieved_doc_ids": list(left_doc_ids) + list(right_doc_ids),
+            "hit_count": diff.get("summary", {}).get("items"),
+            "latency_ms": int((time.monotonic() - started) * 1000),
+        },
+        collection=db["kb_audit"],
+    )
+    return {"success": True, "request_id": request_id, "diff": diff}

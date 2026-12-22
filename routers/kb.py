@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from auth import get_current_active_user, get_current_admin_user
 from services.kb import audit as kb_audit
+from services.kb import compare_report as kb_compare
 from services.kb import ingest as kb_ingest
 from services.kb import metadata as kb_metadata
 from services.kb import qa as kb_qa
@@ -74,6 +75,19 @@ class KbQaRequest(KbSearchRequest):
     pass
 
 
+class KbCompareRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    left_doc_ids: List[str] = Field(..., min_length=1, max_length=20)
+    right_doc_ids: List[str] = Field(..., min_length=1, max_length=20)
+    ts_code: Optional[str] = Field(None, max_length=20)
+    period: Optional[str] = Field(None, max_length=20)
+    metrics: Optional[List[str]] = Field(None, max_length=50)
+    explain: bool = True
+    absolute_tolerance: str = Field("0", max_length=40)
+    relative_tolerance: str = Field("0", max_length=40)
+
+
 def make_client(settings: KbSettings) -> WeKnoraClient:
     """Factory indirection so unit tests can inject a fake client."""
     return WeKnoraClient(settings)
@@ -95,6 +109,18 @@ def _audit_collection():
     from db import db as finance_db
 
     return finance_db["kb_audit"]
+
+
+def _facts_collection():
+    from db import data_db
+
+    return data_db["research_facts"]
+
+
+def _reports_collection():
+    from db import db as finance_db
+
+    return finance_db["kb_compare_reports"]
 
 
 def _user_id(user: Dict[str, Any]) -> str:
@@ -429,6 +455,101 @@ async def kb_reparse_document(
         {"$set": {"status": "pending", "updated_at": now}},
     )
     return {"success": True, "doc_id": doc_id, "job_id": job_id, "status": "queued"}
+
+
+@router.post("/compare")
+async def kb_compare_endpoint(
+    body: KbCompareRequest,
+    current_user: dict = Depends(get_current_active_user),
+):
+    from decimal import Decimal, InvalidOperation
+
+    for value in (body.absolute_tolerance, body.relative_tolerance):
+        try:
+            tol = Decimal(str(value))
+        except InvalidOperation as exc:
+            raise HTTPException(status_code=422, detail="invalid tolerance") from exc
+        if not tol.is_finite() or tol < 0:
+            raise HTTPException(status_code=422, detail="tolerance must be >= 0")
+    settings = get_settings()
+    try:
+        report = await kb_compare.build_compare_report(
+            left_doc_ids=body.left_doc_ids,
+            right_doc_ids=body.right_doc_ids,
+            facts_collection=_facts_collection(),
+            reports_collection=_reports_collection(),
+            user=current_user,
+            settings=settings,
+            ts_code=body.ts_code,
+            period=body.period,
+            metrics=body.metrics,
+            explain=body.explain,
+            absolute_tolerance=body.absolute_tolerance,
+            relative_tolerance=body.relative_tolerance,
+        )
+    except LlmNotConfigured:
+        # build_compare_report never raises for LLM configuration; kept for
+        # defensive parity with other KB endpoints.
+        raise HTTPException(status_code=503, detail="llm not configured")
+    kb_audit.write_audit(
+        {
+            "request_id": report.get("request_id"),
+            "user_id": _user_id(current_user),
+            "endpoint": "compare",
+            "query": f"compare:{body.left_doc_ids}->{body.right_doc_ids}",
+            "filters": report.get("request") or {},
+            "allowed_doc_count": len(body.left_doc_ids) + len(body.right_doc_ids),
+            "retrieved_doc_ids": list(body.left_doc_ids) + list(body.right_doc_ids),
+            "hit_count": (report.get("diff") or {}).get("summary", {}).get("items"),
+            "citations": [],
+            "refused": False,
+            "refusal_reason": "",
+            "fabricated_numbers": report.get("fabricated_numbers") or [],
+            "latency_ms": report.get("latency_ms"),
+            "model": report.get("model"),
+            "fallback_used": bool(report.get("fallback_used")),
+        },
+        collection=_audit_collection(),
+    )
+    return {
+        "success": True,
+        "report_id": report["report_id"],
+        "request_id": report["request_id"],
+        **report,
+    }
+
+
+@router.get("/compare/{report_id}")
+async def kb_get_compare_report(
+    report_id: str,
+    current_user: dict = Depends(get_current_active_user),
+):
+    report = kb_compare.get_report(_reports_collection(), report_id)
+    if not report:
+        raise HTTPException(status_code=404, detail="compare report not found")
+    return {"success": True, "report": report}
+
+
+@router.get("/facts")
+async def kb_list_facts(
+    ts_code: Optional[str] = Query(None),
+    period: Optional[str] = Query(None),
+    metric: Optional[str] = Query(None),
+    doc_id: Optional[str] = Query(None),
+    review_status: Optional[str] = Query(None),
+    limit: int = Query(200, ge=1, le=1000),
+    current_user: dict = Depends(get_current_active_user),
+):
+    rows = kb_compare.list_facts(
+        _facts_collection(),
+        ts_code=ts_code,
+        period=period,
+        metric=metric,
+        doc_id=doc_id,
+        review_status=review_status,
+        limit=limit,
+    )
+    return {"success": True, "total": len(rows), "items": rows}
 
 
 def _max_upload_mb() -> int:
