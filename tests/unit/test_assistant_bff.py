@@ -1,5 +1,7 @@
 """Unit tests for Hermes BFF stream parsing (MVP)."""
 
+import asyncio
+
 from routers import assistant_bff
 from routers.assistant_bff import (
     ChatContextInput,
@@ -66,3 +68,34 @@ def test_context_from_request_sanitizes_details():
     )
     assert ctx["tab"] == "portfolio-research"
     assert ctx["details"] == {"job_id": "job-1"}
+
+
+def test_build_dsh_user_message_injects_page_summary(monkeypatch):
+    captured = {}
+
+    async def fake_summary(context, current_user):
+        captured["context"] = context
+        captured["user"] = current_user
+        return "【当前页面实时摘要】\nMARKER-SUMMARY"
+
+    monkeypatch.setattr(
+        assistant_bff.assistant_page_summaries,
+        "build_page_summary_fragment",
+        fake_summary,
+    )
+    message = asyncio.run(
+        assistant_bff._build_dsh_user_message(
+            "总结这个任务",
+            {"tab": "portfolio-research", "details": {"job_id": "job-1"}},
+            "user-1",
+            [],
+            current_user={"id": "user-1", "username": "alice"},
+        )
+    )
+    assert captured["context"]["tab"] == "portfolio-research"
+    assert captured["user"]["id"] == "user-1"
+    assert "【当前页面上下文】" in message
+    assert "MARKER-SUMMARY" in message
+    assert message.index("【当前页面上下文】") < message.index("MARKER-SUMMARY")
+    assert message.index("MARKER-SUMMARY") < message.index("【用户问题】")
+

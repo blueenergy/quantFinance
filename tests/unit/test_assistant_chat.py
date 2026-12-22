@@ -277,6 +277,50 @@ def test_stream_persists_messages_and_sends_history(monkeypatch, memory_store, a
     assert [m["role"] for m in detail["messages"]] == ["user", "assistant", "user", "assistant"]
 
 
+def test_stream_hermes_injects_page_summary(monkeypatch, memory_store, app_and_client):
+    _, client, _ = app_and_client
+    captured_bodies = []
+    captured_context = {}
+
+    monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "hermes")
+
+    async def fake_summary(context, current_user):
+        captured_context["context"] = context
+        captured_context["user"] = current_user
+        return "【当前页面实时摘要】\nMARKER-SUMMARY"
+
+    async def fake_stream(body):
+        captured_bodies.append(body)
+        yield {"type": "token", "content": "ok"}
+
+    monkeypatch.setattr(
+        assistant_bff.assistant_page_summaries,
+        "build_page_summary_fragment",
+        fake_summary,
+    )
+    monkeypatch.setattr(assistant_bff, "_hermes_stream_deltas", fake_stream)
+
+    resp = client.post(
+        "/api/assistant/chat/stream",
+        json={
+            "message": "解释当前任务结果",
+            "context": {
+                "tab": "portfolio-research",
+                "details": {"job_id": "job-1"},
+            },
+        },
+    )
+    assert resp.status_code == 200
+    assert captured_context["user"]["id"] == "user-1"
+    assert captured_context["context"]["details"] == {"job_id": "job-1"}
+    system_content = captured_bodies[0]["messages"][0]["content"]
+    assert "【当前页面上下文】" in system_content
+    assert "MARKER-SUMMARY" in system_content
+    assert system_content.index("【当前页面上下文】") < system_content.index(
+        "MARKER-SUMMARY"
+    )
+
+
 def test_stream_unknown_conversation_returns_404(monkeypatch, memory_store, app_and_client):
     _, client, _ = app_and_client
 

@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 
 from auth import get_current_active_user
 from services import assistant_chat as chat_store
+from services import assistant_page_summaries
 from services.analysis_history import build_user_analysis_history_payload
 from services.ladder_daily import build_daily_ladder_payload
 
@@ -816,17 +817,25 @@ async def _build_dsh_user_message(
     context: Dict[str, Any],
     uid: str,
     legacy_messages: List[Dict[str, Any]],
+    current_user: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Attach dashboard page/data context without changing DSH's own policy.
 
     DSH keeps its native persona, tools and permission model. Only the current
-    dashboard context, fetched ladder/analysis data, and pre-migration local
-    transcript are prepended to the user's prompt.
+    dashboard context, fetched page summary/ladder/analysis data, and
+    pre-migration local transcript are prepended to the user's prompt.
     """
     fragments: List[str] = []
     ctx_fragment = chat_store.context_fragment(context)
     if ctx_fragment:
         fragments.append(ctx_fragment)
+
+    summary_fragment = await assistant_page_summaries.build_page_summary_fragment(
+        context,
+        current_user if isinstance(current_user, dict) else {"id": uid},
+    )
+    if summary_fragment:
+        fragments.append(summary_fragment)
 
     if _should_inject_ladder_context(text, context.get("tab", "")):
         try:
@@ -1394,7 +1403,7 @@ async def chat_stream_hermes(
 
     if use_dsh:
         dsh_user_message = await _build_dsh_user_message(
-            text, context, uid, legacy_messages
+            text, context, uid, legacy_messages, current_user=current_user
         )
     else:
         if not history or history[-1].get("role") != "user":
@@ -1404,6 +1413,12 @@ async def chat_stream_hermes(
         ctx_fragment = chat_store.context_fragment(context)
         if ctx_fragment:
             system_fragments.append(ctx_fragment)
+
+        summary_fragment = await assistant_page_summaries.build_page_summary_fragment(
+            context, current_user
+        )
+        if summary_fragment:
+            system_fragments.append(summary_fragment)
 
         if _should_inject_ladder_context(text, context.get("tab", "")):
             try:
