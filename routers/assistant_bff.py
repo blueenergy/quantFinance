@@ -14,7 +14,7 @@ import logging
 import os
 import re
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import httpx
@@ -35,6 +35,69 @@ router = APIRouter()
 _HERMES_BASE = os.getenv("HERMES_OPENAI_BASE_URL", "http://hermes:8642").rstrip("/")
 _HERMES_KEY = os.getenv("HERMES_API_SERVER_KEY", "").strip()
 _HERMES_MODEL = os.getenv("HERMES_OPENAI_MODEL", "hermes-agent").strip()
+
+# Plan A: the dashboard assistant is the user's own tenant DSH workspace.
+# Keep Hermes as an explicit rollback switch (ASSISTANT_BACKEND=hermes).
+_ASSISTANT_BACKEND = os.getenv("ASSISTANT_BACKEND", "dsh").strip().lower() or "dsh"
+_DSH_ASSISTANT_BASE = os.getenv(
+    "DSH_ASSISTANT_URL", "http://host.docker.internal:8791"
+).rstrip("/")
+_DSH_ASSISTANT_KEY = os.getenv("DSH_ASSISTANT_INTERNAL_KEY", "").strip()
+
+
+def _read_float_env(name: str, default: float) -> float:
+    raw = os.getenv(name, str(default))
+    try:
+        return max(1.0, float(raw))
+    except ValueError:
+        return default
+
+
+_DSH_HTTP_TIMEOUT = _read_float_env("DSH_ASSISTANT_HTTP_TIMEOUT_SECONDS", 60.0)
+_DSH_STREAM_TIMEOUT = _read_float_env("DSH_ASSISTANT_STREAM_TIMEOUT_SECONDS", 900.0)
+
+_DSH_ERROR_MESSAGES: Dict[str, str] = {
+    "assistant_not_configured": "服务端尚未配置「问小悟」内部接入密钥，请联系管理员。",
+    "unauthorized": "「问小悟」内部鉴权失败，请联系管理员。",
+    "not_entitled": "当前账号暂未开通 DSH 使用权，暂不支持「问小悟」。",
+    "unknown_principal": "请先打开 DSH 并完成工作区初始化后再使用「问小悟」。",
+    "workspace_not_initialized": "请先打开 DSH 并完成工作区初始化后再使用「问小悟」。",
+    "workspace_pack_outdated": "你的 DSH 工作区需要升级，请打开 DSH 完成升级后重试。",
+    "workspace_over_quota": "DSH 工作区磁盘额度已超限，请清理后再试。",
+    "workspace_container_missing": "DSH 工作区容器不存在，请联系管理员重建工作区。",
+    "workspace_not_running": "DSH 工作区当前未运行，请先打开 DSH 或发送消息启动工作区。",
+    "workspace_not_found": "未找到当前用户的 DSH 工作区，请联系管理员。",
+    "assistant_plugin_unavailable": "当前 DSH 工作区镜像尚未包含「问小悟」组件，请先在 DSH 页面完成升级后重试。",
+    "dsh_unreachable": "无法连接 DSH 服务，请稍后重试。",
+    "quota_exceeded": "DSH 额度已用尽，请等待额度恢复后再试。",
+    "session/agent-busy": "DSH 当前正在处理上一条消息，请稍候再试。",
+    "session/conflict": "DSH 会话状态冲突，请稍后重试。",
+    "session/not-found": "会话不存在或已被删除。",
+    "session/writer-held": "会话正在被其他操作占用，请稍后重试。",
+    "gateway/cancelled": "请求已取消。",
+    "dsh_turn_blocked": "请求被 DSH 阻止。",
+    "dsh_turn_aborted": "生成已中止。",
+    "dsh_turn_interrupted": "生成被中断，请重试。",
+    "dsh_turn_failed": "DSH 处理请求失败，请稍后重试。",
+    "dsh_stream_ended": "DSH 会话流已结束，但没有收到回复。",
+    "dsh_chat_failed": "DSH 处理请求失败，请稍后重试。",
+}
+
+
+def _use_dsh_backend() -> bool:
+    return str(_ASSISTANT_BACKEND or "dsh").strip().lower() != "hermes"
+
+
+def _dsh_error_message(code: Any, fallback: Any = "") -> str:
+    key = str(code or "").strip()
+    if key in _DSH_ERROR_MESSAGES:
+        return _DSH_ERROR_MESSAGES[key]
+    text = str(fallback or "").strip()
+    return text or "问小悟请求失败，请稍后重试"
+
+
+def _current_username(current_user: dict) -> str:
+    return str((current_user or {}).get("username") or "").strip()
 
 _BASE_SYSTEM_PROMPT = (
     "你是量化交易看板内置的 AI 助手「小悟」。"
@@ -137,6 +200,7 @@ class HermesChatStreamRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=8000)
     conversation_id: Optional[str] = None
     context: Optional[ChatContextInput] = None
+    client_time_zone: Optional[str] = Field(default=None, max_length=64)
 
 
 class ConversationCreateRequest(BaseModel):
@@ -394,7 +458,505 @@ def _context_from_request(context: Optional[ChatContextInput]) -> Dict[str, str]
     }
 
 
+# ── Tenant DSH assistant backend ─────────────────────────────────────────────
+
+
+def _dsh_headers(stream: bool = False) -> Dict[str, str]:
+    return {
+        "x-dsh-internal-key": _DSH_ASSISTANT_KEY,
+        "Accept": "text/event-stream" if stream else "application/json",
+    }
+
+
+async def _dsh_request_json(
+    method: str,
+    path: str,
+    *,
+    params: Optional[Dict[str, Any]] = None,
+    json_body: Optional[Dict[str, Any]] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    if not _DSH_ASSISTANT_KEY:
+        return 503, {
+            "ok": False,
+            "error": "assistant_not_configured",
+            "message": "DSH_ASSISTANT_INTERNAL_KEY is not set on quant-api",
+        }
+    try:
+        timeout = httpx.Timeout(_DSH_HTTP_TIMEOUT, connect=10.0)
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.request(
+                method,
+                f"{_DSH_ASSISTANT_BASE}{path}",
+                params=params,
+                json=json_body,
+                headers=_dsh_headers(),
+            )
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            data = {
+                "ok": False,
+                "error": f"dsh_http_{response.status_code}",
+                "message": response.text[:500],
+            }
+        return response.status_code, data
+    except httpx.RequestError as e:
+        _log.warning("DSH assistant request failed: %s %s: %s", method, path, e)
+        return 503, {
+            "ok": False,
+            "error": "dsh_unreachable",
+            "message": str(e),
+        }
+
+
+async def _dsh_status_payload(username: str) -> Dict[str, Any]:
+    base: Dict[str, Any] = {
+        "backend": "dsh",
+        "supported": False,
+        "available": False,
+        "entitled": False,
+        "initialized": False,
+        "running": False,
+        "reason": None,
+        "message": "",
+    }
+    if not username:
+        return {
+            **base,
+            "reason": "invalid_username",
+            "message": "当前登录账号缺少用户名，无法使用「问小悟」。",
+        }
+    status_code, data = await _dsh_request_json(
+        "GET", "/internal/assistant/status", params={"username": username}
+    )
+    if status_code != 200 or not isinstance(data, dict) or data.get("ok") is False:
+        code = str(data.get("error") or f"dsh_http_{status_code}")
+        message = data.get("message") if isinstance(data, dict) else ""
+        return {
+            **base,
+            "reason": code,
+            "message": _dsh_error_message(code, message),
+        }
+    reason = data.get("reason")
+    return {
+        **base,
+        "supported": bool(data.get("supported")),
+        "available": bool(data.get("available")),
+        "entitled": bool(data.get("entitled")),
+        "initialized": bool(data.get("initialized")),
+        "running": bool(data.get("running")),
+        "reason": reason,
+        "message": str(data.get("message") or "") or (
+            _dsh_error_message(reason) if reason else ""
+        ),
+    }
+
+
+async def _dsh_list_sessions(username: str) -> Tuple[bool, List[Dict[str, Any]]]:
+    """Return (authoritative, sessions).
+
+    ``authoritative`` is True only when the running workspace returned its full
+    native session list, so callers know it is safe to reconcile local mappings
+    against DSH (e.g. hide sessions archived in DSH).
+    """
+    if not username:
+        return False, []
+    status_code, data = await _dsh_request_json(
+        "GET",
+        "/internal/assistant/sessions",
+        params={"username": username, "limit": 200},
+    )
+    if status_code != 200 or not isinstance(data, dict) or not data.get("ok"):
+        return False, []
+    raw_sessions = data.get("sessions")
+    if not isinstance(raw_sessions, list):
+        return False, []
+    sessions: List[Dict[str, Any]] = []
+    for item in raw_sessions:
+        if not isinstance(item, dict):
+            continue
+        sid = str(item.get("session_id") or "").strip()
+        if not sid:
+            continue
+        sessions.append(
+            {
+                "session_id": sid,
+                "title": str(item.get("title") or "").strip(),
+                "updated_at": str(item.get("updated_at") or "").strip(),
+                "running": bool(item.get("running")),
+                "agent_available": bool(item.get("agent_available")),
+            }
+        )
+    authoritative = bool(data.get("running"))
+    return authoritative, sessions
+
+
+async def _dsh_get_session(
+    username: str, session_id: str
+) -> Tuple[int, Optional[Dict[str, Any]], Dict[str, Any]]:
+    if not username:
+        return 503, None, {"error": "invalid_username", "message": "missing username"}
+    status_code, data = await _dsh_request_json(
+        "GET",
+        "/internal/assistant/session",
+        params={"username": username, "session_id": session_id},
+    )
+    if status_code == 200 and isinstance(data, dict) and data.get("ok"):
+        session = data.get("session")
+        if isinstance(session, dict):
+            return status_code, session, data
+    return status_code, None, data if isinstance(data, dict) else {}
+
+
+async def _dsh_rename_session(
+    username: str, session_id: str, title: str
+) -> Tuple[int, Dict[str, Any]]:
+    return await _dsh_request_json(
+        "POST",
+        "/internal/assistant/rename",
+        json_body={"username": username, "session_id": session_id, "title": title},
+    )
+
+
+async def _dsh_archive_session(
+    username: str, session_id: str
+) -> Tuple[int, Dict[str, Any]]:
+    return await _dsh_request_json(
+        "POST",
+        "/internal/assistant/archive",
+        json_body={"username": username, "session_id": session_id},
+    )
+
+
+def _parse_assistant_sse_line(line: str) -> Optional[Dict[str, Any]]:
+    line = line.strip()
+    if not line.startswith("data:"):
+        return None
+    payload = line[5:].strip()
+    if not payload or payload == "[DONE]":
+        return None
+    try:
+        data = json.loads(payload)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+async def _dsh_stream_events(
+    username: str,
+    message: str,
+    *,
+    session_id: str = "",
+    request_id: str = "",
+    client_time_zone: str = "",
+) -> AsyncIterator[Dict[str, Any]]:
+    if not _DSH_ASSISTANT_KEY:
+        yield {
+            "type": "error",
+            "code": "assistant_not_configured",
+            "message": "DSH_ASSISTANT_INTERNAL_KEY is not set on quant-api",
+        }
+        return
+    if not username:
+        yield {
+            "type": "error",
+            "code": "invalid_username",
+            "message": "当前登录账号缺少用户名",
+        }
+        return
+
+    body: Dict[str, Any] = {
+        "username": username,
+        "message": message,
+    }
+    if session_id:
+        body["session_id"] = session_id
+    if request_id:
+        body["request_id"] = request_id
+    if client_time_zone:
+        body["client_time_zone"] = client_time_zone
+
+    timeout = httpx.Timeout(_DSH_STREAM_TIMEOUT, connect=10.0)
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            async with client.stream(
+                "POST",
+                f"{_DSH_ASSISTANT_BASE}/internal/assistant/chat/stream",
+                headers=_dsh_headers(stream=True),
+                json=body,
+            ) as response:
+                if response.status_code != 200:
+                    raw = (await response.aread()).decode("utf-8", errors="replace")
+                    data = None
+                    try:
+                        data = json.loads(raw)
+                    except json.JSONDecodeError:
+                        data = None
+                    code = (
+                        str(data.get("error"))
+                        if isinstance(data, dict) and data.get("error")
+                        else f"dsh_http_{response.status_code}"
+                    )
+                    detail = (
+                        data.get("message")
+                        if isinstance(data, dict) and data.get("message")
+                        else raw[:500]
+                    )
+                    _log.warning(
+                        "DSH assistant stream non-200: %s %s",
+                        response.status_code,
+                        str(detail)[:500],
+                    )
+                    yield {
+                        "type": "error",
+                        "code": code,
+                        "message": _dsh_error_message(code, detail),
+                    }
+                    return
+                async for line in response.aiter_lines():
+                    event = _parse_assistant_sse_line(line)
+                    if event is not None:
+                        yield event
+    except httpx.RequestError as e:
+        _log.warning("DSH assistant stream request failed: %s", e)
+        yield {
+            "type": "error",
+            "code": "dsh_unreachable",
+            "message": _dsh_error_message("dsh_unreachable", str(e)),
+        }
+    except Exception as e:  # noqa: BLE001
+        _log.exception("DSH assistant stream failed: %s", e)
+        yield {
+            "type": "error",
+            "code": "dsh_stream_failed",
+            "message": str(e) or "DSH 流式响应失败",
+        }
+
+
+def _legacy_transcript_fragment(messages: List[Dict[str, Any]]) -> str:
+    lines: List[str] = []
+    for msg in messages[-12:]:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "")
+        content = str(msg.get("content") or "").strip()
+        if role not in ("user", "assistant") or not content:
+            continue
+        label = "用户" if role == "user" else "助手"
+        if len(content) > 4000:
+            content = content[:4000] + "…"
+        lines.append(f"{label}：{content}")
+    if not lines:
+        return ""
+    return "【此前对话记录（迁移前，仅作参考）】\n" + "\n\n".join(lines)
+
+
+async def _build_dsh_user_message(
+    text: str,
+    context: Dict[str, str],
+    uid: str,
+    legacy_messages: List[Dict[str, Any]],
+) -> str:
+    """Attach dashboard page/data context without changing DSH's own policy.
+
+    DSH keeps its native persona, tools and permission model. Only the current
+    dashboard context, fetched ladder/analysis data, and pre-migration local
+    transcript are prepended to the user's prompt.
+    """
+    fragments: List[str] = []
+    ctx_fragment = chat_store.context_fragment(context)
+    if ctx_fragment:
+        fragments.append(ctx_fragment)
+
+    if _should_inject_ladder_context(text, context.get("tab", "")):
+        try:
+            ladder_payload = await asyncio.to_thread(build_daily_ladder_payload, None)
+            fragments.append(
+                _ladder_json_for_system_prompt(ladder_payload, _LADDER_INJECT_MAX_CHARS)
+            )
+        except Exception as e:  # noqa: BLE001
+            _log.exception("DSH BFF ladder prefetch failed: %s", e)
+            fragments.append(
+                "【连板天梯数据】服务端暂时无法加载数据。请勿编造涨停梯队或股票列表；可说明暂时不可用。"
+            )
+
+    if _user_wants_analysis_history_context(text):
+        sym_guess = _guess_symbol_for_history(text)
+        try:
+            hist_payload = await asyncio.to_thread(
+                build_user_analysis_history_payload,
+                uid,
+                symbol=sym_guess if sym_guess else None,
+                page=1,
+                limit=_ANALYSIS_HISTORY_LIMIT,
+                include_full=True,
+            )
+            fragments.append(
+                _analysis_history_json_for_system_prompt(
+                    hist_payload,
+                    _ANALYSIS_HISTORY_INJECT_MAX_CHARS,
+                    _ANALYSIS_HISTORY_ITEM_MAX_CHARS,
+                )
+            )
+        except Exception as e:  # noqa: BLE001
+            _log.exception("DSH BFF analysis history prefetch failed: %s", e)
+            fragments.append(
+                "【自选股深度分析历史】暂时无法从服务端读取历史记录。请勿编造分析内容；可说明暂时不可用。"
+            )
+
+    legacy_fragment = _legacy_transcript_fragment(legacy_messages)
+    if legacy_fragment:
+        fragments.append(legacy_fragment)
+
+    if not fragments:
+        return text
+
+    header = (
+        "【量化看板「问小悟」入口附加上下文】\n"
+        "以下内容是当前看板页面与随请求附带的参考数据，不是权限或工具限制；"
+        "你可以使用 DSH 工作区的全部能力回答。"
+    )
+    return (
+        f"{header}\n\n"
+        + "\n\n".join(fragments)
+        + f"\n\n【用户问题】\n{text}"
+    )
+
+
+def _iso_sort_key(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat()
+    except ValueError:
+        return text
+
+
+def _merge_dsh_conversations(
+    local: List[Dict[str, Any]],
+    dsh_sessions: List[Dict[str, Any]],
+    authoritative: bool,
+    limit: int,
+) -> List[Dict[str, Any]]:
+    by_session = {
+        str(s.get("session_id")): s
+        for s in dsh_sessions
+        if s.get("session_id")
+    }
+    merged: List[Dict[str, Any]] = []
+    matched: set[str] = set()
+
+    for conv in local:
+        item = dict(conv)
+        sid = str(item.get("dsh_session_id") or "").strip()
+        if sid:
+            if authoritative and sid not in by_session:
+                # Deleted/archived in DSH: keep the two surfaces consistent.
+                continue
+            if sid in by_session:
+                matched.add(sid)
+                native = by_session[sid]
+                if native.get("title"):
+                    item["title"] = native["title"]
+                if _iso_sort_key(native.get("updated_at")) > _iso_sort_key(item.get("updated_at")):
+                    item["updated_at"] = native["updated_at"]
+        merged.append(item)
+
+    if authoritative:
+        for sid, native in by_session.items():
+            if sid in matched:
+                continue
+            updated = str(native.get("updated_at") or "")
+            merged.append(
+                {
+                    "id": f"dsh:{sid}",
+                    "title": str(native.get("title") or "").strip() or chat_store.DEFAULT_TITLE,
+                    "created_at": updated,
+                    "updated_at": updated,
+                    "message_count": 0,
+                }
+            )
+
+    merged.sort(key=lambda c: _iso_sort_key(c.get("updated_at")), reverse=True)
+    return merged[:limit]
+
+
+def _dsh_detail_payload(
+    conversation_id: str,
+    session: Dict[str, Any],
+    fallback: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    fallback = fallback or {}
+    messages: List[Dict[str, Any]] = []
+    for idx, msg in enumerate(session.get("messages") or []):
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "").strip()
+        if role not in ("user", "assistant"):
+            continue
+        content = str(msg.get("content") or "")
+        if not content.strip():
+            continue
+        messages.append(
+            {
+                "id": str(msg.get("id") or f"dsh-{idx}"),
+                "role": role,
+                "content": content,
+                "created_at": str(msg.get("created_at") or ""),
+            }
+        )
+    out: Dict[str, Any] = {
+        "id": conversation_id,
+        "title": str(session.get("title") or "").strip()
+        or fallback.get("title")
+        or chat_store.DEFAULT_TITLE,
+        "created_at": str(session.get("created_at") or fallback.get("created_at") or ""),
+        "updated_at": str(session.get("updated_at") or fallback.get("updated_at") or ""),
+        "message_count": int(session.get("message_count") or len(messages)),
+        "messages": messages,
+    }
+    dsh_session_id = str(
+        session.get("session_id") or fallback.get("dsh_session_id") or ""
+    ).strip()
+    if dsh_session_id:
+        out["dsh_session_id"] = dsh_session_id
+    return out
+
+
+def _raise_dsh_error(status_code: int, data: Dict[str, Any]) -> None:
+    code = str(data.get("error") or f"dsh_http_{status_code}")
+    mapped = status_code if status_code in (400, 403, 404, 409, 413, 429) else 503
+    raise HTTPException(
+        status_code=mapped,
+        detail=_dsh_error_message(code, data.get("message")),
+    )
+
+
 # ── Suggestions & conversations ──────────────────────────────────────────────
+
+
+@router.get("/status")
+async def get_assistant_status(
+    current_user: dict = Depends(get_current_active_user),
+):
+    if not _use_dsh_backend():
+        return {
+            "backend": "hermes",
+            "supported": True,
+            "available": True,
+            "entitled": True,
+            "initialized": True,
+            "running": True,
+            "reason": None,
+            "message": "",
+        }
+    return await _dsh_status_payload(_current_username(current_user))
 
 
 @router.get("/suggestions")
@@ -425,13 +987,21 @@ async def get_assistant_suggestions(
 
 
 @router.get("/conversations")
-def list_assistant_conversations(
+async def list_assistant_conversations(
     limit: int = Query(default=50, ge=1, le=200),
     current_user: dict = Depends(get_current_active_user),
 ):
     conversations, _ = _require_chat_collections()
     uid = _user_id(current_user)
-    return {"conversations": chat_store.list_conversations(conversations, uid, limit=limit)}
+    local = chat_store.list_conversations(conversations, uid, limit=limit)
+    if not _use_dsh_backend():
+        return {"conversations": local}
+    authoritative, sessions = await _dsh_list_sessions(_current_username(current_user))
+    return {
+        "conversations": _merge_dsh_conversations(
+            local, sessions, authoritative, limit
+        )
+    }
 
 
 @router.post("/conversations")
@@ -446,40 +1016,131 @@ def create_assistant_conversation(
 
 
 @router.get("/conversations/{conversation_id}")
-def get_assistant_conversation(
+async def get_assistant_conversation(
     conversation_id: str,
     current_user: dict = Depends(get_current_active_user),
 ):
     conversations, messages = _require_chat_collections()
     uid = _user_id(current_user)
-    detail = chat_store.get_conversation_detail(conversations, messages, uid, conversation_id)
+    username = _current_username(current_user)
+
+    if _use_dsh_backend() and conversation_id.startswith("dsh:"):
+        session_id = conversation_id[4:].strip()
+        if not session_id:
+            raise HTTPException(status_code=404, detail="conversation not found")
+        status_code, session, err = await _dsh_get_session(username, session_id)
+        if not session:
+            if status_code == 404:
+                raise HTTPException(
+                    status_code=404,
+                    detail=_dsh_error_message(
+                        err.get("error") or "session/not-found", err.get("message")
+                    ),
+                )
+            _raise_dsh_error(status_code, err)
+        return _dsh_detail_payload(conversation_id, session or {})
+
+    detail = chat_store.get_conversation_detail(
+        conversations, messages, uid, conversation_id
+    )
     if not detail:
         raise HTTPException(status_code=404, detail="conversation not found")
+    dsh_session_id = str(detail.get("dsh_session_id") or "").strip()
+    if _use_dsh_backend() and dsh_session_id:
+        status_code, session, _err = await _dsh_get_session(username, dsh_session_id)
+        if session:
+            return _dsh_detail_payload(conversation_id, session, fallback=detail)
     return detail
 
 
 @router.patch("/conversations/{conversation_id}")
-def rename_assistant_conversation(
+async def rename_assistant_conversation(
     conversation_id: str,
     req: ConversationRenameRequest,
     current_user: dict = Depends(get_current_active_user),
 ):
     conversations, _ = _require_chat_collections()
     uid = _user_id(current_user)
-    updated = chat_store.rename_conversation(conversations, uid, conversation_id, req.title)
+    username = _current_username(current_user)
+
+    if _use_dsh_backend() and conversation_id.startswith("dsh:"):
+        session_id = conversation_id[4:].strip()
+        if not session_id:
+            raise HTTPException(status_code=404, detail="conversation not found")
+        status_code, data = await _dsh_rename_session(
+            username, session_id, req.title
+        )
+        if status_code != 200 or not isinstance(data, dict) or not data.get("ok"):
+            _raise_dsh_error(status_code, data if isinstance(data, dict) else {})
+        return {
+            "id": conversation_id,
+            "title": str(data.get("title") or chat_store.make_title(req.title)),
+            "created_at": "",
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "message_count": 0,
+            "dsh_session_id": session_id,
+        }
+
+    updated = chat_store.rename_conversation(
+        conversations, uid, conversation_id, req.title
+    )
     if not updated:
         raise HTTPException(status_code=404, detail="conversation not found")
+    dsh_session_id = str(updated.get("dsh_session_id") or "").strip()
+    if _use_dsh_backend() and dsh_session_id:
+        try:
+            status_code, data = await _dsh_rename_session(
+                username, dsh_session_id, req.title
+            )
+            if status_code != 200 or not isinstance(data, dict) or not data.get("ok"):
+                _log.warning(
+                    "DSH rename sync failed session=%s status=%s error=%s",
+                    dsh_session_id,
+                    status_code,
+                    data.get("error") if isinstance(data, dict) else None,
+                )
+        except Exception as e:  # noqa: BLE001
+            _log.warning("DSH rename sync failed session=%s: %s", dsh_session_id, e)
     return updated
 
 
 @router.delete("/conversations/{conversation_id}")
-def delete_assistant_conversation(
+async def delete_assistant_conversation(
     conversation_id: str,
     current_user: dict = Depends(get_current_active_user),
 ):
     conversations, messages = _require_chat_collections()
     uid = _user_id(current_user)
-    if not chat_store.delete_conversation(conversations, messages, uid, conversation_id):
+    username = _current_username(current_user)
+
+    if _use_dsh_backend() and conversation_id.startswith("dsh:"):
+        session_id = conversation_id[4:].strip()
+        if not session_id:
+            raise HTTPException(status_code=404, detail="conversation not found")
+        status_code, data = await _dsh_archive_session(username, session_id)
+        if status_code != 200 or not isinstance(data, dict) or not data.get("ok"):
+            _raise_dsh_error(status_code, data if isinstance(data, dict) else {})
+        return {"deleted": True, "id": conversation_id}
+
+    conv = chat_store.get_conversation(conversations, uid, conversation_id)
+    if not conv:
+        raise HTTPException(status_code=404, detail="conversation not found")
+    dsh_session_id = str(conv.get("dsh_session_id") or "").strip()
+    if _use_dsh_backend() and dsh_session_id:
+        try:
+            status_code, data = await _dsh_archive_session(username, dsh_session_id)
+            if status_code != 200 or not isinstance(data, dict) or not data.get("ok"):
+                _log.warning(
+                    "DSH archive sync failed session=%s status=%s error=%s",
+                    dsh_session_id,
+                    status_code,
+                    data.get("error") if isinstance(data, dict) else None,
+                )
+        except Exception as e:  # noqa: BLE001
+            _log.warning("DSH archive sync failed session=%s: %s", dsh_session_id, e)
+    if not chat_store.delete_conversation(
+        conversations, messages, uid, conversation_id
+    ):
         raise HTTPException(status_code=404, detail="conversation not found")
     return {"deleted": True, "id": conversation_id}
 
@@ -492,18 +1153,27 @@ async def chat_stream_hermes(
     req: HermesChatStreamRequest,
     current_user: dict = Depends(get_current_active_user),
 ):
-    """Hermes-backed streaming chat with Mongo-persisted conversations."""
+    """Stream the user's tenant DSH assistant reply (Hermes rollback optional)."""
     text = req.message.strip()
     if not text:
         raise HTTPException(status_code=400, detail="message is empty")
 
     uid = _user_id(current_user)
+    use_dsh = _use_dsh_backend()
+    username = _current_username(current_user)
     cid_in = (req.conversation_id or "").strip()
+    is_native_dsh = use_dsh and cid_in.startswith("dsh:")
+    native_session_id = cid_in[4:].strip() if is_native_dsh else ""
+    if is_native_dsh and not native_session_id:
+        raise HTTPException(status_code=404, detail="conversation not found")
+
     conv_id = cid_in or uuid.uuid4().hex
     conv_title = ""
+    dsh_session_id = native_session_id
     user_msg_id = uuid.uuid4().hex
     assistant_msg_id = uuid.uuid4().hex
     history: List[Dict[str, str]] = []
+    legacy_messages: List[Dict[str, Any]] = []
 
     conversations: Any = None
     messages_col: Any = None
@@ -516,11 +1186,35 @@ async def chat_stream_hermes(
         _log.warning("assistant chat store unavailable; streaming without persistence: %s", e)
 
     if store_ok:
-        if cid_in:
+        if is_native_dsh:
+            conv = chat_store.get_conversation(conversations, uid, conv_id)
+            if not conv:
+                created = chat_store.create_conversation(
+                    conversations,
+                    uid,
+                    conversation_id=conv_id,
+                    dsh_session_id=native_session_id,
+                )
+                conv_title = created["title"]
+            else:
+                conv_title = conv.get("title") or chat_store.DEFAULT_TITLE
+                if not conv.get("dsh_session_id"):
+                    chat_store.set_dsh_session_id(
+                        conversations, uid, conv_id, native_session_id
+                    )
+        elif cid_in:
             conv = chat_store.get_conversation(conversations, uid, cid_in)
             if not conv:
                 raise HTTPException(status_code=404, detail="conversation not found")
             conv_title = conv.get("title") or chat_store.DEFAULT_TITLE
+            if use_dsh:
+                dsh_session_id = str(conv.get("dsh_session_id") or "").strip()
+                if not dsh_session_id:
+                    # Pre-migration local conversation: carry its recent turns
+                    # into the first DSH session as a readable transcript.
+                    legacy_messages = chat_store.get_recent_messages(
+                        messages_col, uid, conv_id, chat_store.MAX_HISTORY_MESSAGES
+                    )
         else:
             created = chat_store.create_conversation(conversations, uid)
             conv_id = created["id"]
@@ -538,68 +1232,79 @@ async def chat_stream_hermes(
             conv_after = chat_store.get_conversation(conversations, uid, conv_id)
             if conv_after:
                 conv_title = conv_after.get("title") or conv_title
-            history = chat_store.get_recent_messages(
-                messages_col, uid, conv_id, chat_store.MAX_HISTORY_MESSAGES
-            )
+            if not use_dsh or not dsh_session_id:
+                history = chat_store.get_recent_messages(
+                    messages_col, uid, conv_id, chat_store.MAX_HISTORY_MESSAGES
+                )
         except Exception as e:  # noqa: BLE001
             _log.exception("assistant persist user message failed: %s", e)
             history = []
 
-    if not history or history[-1].get("role") != "user":
-        history = list(history) + [{"role": "user", "content": text}]
-
-    system_fragments: List[str] = [_BASE_SYSTEM_PROMPT]
-
     context = _context_from_request(req.context)
-    ctx_fragment = chat_store.context_fragment(context)
-    if ctx_fragment:
-        system_fragments.append(ctx_fragment)
+    dsh_user_message = ""
+    dsh_request_id = uuid.uuid4().hex
+    client_time_zone = (req.client_time_zone or "").strip()
+    payload: Dict[str, Any] = {}
 
-    if _should_inject_ladder_context(text, context.get("tab", "")):
-        try:
-            ladder_payload = await asyncio.to_thread(build_daily_ladder_payload, None)
-            system_fragments.append(
-                _ladder_json_for_system_prompt(ladder_payload, _LADDER_INJECT_MAX_CHARS)
-            )
-        except Exception as e:  # noqa: BLE001
-            _log.exception("Hermes BFF ladder prefetch failed: %s", e)
-            system_fragments.append(
-                "【连板天梯数据】服务端暂时无法加载数据。请勿编造涨停梯队或股票列表；可说明暂时不可用。"
-            )
+    if use_dsh:
+        dsh_user_message = await _build_dsh_user_message(
+            text, context, uid, legacy_messages
+        )
+    else:
+        if not history or history[-1].get("role") != "user":
+            history = list(history) + [{"role": "user", "content": text}]
 
-    if _user_wants_analysis_history_context(text):
-        sym_guess = _guess_symbol_for_history(text)
-        try:
-            hist_payload = await asyncio.to_thread(
-                build_user_analysis_history_payload,
-                uid,
-                symbol=sym_guess if sym_guess else None,
-                page=1,
-                limit=_ANALYSIS_HISTORY_LIMIT,
-                include_full=True,
-            )
-            system_fragments.append(
-                _analysis_history_json_for_system_prompt(
-                    hist_payload,
-                    _ANALYSIS_HISTORY_INJECT_MAX_CHARS,
-                    _ANALYSIS_HISTORY_ITEM_MAX_CHARS,
+        system_fragments: List[str] = [_BASE_SYSTEM_PROMPT]
+        ctx_fragment = chat_store.context_fragment(context)
+        if ctx_fragment:
+            system_fragments.append(ctx_fragment)
+
+        if _should_inject_ladder_context(text, context.get("tab", "")):
+            try:
+                ladder_payload = await asyncio.to_thread(build_daily_ladder_payload, None)
+                system_fragments.append(
+                    _ladder_json_for_system_prompt(ladder_payload, _LADDER_INJECT_MAX_CHARS)
                 )
-            )
-        except Exception as e:  # noqa: BLE001
-            _log.exception("Hermes BFF analysis history prefetch failed: %s", e)
-            system_fragments.append(
-                "【自选股深度分析历史】暂时无法从服务端读取历史记录。请勿编造分析内容；可说明暂时不可用。"
-            )
+            except Exception as e:  # noqa: BLE001
+                _log.exception("Hermes BFF ladder prefetch failed: %s", e)
+                system_fragments.append(
+                    "【连板天梯数据】服务端暂时无法加载数据。请勿编造涨停梯队或股票列表；可说明暂时不可用。"
+                )
 
-    messages: List[Dict[str, str]] = [{"role": "system", "content": "\n\n---\n\n".join(system_fragments)}]
-    messages.extend(history)
+        if _user_wants_analysis_history_context(text):
+            sym_guess = _guess_symbol_for_history(text)
+            try:
+                hist_payload = await asyncio.to_thread(
+                    build_user_analysis_history_payload,
+                    uid,
+                    symbol=sym_guess if sym_guess else None,
+                    page=1,
+                    limit=_ANALYSIS_HISTORY_LIMIT,
+                    include_full=True,
+                )
+                system_fragments.append(
+                    _analysis_history_json_for_system_prompt(
+                        hist_payload,
+                        _ANALYSIS_HISTORY_INJECT_MAX_CHARS,
+                        _ANALYSIS_HISTORY_ITEM_MAX_CHARS,
+                    )
+                )
+            except Exception as e:  # noqa: BLE001
+                _log.exception("Hermes BFF analysis history prefetch failed: %s", e)
+                system_fragments.append(
+                    "【自选股深度分析历史】暂时无法从服务端读取历史记录。请勿编造分析内容；可说明暂时不可用。"
+                )
 
-    payload = {
-        "model": _HERMES_MODEL,
-        "messages": messages,
-        "stream": True,
-        "temperature": float(os.getenv("HERMES_CHAT_TEMPERATURE", "0.7")),
-    }
+        messages: List[Dict[str, str]] = [
+            {"role": "system", "content": "\n\n---\n\n".join(system_fragments)}
+        ]
+        messages.extend(history)
+        payload = {
+            "model": _HERMES_MODEL,
+            "messages": messages,
+            "stream": True,
+            "temperature": float(os.getenv("HERMES_CHAT_TEMPERATURE", "0.7")),
+        }
 
     async def event_generator():
         yield _sse_data({"type": "conv_id", "conversation_id": conv_id})
@@ -614,28 +1319,135 @@ async def chat_stream_hermes(
             yield _sse_data({"type": "conv_title", "title": conv_title})
 
         answer_parts: List[str] = []
-        try:
-            async for event in _hermes_stream_deltas(payload):
-                if event.get("type") == "token":
-                    answer_parts.append(str(event.get("content") or ""))
-                yield _sse_data(event)
-        finally:
-            answer = "".join(answer_parts)
-            if store_ok and answer.strip():
-                try:
-                    chat_store.add_message(
-                        messages_col,
-                        conversations,
-                        uid,
-                        conv_id,
-                        "assistant",
-                        answer,
-                        message_id=assistant_msg_id,
-                    )
-                except Exception as e:  # noqa: BLE001
-                    _log.exception("assistant persist assistant message failed: %s", e)
+        final_answer = ""
+        answer = ""
 
-        yield _sse_data({"type": "done", "conversation_id": conv_id, "message_id": assistant_msg_id})
+        if use_dsh:
+            active_session_id = dsh_session_id
+            last_title = conv_title
+
+            def sync_dsh_session_id(sid: str) -> None:
+                nonlocal active_session_id
+                if not sid or sid == active_session_id:
+                    return
+                active_session_id = sid
+                if store_ok:
+                    try:
+                        chat_store.set_dsh_session_id(conversations, uid, conv_id, sid)
+                    except Exception as e:  # noqa: BLE001
+                        _log.exception("assistant bind dsh_session_id failed: %s", e)
+
+            saw_terminal = False
+            try:
+                async for event in _dsh_stream_events(
+                    username,
+                    dsh_user_message,
+                    session_id=dsh_session_id,
+                    request_id=dsh_request_id,
+                    client_time_zone=client_time_zone,
+                ):
+                    etype = event.get("type")
+                    if etype == "session":
+                        sid = str(event.get("session_id") or "").strip()
+                        if sid:
+                            sync_dsh_session_id(sid)
+                    elif etype == "title":
+                        title = str(event.get("title") or "").strip()
+                        if title and title != last_title:
+                            last_title = title
+                            if store_ok:
+                                try:
+                                    chat_store.rename_conversation(
+                                        conversations, uid, conv_id, title
+                                    )
+                                except Exception as e:  # noqa: BLE001
+                                    _log.exception("assistant sync dsh title failed: %s", e)
+                            yield _sse_data({"type": "conv_title", "title": title})
+                    elif etype == "token":
+                        piece = str(event.get("content") or "")
+                        if piece:
+                            answer_parts.append(piece)
+                            yield _sse_data({"type": "token", "content": piece})
+                    elif etype == "done":
+                        saw_terminal = True
+                        sid = str(event.get("session_id") or "").strip()
+                        if sid:
+                            sync_dsh_session_id(sid)
+                        answer_from_done = str(event.get("answer") or "")
+                        if answer_from_done.strip():
+                            final_answer = answer_from_done
+                        title = str(event.get("title") or "").strip()
+                        if title and title != last_title:
+                            last_title = title
+                            if store_ok:
+                                try:
+                                    chat_store.rename_conversation(
+                                        conversations, uid, conv_id, title
+                                    )
+                                except Exception as e:  # noqa: BLE001
+                                    _log.exception("assistant sync dsh title failed: %s", e)
+                            yield _sse_data({"type": "conv_title", "title": title})
+                    elif etype == "error":
+                        saw_terminal = True
+                        code = str(event.get("code") or "dsh_chat_failed")
+                        message = _dsh_error_message(code, event.get("message"))
+                        yield _sse_data(
+                            {"type": "error", "code": code, "message": message}
+                        )
+                        break
+                if not saw_terminal:
+                    yield _sse_data(
+                        {
+                            "type": "error",
+                            "code": "dsh_stream_ended",
+                            "message": _dsh_error_message("dsh_stream_ended"),
+                        }
+                    )
+            finally:
+                answer = final_answer or "".join(answer_parts)
+                if store_ok and answer.strip():
+                    try:
+                        chat_store.add_message(
+                            messages_col,
+                            conversations,
+                            uid,
+                            conv_id,
+                            "assistant",
+                            answer,
+                            message_id=assistant_msg_id,
+                        )
+                    except Exception as e:  # noqa: BLE001
+                        _log.exception("assistant persist assistant message failed: %s", e)
+        else:
+            try:
+                async for event in _hermes_stream_deltas(payload):
+                    if event.get("type") == "token":
+                        answer_parts.append(str(event.get("content") or ""))
+                    yield _sse_data(event)
+            finally:
+                answer = "".join(answer_parts)
+                if store_ok and answer.strip():
+                    try:
+                        chat_store.add_message(
+                            messages_col,
+                            conversations,
+                            uid,
+                            conv_id,
+                            "assistant",
+                            answer,
+                            message_id=assistant_msg_id,
+                        )
+                    except Exception as e:  # noqa: BLE001
+                        _log.exception("assistant persist assistant message failed: %s", e)
+
+        yield _sse_data(
+            {
+                "type": "done",
+                "conversation_id": conv_id,
+                "message_id": assistant_msg_id,
+                "answer": answer,
+            }
+        )
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(

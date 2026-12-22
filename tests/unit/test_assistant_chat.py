@@ -168,6 +168,8 @@ def test_stream_persists_messages_and_sends_history(monkeypatch, memory_store, a
     _, client, _ = app_and_client
     captured_bodies = []
 
+    monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "hermes")
+
     async def fake_stream(body):
         captured_bodies.append(body)
         yield {"type": "token", "content": "你好"}
@@ -233,6 +235,7 @@ def test_stream_unknown_conversation_returns_404(monkeypatch, memory_store, app_
     async def fake_stream(body):
         yield {"type": "token", "content": "x"}
 
+    monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "hermes")
     monkeypatch.setattr(assistant_bff, "_hermes_stream_deltas", fake_stream)
     resp = client.post(
         "/api/assistant/chat/stream",
@@ -248,3 +251,317 @@ def test_context_fragment_formats_known_tab():
     assert "连板天梯" in text
     assert "don't" not in text
     assert "不要编造" in text
+
+
+# ── DSH tenant assistant (Plan A) ───────────────────────────────────────────
+
+
+def test_dsh_status_reports_entitlement_state(monkeypatch, app_and_client):
+    _, client, _ = app_and_client
+    monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "dsh")
+
+    async def fake_request(method, path, *, params=None, json_body=None):
+        assert method == "GET"
+        assert path == "/internal/assistant/status"
+        assert params == {"username": "alice"}
+        return 200, {
+            "ok": True,
+            "supported": False,
+            "available": False,
+            "entitled": False,
+            "initialized": False,
+            "running": False,
+            "reason": "not_entitled",
+            "message": "当前账号暂未开通 DSH 使用权，暂不支持「问小悟」。",
+        }
+
+    monkeypatch.setattr(assistant_bff, "_dsh_request_json", fake_request)
+    resp = client.get("/api/assistant/status")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["backend"] == "dsh"
+    assert body["supported"] is False
+    assert body["available"] is False
+    assert body["reason"] == "not_entitled"
+    assert "暂未开通 DSH" in body["message"]
+
+
+def test_dsh_status_unreachable_is_reported(monkeypatch, app_and_client):
+    _, client, _ = app_and_client
+    monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "dsh")
+    monkeypatch.setattr(assistant_bff, "_DSH_ASSISTANT_KEY", "secret")
+
+    async def fake_request(method, path, *, params=None, json_body=None):
+        return 503, {"ok": False, "error": "dsh_unreachable", "message": "boom"}
+
+    monkeypatch.setattr(assistant_bff, "_dsh_request_json", fake_request)
+    body = client.get("/api/assistant/status").json()
+    assert body["supported"] is False
+    assert body["available"] is False
+    assert body["reason"] == "dsh_unreachable"
+    assert "无法连接 DSH" in body["message"]
+
+
+def test_dsh_chat_binds_session_and_streams_done_answer(
+    monkeypatch, memory_store, app_and_client
+):
+    conversations, messages = memory_store
+    _, client, _ = app_and_client
+    monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "dsh")
+    calls = []
+
+    async def fake_events(
+        username, message, *, session_id="", request_id="", client_time_zone=""
+    ):
+        calls.append(
+            {
+                "username": username,
+                "message": message,
+                "session_id": session_id,
+                "request_id": request_id,
+                "client_time_zone": client_time_zone,
+            }
+        )
+        yield {"type": "session", "session_id": "dsh-session-1"}
+        yield {"type": "title", "title": "东睦股份观察"}
+        yield {"type": "token", "content": "你好"}
+        yield {"type": "token", "content": "！"}
+        yield {
+            "type": "done",
+            "session_id": "dsh-session-1",
+            "answer": "你好！",
+            "title": "东睦股份观察",
+        }
+
+    monkeypatch.setattr(assistant_bff, "_dsh_stream_events", fake_events)
+    resp = client.post(
+        "/api/assistant/chat/stream",
+        json={
+            "message": "帮我看看东睦股份",
+            "context": {
+                "tab": "stock-workbench",
+                "symbol": "600114",
+                "name": "东睦股份",
+            },
+            "client_time_zone": "Asia/Shanghai",
+        },
+    )
+    assert resp.status_code == 200
+    events = _parse_events(resp.text)
+    conv_id = events[0]["conversation_id"]
+    tokens = "".join(
+        e["content"] for e in events if isinstance(e, dict) and e.get("type") == "token"
+    )
+    assert tokens == "你好！"
+    done = [e for e in events if isinstance(e, dict) and e.get("type") == "done"][-1]
+    assert done["conversation_id"] == conv_id
+    assert done["answer"] == "你好！"
+
+    first_call = calls[0]
+    assert first_call["username"] == "alice"
+    assert first_call["session_id"] == ""
+    assert first_call["client_time_zone"] == "Asia/Shanghai"
+    assert "帮我看看东睦股份" in first_call["message"]
+    assert "600114" in first_call["message"]
+    assert "量化交易看板内置的 AI 助手" not in first_call["message"]
+
+    conv = conversations.find_one({"_id": conv_id})
+    assert conv["dsh_session_id"] == "dsh-session-1"
+    assert conv["title"] == "东睦股份观察"
+    stored = messages.find({"conversation_id": conv_id})
+    assert [m["role"] for m in stored] == ["user", "assistant"]
+    assert stored[1]["content"] == "你好！"
+
+    resp2 = client.post(
+        "/api/assistant/chat/stream",
+        json={"message": "继续说", "conversation_id": conv_id},
+    )
+    assert resp2.status_code == 200
+    assert calls[1]["session_id"] == "dsh-session-1"
+    assert conversations.find_one({"_id": conv_id})["message_count"] == 4
+
+
+def test_dsh_chat_prefixes_legacy_history_for_unmapped_conversation(
+    monkeypatch, memory_store, app_and_client
+):
+    conversations, messages = memory_store
+    _, client, _ = app_and_client
+    monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "dsh")
+    conv = assistant_chat.create_conversation(conversations, "user-1", title="旧会话")
+    assistant_chat.add_message(
+        messages, conversations, "user-1", conv["id"], "user", "旧问题"
+    )
+    assistant_chat.add_message(
+        messages, conversations, "user-1", conv["id"], "assistant", "旧回答"
+    )
+    captured = []
+
+    async def fake_events(
+        username, message, *, session_id="", request_id="", client_time_zone=""
+    ):
+        captured.append((session_id, message))
+        yield {"type": "session", "session_id": "dsh-session-legacy"}
+        yield {"type": "done", "session_id": "dsh-session-legacy", "answer": "新回答"}
+
+    monkeypatch.setattr(assistant_bff, "_dsh_stream_events", fake_events)
+    resp = client.post(
+        "/api/assistant/chat/stream",
+        json={"message": "接着问", "conversation_id": conv["id"]},
+    )
+    assert resp.status_code == 200
+    assert captured[0][0] == ""
+    assert "旧问题" in captured[0][1]
+    assert "旧回答" in captured[0][1]
+    assert "接着问" in captured[0][1]
+    assert (
+        conversations.find_one({"_id": conv["id"]})["dsh_session_id"]
+        == "dsh-session-legacy"
+    )
+
+
+def test_dsh_chat_maps_entitlement_error(monkeypatch, memory_store, app_and_client):
+    _, messages = memory_store
+    _, client, _ = app_and_client
+    monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "dsh")
+
+    async def fake_events(
+        username, message, *, session_id="", request_id="", client_time_zone=""
+    ):
+        yield {
+            "type": "error",
+            "code": "not_entitled",
+            "message": "not_entitled",
+        }
+
+    monkeypatch.setattr(assistant_bff, "_dsh_stream_events", fake_events)
+    resp = client.post("/api/assistant/chat/stream", json={"message": "hi"})
+    events = _parse_events(resp.text)
+    err = [e for e in events if isinstance(e, dict) and e.get("type") == "error"][0]
+    assert err["code"] == "not_entitled"
+    assert "暂未开通 DSH" in err["message"]
+    stored = [d for d in messages.docs if d.get("role") == "assistant"]
+    assert stored == []
+
+
+def test_dsh_conversations_merge_native_sessions(monkeypatch, memory_store, app_and_client):
+    conversations, _ = memory_store
+    _, client, _ = app_and_client
+    monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "dsh")
+    mapped = assistant_chat.create_conversation(
+        conversations,
+        "user-1",
+        title="本地标题",
+        conversation_id="local-mapped",
+        dsh_session_id="s1",
+    )
+    assert mapped["dsh_session_id"] == "s1"
+    assistant_chat.create_conversation(
+        conversations, "user-1", title="迁移前旧会话", conversation_id="legacy"
+    )
+
+    async def fake_list(username):
+        assert username == "alice"
+        return True, [
+            {
+                "session_id": "s1",
+                "title": "DSH 标题一",
+                "updated_at": "2026-12-22T10:00:00+00:00",
+            },
+            {
+                "session_id": "s2",
+                "title": "DSH 原生会话",
+                "updated_at": "2026-12-22T11:00:00+00:00",
+            },
+            {
+                "session_id": "s-archived",
+                "title": "",
+                "updated_at": "2026-12-22T09:00:00+00:00",
+            },
+        ]
+
+    monkeypatch.setattr(assistant_bff, "_dsh_list_sessions", fake_list)
+    resp = client.get("/api/assistant/conversations")
+    items = resp.json()["conversations"]
+    by_id = {c["id"]: c for c in items}
+    assert set(by_id) == {"local-mapped", "legacy", "dsh:s2", "dsh:s-archived"}
+    assert by_id["local-mapped"]["title"] == "DSH 标题一"
+    assert by_id["dsh:s2"]["title"] == "DSH 原生会话"
+    assert by_id["dsh:s-archived"]["title"] == "新对话"
+
+    async def fake_list_archived(username):
+        return True, [
+            {
+                "session_id": "s2",
+                "title": "DSH 原生会话",
+                "updated_at": "2026-12-22T11:00:00+00:00",
+            }
+        ]
+
+    monkeypatch.setattr(assistant_bff, "_dsh_list_sessions", fake_list_archived)
+    items2 = client.get("/api/assistant/conversations").json()["conversations"]
+    ids2 = {c["id"] for c in items2}
+    assert "local-mapped" not in ids2  # archived/deleted in DSH
+    assert "legacy" in ids2
+    assert "dsh:s2" in ids2
+
+
+def test_dsh_native_conversation_detail_and_mutations(
+    monkeypatch, memory_store, app_and_client
+):
+    _, client, _ = app_and_client
+    monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "dsh")
+    calls = []
+
+    async def fake_get(username, session_id):
+        return 200, {
+            "session_id": session_id,
+            "title": "DSH 原生会话",
+            "created_at": "2026-12-22T10:00:00+00:00",
+            "updated_at": "2026-12-22T10:05:00+00:00",
+            "message_count": 2,
+            "messages": [
+                {
+                    "id": "u:1",
+                    "role": "user",
+                    "content": "今日天梯怎么看？",
+                    "created_at": "2026-12-22T10:00:00+00:00",
+                },
+                {
+                    "id": "a:2",
+                    "role": "assistant",
+                    "content": "核心分歧在...",
+                    "created_at": "2026-12-22T10:05:00+00:00",
+                },
+            ],
+        }, None
+
+    async def fake_rename(username, session_id, title):
+        calls.append(("rename", username, session_id, title))
+        return 200, {"ok": True, "title": title}
+
+    async def fake_archive(username, session_id):
+        calls.append(("archive", username, session_id))
+        return 200, {"ok": True}
+
+    monkeypatch.setattr(assistant_bff, "_dsh_get_session", fake_get)
+    monkeypatch.setattr(assistant_bff, "_dsh_rename_session", fake_rename)
+    monkeypatch.setattr(assistant_bff, "_dsh_archive_session", fake_archive)
+
+    detail = client.get("/api/assistant/conversations/dsh:s2")
+    assert detail.status_code == 200
+    body = detail.json()
+    assert body["id"] == "dsh:s2"
+    assert body["dsh_session_id"] == "s2"
+    assert [m["content"] for m in body["messages"]] == ["今日天梯怎么看？", "核心分歧在..."]
+
+    renamed = client.patch(
+        "/api/assistant/conversations/dsh:s2", json={"title": "新标题"}
+    )
+    assert renamed.status_code == 200
+    assert renamed.json()["title"] == "新标题"
+    deleted = client.delete("/api/assistant/conversations/dsh:s2")
+    assert deleted.status_code == 200
+    assert calls == [
+        ("rename", "alice", "s2", "新标题"),
+        ("archive", "alice", "s2"),
+    ]

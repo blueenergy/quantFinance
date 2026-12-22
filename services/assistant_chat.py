@@ -82,13 +82,16 @@ def make_title(text: str) -> str:
 
 
 def serialize_conversation(doc: Dict[str, Any]) -> Dict[str, Any]:
-    return {
+    out = {
         "id": str(doc.get("_id") or doc.get("id") or ""),
         "title": doc.get("title") or DEFAULT_TITLE,
         "created_at": iso(doc.get("created_at")),
         "updated_at": iso(doc.get("updated_at")),
         "message_count": int(doc.get("message_count") or 0),
     }
+    if doc.get("dsh_session_id"):
+        out["dsh_session_id"] = str(doc.get("dsh_session_id"))
+    return out
 
 
 def serialize_message(doc: Dict[str, Any]) -> Dict[str, Any]:
@@ -100,18 +103,43 @@ def serialize_message(doc: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def create_conversation(conversations: Any, user_id: str, title: str = DEFAULT_TITLE) -> Dict[str, Any]:
+def create_conversation(
+    conversations: Any,
+    user_id: str,
+    title: str = DEFAULT_TITLE,
+    *,
+    conversation_id: Optional[str] = None,
+    dsh_session_id: Optional[str] = None,
+    created_at: Optional[datetime] = None,
+    updated_at: Optional[datetime] = None,
+) -> Dict[str, Any]:
     now = now_utc()
     doc = {
-        "_id": uuid.uuid4().hex,
+        "_id": str(conversation_id or uuid.uuid4().hex),
         "user_id": str(user_id or ""),
         "title": make_title(title) if title else DEFAULT_TITLE,
         "message_count": 0,
-        "created_at": now,
-        "updated_at": now,
+        "created_at": created_at or now,
+        "updated_at": updated_at or now,
     }
+    if dsh_session_id:
+        doc["dsh_session_id"] = str(dsh_session_id)
     conversations.insert_one(doc)
     return serialize_conversation(doc)
+
+
+def set_dsh_session_id(
+    conversations: Any,
+    user_id: str,
+    conversation_id: str,
+    dsh_session_id: str,
+) -> None:
+    if not conversation_id or not dsh_session_id:
+        return
+    conversations.update_one(
+        {"_id": str(conversation_id), "user_id": str(user_id or "")},
+        {"$set": {"dsh_session_id": str(dsh_session_id), "updated_at": now_utc()}},
+    )
 
 
 def list_conversations(conversations: Any, user_id: str, limit: int = 50) -> List[Dict[str, Any]]:
