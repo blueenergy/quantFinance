@@ -617,6 +617,233 @@ def get_admin_statistics(admin_user: dict = Depends(get_current_admin_user)):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取统计信息失败: {str(e)}")
 
+
+# ── LLM Token 用量统计（admin） ──────────────────────────────────────────────
+
+_LLM_TOKEN_USAGE_CACHE_TTL_SEC = 60.0
+_llm_token_usage_cache = {}
+_CST_OFFSET = timedelta(hours=8)
+
+
+def _parse_ymd_date(value: str, field: str) -> datetime:
+    try:
+        return datetime.strptime(value.strip(), "%Y-%m-%d")
+    except (ValueError, AttributeError):
+        raise HTTPException(status_code=400, detail=f"{field} 格式应为 YYYY-MM-DD")
+
+
+def _cst_naive_to_utc_aware(dt: datetime):
+    """analysis_tasks 的时间写作本地 CST naive；ObjectId 时间戳是真实 UTC。"""
+    return (dt - _CST_OFFSET).replace(tzinfo=timezone.utc)
+
+
+def _llm_usage_match(days: int, start_date: Optional[str], end_date: Optional[str]):
+    start = None
+    end = None  # exclusive
+    if start_date or end_date:
+        if start_date:
+            start = _parse_ymd_date(start_date, "start_date")
+        if end_date:
+            end = _parse_ymd_date(end_date, "end_date") + timedelta(days=1)
+        if start and end and end <= start:
+            raise HTTPException(status_code=400, detail="end_date 不能早于 start_date")
+    elif days and days > 0:
+        start = datetime.now() - timedelta(days=days)
+
+    match = {"llm_audit.llm_calls": {"$gt": 0}}
+    if start or end:
+        id_range = {}
+        if start:
+            id_range["$gte"] = ObjectId.from_datetime(_cst_naive_to_utc_aware(start))
+        if end:
+            id_range["$lt"] = ObjectId.from_datetime(_cst_naive_to_utc_aware(end))
+        match["_id"] = id_range
+    return match, start, end
+
+
+def _normalize_llm_user(raw_user, id_to_name, name_to_id):
+    s = str(raw_user).strip() if raw_user is not None else ""
+    if not s or s.lower() == "system":
+        return "system", None
+    if s in id_to_name:
+        return id_to_name[s], s
+    if s in name_to_id:
+        return s, name_to_id[s]
+    return s, None
+
+
+def _fmt_naive_cst(dt):
+    if not isinstance(dt, datetime):
+        return None
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
+@router.get("/llm-token-usage")
+def get_llm_token_usage(
+    days: int = Query(30, ge=0, le=3650, description="统计最近 N 天；0 表示全部"),
+    start_date: Optional[str] = Query(None, description="YYYY-MM-DD（含），优先于 days"),
+    end_date: Optional[str] = Query(None, description="YYYY-MM-DD（含），优先于 days"),
+    admin_user: dict = Depends(get_current_admin_user),
+):
+    """管理员查看按任务发起用户聚合的 LLM token 用量。"""
+    cache_key = (days, (start_date or "").strip(), (end_date or "").strip())
+    cached = _llm_token_usage_cache.get(cache_key)
+    if cached and time.monotonic() - cached[0] < _LLM_TOKEN_USAGE_CACHE_TTL_SEC:
+        return {"success": True, "data": cached[1]}
+
+    try:
+        match, start, end = _llm_usage_match(days, start_date, end_date)
+        collections = get_db_collections()
+        tasks_col = collections["analysis_tasks"]
+        users_col = collections["users"]
+
+        id_to_name = {}
+        name_to_id = {}
+        for user in users_col.find({}, {"username": 1}):
+            username = user.get("username")
+            uid = str(user.get("_id"))
+            if username:
+                id_to_name[uid] = username
+                name_to_id[username] = uid
+
+        pipeline = [
+            {"$match": match},
+            {"$facet": {
+                "by_user": [
+                    {"$group": {
+                        "_id": {"$ifNull": ["$user_id", "$llm_audit.task_user_id"]},
+                        "tasks": {"$sum": 1},
+                        "calls": {"$sum": {"$ifNull": ["$llm_audit.llm_calls", 0]}},
+                        "prompt_tokens": {"$sum": {"$ifNull": ["$llm_audit.prompt_tokens", 0]}},
+                        "completion_tokens": {"$sum": {"$ifNull": ["$llm_audit.completion_tokens", 0]}},
+                        "total_tokens": {"$sum": {"$ifNull": ["$llm_audit.total_tokens", 0]}},
+                        "last_used_at": {"$max": "$created_at"},
+                    }},
+                ],
+                "by_account": [
+                    {"$group": {
+                        "_id": {
+                            "user": {"$ifNull": ["$user_id", "$llm_audit.task_user_id"]},
+                            "provider": {"$ifNull": ["$llm_audit.llm_provider_label", ""]},
+                            "model": {"$ifNull": ["$llm_audit.llm_model_resolved", ""]},
+                            "source": {"$ifNull": ["$llm_audit.credential_source", ""]},
+                            "owner": "$llm_audit.credential_owner_user_id",
+                        },
+                        "tasks": {"$sum": 1},
+                        "calls": {"$sum": {"$ifNull": ["$llm_audit.llm_calls", 0]}},
+                        "prompt_tokens": {"$sum": {"$ifNull": ["$llm_audit.prompt_tokens", 0]}},
+                        "completion_tokens": {"$sum": {"$ifNull": ["$llm_audit.completion_tokens", 0]}},
+                        "total_tokens": {"$sum": {"$ifNull": ["$llm_audit.total_tokens", 0]}},
+                    }},
+                ],
+            }},
+        ]
+        facet = (list(tasks_col.aggregate(pipeline)) or [{}])[0]
+        by_user_rows = facet.get("by_user") or []
+        by_account_rows = facet.get("by_account") or []
+
+        by_user = {}
+        for row in by_user_rows:
+            username, uid = _normalize_llm_user(row.get("_id"), id_to_name, name_to_id)
+            item = by_user.setdefault(username, {
+                "username": username,
+                "user_id": uid,
+                "tasks": 0,
+                "calls": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "last_used_at": None,
+                "_last_dt": None,
+                "accounts": [],
+            })
+            if not item["user_id"] and uid:
+                item["user_id"] = uid
+            for field in ("tasks", "calls", "prompt_tokens", "completion_tokens", "total_tokens"):
+                item[field] += int(row.get(field) or 0)
+            dt = row.get("last_used_at")
+            if isinstance(dt, datetime) and (item["_last_dt"] is None or dt > item["_last_dt"]):
+                item["_last_dt"] = dt
+
+        account_map = {}
+        for row in by_account_rows:
+            raw = row.get("_id") or {}
+            username, _ = _normalize_llm_user(raw.get("user"), id_to_name, name_to_id)
+            provider = str(raw.get("provider") or "")
+            model = str(raw.get("model") or "")
+            source = str(raw.get("source") or "")
+            raw_owner = raw.get("owner")
+            owner = id_to_name.get(str(raw_owner)) or (str(raw_owner) if raw_owner else None)
+            acct = account_map.setdefault((username, provider, model, source, owner), {
+                "username": username,
+                "provider": provider,
+                "model": model,
+                "credential_source": source,
+                "credential_owner": owner,
+                "tasks": 0,
+                "calls": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+            })
+            for field in ("tasks", "calls", "prompt_tokens", "completion_tokens", "total_tokens"):
+                acct[field] += int(row.get(field) or 0)
+
+        for acct in account_map.values():
+            username = acct.pop("username")
+            target = by_user.get(username)
+            if target is not None:
+                target["accounts"].append(acct)
+
+        grand_total = sum(item["total_tokens"] for item in by_user.values())
+        grand_prompt = sum(item["prompt_tokens"] for item in by_user.values())
+        grand_completion = sum(item["completion_tokens"] for item in by_user.values())
+        grand_calls = sum(item["calls"] for item in by_user.values())
+        grand_tasks = sum(item["tasks"] for item in by_user.values())
+
+        rows_out = []
+        for item in by_user.values():
+            item["accounts"].sort(key=lambda a: a["total_tokens"], reverse=True)
+            item["last_used_at"] = _fmt_naive_cst(item.pop("_last_dt"))
+            item["share_pct"] = round(item["total_tokens"] / grand_total * 100, 2) if grand_total else 0.0
+            rows_out.append(item)
+        rows_out.sort(key=lambda r: (r["total_tokens"], r["calls"]), reverse=True)
+
+        now = datetime.now()
+        result = {
+            "summary": {
+                "total_tokens": grand_total,
+                "prompt_tokens": grand_prompt,
+                "completion_tokens": grand_completion,
+                "calls": grand_calls,
+                "tasks": grand_tasks,
+                "active_users": sum(
+                    1 for r in rows_out if r["username"] != "system" and r["total_tokens"] > 0
+                ),
+                "period_days": None if (start_date or end_date) else days,
+                "start_date": start_date or (start.strftime("%Y-%m-%d") if start else None),
+                "end_date": end_date or (
+                    (end - timedelta(days=1)).strftime("%Y-%m-%d") if end else now.strftime("%Y-%m-%d")
+                ),
+                "generated_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+            },
+            "rows": rows_out,
+            "note": "仅统计 finance.analysis_tasks.llm_audit 已记录的调用（2026-11-14 起）；不含 evaluation / quant-assistant 路径。",
+        }
+        _llm_token_usage_cache[cache_key] = (time.monotonic(), result)
+        log_admin_action(
+            admin_user=admin_user,
+            action="VIEW_LLM_TOKEN_USAGE",
+            details=f"days={days}, start={start_date}, end={end_date}",
+        )
+        return {"success": True, "data": result}
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"获取 LLM token 用量失败: {str(e)}")
+
+
 @router.get("/data-collection/status", summary="获取数据采集状态")
 def get_data_collection_status(admin_user: dict = Depends(get_current_admin_user)):
     """管理员查看数据采集状态
