@@ -93,6 +93,9 @@ def get_db_collections() -> Dict[str, Collection]:
         "notification_settings": db["notification_settings"],  # 通知设置
         # 公开文章读者留言（只收集不公开展示；见 routers/article_feedback.py）
         "article_feedback": db["article_feedback"],
+        # 站内 AI 助手会话（见 services/assistant_chat.py）
+        "assistant_chat_conversations": db["assistant_chat_conversations"],
+        "assistant_chat_messages": db["assistant_chat_messages"],
         # Backtesting system
         "backtest_tasks": db["backtest_tasks"],  # 回测任务
         "backtest_results": db["backtest_results"],  # 回测结果
