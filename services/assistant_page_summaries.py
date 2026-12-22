@@ -26,7 +26,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from bson import ObjectId
 
-from db import get_db_collections, get_ml_db_collections, get_trading_db_collections
+from db import db, get_data_db, get_db_collections, get_ml_db_collections, get_trading_db_collections
 from services import assistant_pages
 from services.backtest_batch_service import (
     RESULT_METRICS_PROJECTION,
@@ -1261,11 +1261,100 @@ def _resolve_portfolio_plans(
     return _pack(source, data, data_date=data_date)
 
 
+_NEWS_SOURCE = "quant_data.international_news_cache（站内快讯 /api/data-pulse/news 同源）"
+_NEWS_CATEGORY_LIMIT = 8
+_NEWS_ITEM_LIMIT = 8
+_NEWS_TOTAL_ITEM_LIMIT = 24
+_NEWS_TITLE_LIMIT = 120
+
+
+def _get_international_news_doc() -> Optional[Dict[str, Any]]:
+    try:
+        collection = get_data_db().get("international_news_cache")
+        if collection is not None:
+            doc = collection.find_one({"_id": "latest"})
+            if doc:
+                return doc
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        return db["international_news_cache"].find_one({"_id": "latest"})
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _news_item_payload(item: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(item, dict):
+        return None
+    title = _clean_text(item.get("title_zh"), _NEWS_TITLE_LIMIT) or _clean_text(
+        item.get("title"), _NEWS_TITLE_LIMIT
+    )
+    out: Dict[str, Any] = {}
+    _put(out, "title", title)
+    _put(out, "source", _clean_text(item.get("source"), 40))
+    _put(out, "published", _clean_text(item.get("published"), 32))
+    return out or None
+
+
+def _resolve_news_flash(
+    context: Dict[str, Any], current_user: Dict[str, Any]
+) -> Dict[str, Any]:
+    doc = _get_international_news_doc()
+    if not doc:
+        return _pack(_NEWS_SOURCE, {"note": "暂无新闻数据，数据同步引擎可能尚未运行。"})
+
+    fetched_at = doc.get("fetched_at")
+    if isinstance(fetched_at, datetime) and fetched_at.tzinfo is None:
+        fetched_at = fetched_at.replace(tzinfo=timezone.utc)
+
+    data: Dict[str, Any] = {}
+    data_date: Optional[str] = None
+    if isinstance(fetched_at, datetime):
+        fetched_utc = fetched_at.astimezone(timezone.utc)
+        age_minutes = max(
+            0, int((datetime.now(timezone.utc) - fetched_utc).total_seconds() // 60)
+        )
+        data["fetched_at"] = (
+            fetched_utc.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        )
+        data["age_minutes"] = age_minutes
+        data["is_fresh"] = age_minutes < 120
+        data_date = fetched_utc.strftime("%Y-%m-%d %H:%M UTC")
+
+    total = doc.get("total")
+    if isinstance(total, (int, float)) and not isinstance(total, bool):
+        data["total"] = int(total)
+
+    raw_categories = doc.get("categories")
+    categories: Dict[str, List[Dict[str, Any]]] = {}
+    remaining = _NEWS_TOTAL_ITEM_LIMIT
+    if isinstance(raw_categories, dict):
+        for category, items in list(raw_categories.items())[:_NEWS_CATEGORY_LIMIT]:
+            if remaining <= 0:
+                break
+            if not isinstance(items, list):
+                continue
+            compact: List[Dict[str, Any]] = []
+            for item in items[: min(_NEWS_ITEM_LIMIT, remaining)]:
+                payload = _news_item_payload(item)
+                if payload is not None:
+                    compact.append(payload)
+                    remaining -= 1
+            if compact:
+                categories[str(category)] = compact
+    if categories:
+        data["categories"] = categories
+    elif not data:
+        data["note"] = "新闻缓存为空，数据同步引擎可能尚未运行。"
+    return _pack(_NEWS_SOURCE, data, data_date=data_date)
+
+
 _RESOLVERS: Dict[str, Callable[[Dict[str, Any], Dict[str, Any]], Dict[str, Any]]] = {
     "strategy-lab": _resolve_strategy_lab,
     "portfolio-research": _resolve_portfolio_research,
     "model-training": _resolve_model_training,
     "portfolio-plans": _resolve_portfolio_plans,
+    "news-flash": _resolve_news_flash,
 }
 
 

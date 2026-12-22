@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -511,3 +512,64 @@ def test_summary_fails_open_on_exception_and_timeout(fake_dbs, monkeypatch):
 
 def test_missing_user_skips_summary(fake_dbs):
     assert _run({"tab": "portfolio-research", "details": {}}, {}) == ""
+
+
+def _news_doc(fetched_at=None):
+    fetched_at = fetched_at or datetime.now(timezone.utc) - timedelta(minutes=5)
+    return {
+        "_id": "latest",
+        "fetched_at": fetched_at,
+        "total": 2,
+        "categories": {
+            "地缘政治": [
+                {
+                    "title": "Rubio confirms U.S. is not close to resolving Iran war",
+                    "title_zh": "卢比奥证实，美国尚未接近解决伊朗战争",
+                    "source": "CNBC",
+                    "published": "2026-12-21 16:02",
+                    "url": "https://secret.example/news/1",
+                    "published_at": fetched_at,
+                }
+            ],
+            "科技/AI": [
+                {
+                    "title": "China and EU criticise US move to restrict AI chip exports",
+                    "source": "BBC World",
+                    "published": "2026-12-22 14:38",
+                }
+            ],
+        },
+    }
+
+
+def test_news_flash_summary_injects_compact_flash_news(monkeypatch):
+    monkeypatch.setattr(
+        summaries,
+        "get_data_db",
+        lambda: {"international_news_cache": ReadOnlyCollection([_news_doc()])},
+    )
+    fragment = _run({"tab": "news-flash", "details": {}})
+    data = _extract_json(fragment)
+    assert data["total"] == 2
+    assert data["is_fresh"] is True
+    assert data["fetched_at"]
+    assert data["categories"]["地缘政治"][0]["title"] == "卢比奥证实，美国尚未接近解决伊朗战争"
+    assert data["categories"]["地缘政治"][0]["source"] == "CNBC"
+    # English title is only a fallback; URLs are not injected.
+    assert data["categories"]["科技/AI"][0]["title"] == (
+        "China and EU criticise US move to restrict AI chip exports"
+    )
+    assert "secret.example" not in fragment
+
+
+def test_news_flash_summary_handles_missing_cache(monkeypatch):
+    monkeypatch.setattr(
+        summaries,
+        "get_data_db",
+        lambda: {"international_news_cache": ReadOnlyCollection([])},
+    )
+    monkeypatch.setattr(
+        summaries, "db", {"international_news_cache": ReadOnlyCollection([])}
+    )
+    data = _extract_json(_run({"tab": "news-flash", "details": {}}))
+    assert "暂无新闻数据" in data["note"]
