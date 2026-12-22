@@ -71,10 +71,12 @@ class MemoryCollection:
 def memory_store(monkeypatch):
     conversations = MemoryCollection()
     messages = MemoryCollection()
+    preferences = MemoryCollection()
     monkeypatch.setattr(
         assistant_bff, "_chat_collections", lambda: (conversations, messages)
     )
-    return conversations, messages
+    monkeypatch.setattr(assistant_bff, "_preference_collection", lambda: preferences)
+    return conversations, messages, preferences
 
 
 @pytest.fixture
@@ -164,7 +166,7 @@ def test_conversation_crud_is_user_scoped(memory_store, app_and_client):
 
 
 def test_stream_persists_messages_and_sends_history(monkeypatch, memory_store, app_and_client):
-    conversations, messages = memory_store
+    conversations, messages, preferences = memory_store
     _, client, _ = app_and_client
     captured_bodies = []
 
@@ -193,6 +195,7 @@ def test_stream_persists_messages_and_sends_history(monkeypatch, memory_store, a
     assert types[-2:] == ["done", "__DONE__"]
 
     conv_id = events[0]["conversation_id"]
+    assert assistant_chat.get_active_conversation_id(preferences, "user-1") == conv_id
     tokens = "".join(e["content"] for e in events if isinstance(e, dict) and e.get("type") == "token")
     assert tokens == "你好，世界"
 
@@ -305,7 +308,7 @@ def test_dsh_status_unreachable_is_reported(monkeypatch, app_and_client):
 def test_dsh_chat_binds_session_and_streams_done_answer(
     monkeypatch, memory_store, app_and_client
 ):
-    conversations, messages = memory_store
+    conversations, messages, preferences = memory_store
     _, client, _ = app_and_client
     monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "dsh")
     calls = []
@@ -384,7 +387,7 @@ def test_dsh_chat_binds_session_and_streams_done_answer(
 def test_dsh_chat_prefixes_legacy_history_for_unmapped_conversation(
     monkeypatch, memory_store, app_and_client
 ):
-    conversations, messages = memory_store
+    conversations, messages, preferences = memory_store
     _, client, _ = app_and_client
     monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "dsh")
     conv = assistant_chat.create_conversation(conversations, "user-1", title="旧会话")
@@ -420,7 +423,7 @@ def test_dsh_chat_prefixes_legacy_history_for_unmapped_conversation(
 
 
 def test_dsh_chat_maps_entitlement_error(monkeypatch, memory_store, app_and_client):
-    _, messages = memory_store
+    _, messages, _ = memory_store
     _, client, _ = app_and_client
     monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "dsh")
 
@@ -444,7 +447,7 @@ def test_dsh_chat_maps_entitlement_error(monkeypatch, memory_store, app_and_clie
 
 
 def test_dsh_conversations_merge_native_sessions(monkeypatch, memory_store, app_and_client):
-    conversations, _ = memory_store
+    conversations, _, _ = memory_store
     _, client, _ = app_and_client
     monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "dsh")
     mapped = assistant_chat.create_conversation(
@@ -565,3 +568,99 @@ def test_dsh_native_conversation_detail_and_mutations(
         ("rename", "alice", "s2", "新标题"),
         ("archive", "alice", "s2"),
     ]
+
+
+def test_active_conversation_roundtrip_scoped_and_delete_clears(
+    memory_store, app_and_client
+):
+    conversations, _, preferences = memory_store
+    _, client, current = app_and_client
+
+    assert client.get("/api/assistant/active-conversation").json() == {
+        "conversation_id": None,
+        "stale": False,
+    }
+
+    created = client.post("/api/assistant/conversations", json={"title": "会话一"})
+    conv_id = created.json()["id"]
+    saved = client.put(
+        "/api/assistant/active-conversation", json={"conversation_id": conv_id}
+    )
+    assert saved.status_code == 200
+    assert saved.json()["conversation_id"] == conv_id
+    assert client.get("/api/assistant/active-conversation").json() == {
+        "conversation_id": conv_id,
+        "stale": False,
+    }
+
+    current["id"] = "user-2"
+    assert client.get("/api/assistant/active-conversation").json() == {
+        "conversation_id": None,
+        "stale": False,
+    }
+    assert client.put(
+        "/api/assistant/active-conversation", json={"conversation_id": conv_id}
+    ).status_code == 404
+    current["id"] = "user-1"
+
+    cleared = client.put(
+        "/api/assistant/active-conversation", json={"conversation_id": None}
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["conversation_id"] is None
+
+    client.put("/api/assistant/active-conversation", json={"conversation_id": conv_id})
+    assert client.delete(f"/api/assistant/conversations/{conv_id}").status_code == 200
+    assert assistant_chat.get_active_conversation_id(preferences, "user-1") == ""
+
+
+def test_active_conversation_marks_stale_when_local_missing(
+    memory_store, app_and_client
+):
+    _, _, preferences = memory_store
+    _, client, _ = app_and_client
+    assistant_chat.set_active_conversation_id(preferences, "user-1", "missing-id")
+
+    body = client.get("/api/assistant/active-conversation").json()
+    assert body == {"conversation_id": None, "stale": True}
+    assert assistant_chat.get_active_conversation_id(preferences, "user-1") == ""
+
+
+def test_active_dsh_native_checks_authoritative_list_when_available(
+    monkeypatch, memory_store, app_and_client
+):
+    _, _, preferences = memory_store
+    _, client, _ = app_and_client
+    monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "dsh")
+    assistant_chat.set_active_conversation_id(preferences, "user-1", "dsh:s-gone")
+
+    async def fake_list(username):
+        assert username == "alice"
+        return True, [{"session_id": "s-other"}]
+
+    monkeypatch.setattr(assistant_bff, "_dsh_list_sessions", fake_list)
+    assert client.get("/api/assistant/active-conversation").json() == {
+        "conversation_id": None,
+        "stale": True,
+    }
+
+    # A stopped/unreachable workspace is inconclusive; keep the preference.
+    assistant_chat.set_active_conversation_id(preferences, "user-1", "dsh:s2")
+
+    async def fake_list_stopped(username):
+        return False, []
+
+    monkeypatch.setattr(assistant_bff, "_dsh_list_sessions", fake_list_stopped)
+    assert client.get("/api/assistant/active-conversation").json() == {
+        "conversation_id": "dsh:s2",
+        "stale": False,
+    }
+
+    saved = client.put(
+        "/api/assistant/active-conversation", json={"conversation_id": "dsh:s3"}
+    )
+    assert saved.status_code == 200
+    assert saved.json()["conversation_id"] == "dsh:s3"
+    assert client.put(
+        "/api/assistant/active-conversation", json={"conversation_id": "dsh:"}
+    ).status_code == 400

@@ -96,6 +96,7 @@ def get_db_collections() -> Dict[str, Collection]:
         # 站内 AI 助手会话（见 services/assistant_chat.py）
         "assistant_chat_conversations": db["assistant_chat_conversations"],
         "assistant_chat_messages": db["assistant_chat_messages"],
+        "assistant_chat_preferences": db["assistant_chat_preferences"],
         # Backtesting system
         "backtest_tasks": db["backtest_tasks"],  # 回测任务
         "backtest_results": db["backtest_results"],  # 回测结果

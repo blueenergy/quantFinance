@@ -3,6 +3,7 @@
 Product collections (finance DB):
   assistant_chat_conversations — one document per conversation (per user)
   assistant_chat_messages      — user/assistant turns, cascade-deleted with conversation
+  assistant_chat_preferences   — per-user drawer state (last active conversation)
 
 All reads/writes are scoped by user_id. Suggestions are derived with plain
 rules from the current page context; no LLM call is made for suggestions.
@@ -140,6 +141,44 @@ def set_dsh_session_id(
         {"_id": str(conversation_id), "user_id": str(user_id or "")},
         {"$set": {"dsh_session_id": str(dsh_session_id), "updated_at": now_utc()}},
     )
+
+
+def get_active_conversation_id(preferences: Any, user_id: str) -> str:
+    if preferences is None:
+        return ""
+    doc = preferences.find_one({"user_id": str(user_id or "")})
+    if not isinstance(doc, dict):
+        return ""
+    return str(doc.get("active_conversation_id") or "").strip()
+
+
+def set_active_conversation_id(
+    preferences: Any,
+    user_id: str,
+    conversation_id: str,
+) -> str:
+    """Persist the user's last active drawer conversation (empty clears it)."""
+    if preferences is None:
+        return ""
+    now = now_utc()
+    existing = preferences.find_one({"user_id": str(user_id or "")})
+    cid = str(conversation_id or "").strip()
+    update = {"active_conversation_id": cid, "updated_at": now}
+    if existing:
+        preferences.update_one(
+            {"_id": existing.get("_id"), "user_id": str(user_id or "")},
+            {"$set": update},
+        )
+    else:
+        preferences.insert_one(
+            {
+                "_id": uuid.uuid4().hex,
+                "user_id": str(user_id or ""),
+                "created_at": now,
+                **update,
+            }
+        )
+    return cid
 
 
 def list_conversations(conversations: Any, user_id: str, limit: int = 50) -> List[Dict[str, Any]]:

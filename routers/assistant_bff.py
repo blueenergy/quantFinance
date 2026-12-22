@@ -211,6 +211,10 @@ class ConversationRenameRequest(BaseModel):
     title: str = Field(..., min_length=1, max_length=120)
 
 
+class ActiveConversationRequest(BaseModel):
+    conversation_id: Optional[str] = Field(default=None, max_length=200)
+
+
 def _user_id(current_user: dict) -> str:
     return str(current_user.get("id") or current_user.get("username") or "")
 
@@ -239,6 +243,37 @@ def _require_chat_collections() -> Tuple[Any, Any]:
     except Exception as e:  # noqa: BLE001
         _log.exception("assistant chat storage unavailable: %s", e)
         raise HTTPException(status_code=503, detail="assistant storage unavailable") from e
+
+
+def _preference_collection() -> Any:
+    from db import get_db_collections
+
+    return get_db_collections()["assistant_chat_preferences"]
+
+
+def _require_preference_collection() -> Any:
+    try:
+        return _preference_collection()
+    except Exception as e:  # noqa: BLE001
+        _log.exception("assistant preference storage unavailable: %s", e)
+        raise HTTPException(status_code=503, detail="assistant storage unavailable") from e
+
+
+def _remember_active_conversation(user_id: str, conversation_id: str) -> None:
+    try:
+        prefs = _preference_collection()
+        chat_store.set_active_conversation_id(prefs, user_id, conversation_id)
+    except Exception as e:  # noqa: BLE001
+        _log.warning("assistant active conversation persist failed: %s", e)
+
+
+def _clear_active_if_matches(user_id: str, conversation_id: str) -> None:
+    try:
+        prefs = _preference_collection()
+        if chat_store.get_active_conversation_id(prefs, user_id) == str(conversation_id):
+            chat_store.set_active_conversation_id(prefs, user_id, "")
+    except Exception as e:  # noqa: BLE001
+        _log.warning("assistant active conversation clear failed: %s", e)
 
 
 def _sse_data(obj: Dict[str, Any]) -> str:
@@ -986,6 +1021,84 @@ async def get_assistant_suggestions(
     }
 
 
+async def _dsh_session_listed(username: str, session_id: str) -> bool:
+    """Return False only when an authoritative list proves the session is gone.
+
+    A full 200-item page or a stopped/unreachable workspace is treated as
+    inconclusive so an idle workspace does not erase the active preference.
+    """
+    authoritative, sessions = await _dsh_list_sessions(username)
+    if not authoritative or len(sessions) >= 200:
+        return True
+    return any(
+        str(item.get("session_id") or "") == session_id for item in sessions
+    )
+
+
+async def _active_conversation_usable(
+    username: str,
+    user_id: str,
+    conversations: Any,
+    conversation_id: str,
+) -> bool:
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        return False
+    if cid.startswith("dsh:"):
+        session_id = cid[4:].strip()
+        if not session_id or not _use_dsh_backend():
+            return False
+        return await _dsh_session_listed(username, session_id)
+    conv = chat_store.get_conversation(conversations, user_id, cid)
+    if not conv:
+        return False
+    dsh_sid = str(conv.get("dsh_session_id") or "").strip()
+    if _use_dsh_backend() and dsh_sid:
+        return await _dsh_session_listed(username, dsh_sid)
+    return True
+
+
+@router.get("/active-conversation")
+async def get_active_conversation(
+    current_user: dict = Depends(get_current_active_user),
+):
+    conversations, _ = _require_chat_collections()
+    prefs = _require_preference_collection()
+    uid = _user_id(current_user)
+    stored = chat_store.get_active_conversation_id(prefs, uid)
+    if not stored:
+        return {"conversation_id": None, "stale": False}
+    usable = await _active_conversation_usable(
+        _current_username(current_user), uid, conversations, stored
+    )
+    if not usable:
+        chat_store.set_active_conversation_id(prefs, uid, "")
+        return {"conversation_id": None, "stale": True}
+    return {"conversation_id": stored, "stale": False}
+
+
+@router.put("/active-conversation")
+async def put_active_conversation(
+    req: ActiveConversationRequest,
+    current_user: dict = Depends(get_current_active_user),
+):
+    prefs = _require_preference_collection()
+    uid = _user_id(current_user)
+    cid = str(req.conversation_id or "").strip()
+    if not cid:
+        chat_store.set_active_conversation_id(prefs, uid, "")
+        return {"conversation_id": None}
+    if cid.startswith("dsh:"):
+        if not cid[4:].strip():
+            raise HTTPException(status_code=400, detail="invalid conversation_id")
+    else:
+        conversations, _ = _require_chat_collections()
+        if not chat_store.get_conversation(conversations, uid, cid):
+            raise HTTPException(status_code=404, detail="conversation not found")
+    chat_store.set_active_conversation_id(prefs, uid, cid)
+    return {"conversation_id": cid}
+
+
 @router.get("/conversations")
 async def list_assistant_conversations(
     limit: int = Query(default=50, ge=1, le=200),
@@ -1120,6 +1233,7 @@ async def delete_assistant_conversation(
         status_code, data = await _dsh_archive_session(username, session_id)
         if status_code != 200 or not isinstance(data, dict) or not data.get("ok"):
             _raise_dsh_error(status_code, data if isinstance(data, dict) else {})
+        _clear_active_if_matches(uid, conversation_id)
         return {"deleted": True, "id": conversation_id}
 
     conv = chat_store.get_conversation(conversations, uid, conversation_id)
@@ -1142,6 +1256,7 @@ async def delete_assistant_conversation(
         conversations, messages, uid, conversation_id
     ):
         raise HTTPException(status_code=404, detail="conversation not found")
+    _clear_active_if_matches(uid, conversation_id)
     return {"deleted": True, "id": conversation_id}
 
 
@@ -1239,6 +1354,8 @@ async def chat_stream_hermes(
         except Exception as e:  # noqa: BLE001
             _log.exception("assistant persist user message failed: %s", e)
             history = []
+
+    _remember_active_conversation(uid, conv_id)
 
     context = _context_from_request(req.context)
     dsh_user_message = ""
