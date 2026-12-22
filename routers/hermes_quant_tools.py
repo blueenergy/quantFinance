@@ -23,6 +23,7 @@ internal_router 只挂主 API（llm-config / dsh-quota / dsh-audit）。
   GET  /hermes-tools/market/sector-concept-tree — 热点题材树
   GET  /hermes-tools/market/events-weekly  — 市场事件日历（未来两周）
   GET  /hermes-tools/market/global         — 全球市场简报
+  GET  /hermes-tools/data-pulse/news        — 站内新闻快讯（国际新闻缓存，BBC/CNBC/Yahoo）
   GET  /hermes-tools/market/hot-stock       — 热股分析（THS/DC 最新）
   GET  /hermes-tools/macro/analysis          — 宏观 AI 分析（中国/美国）
   GET  /hermes-tools/sector/latest           — 最新板块/概念 AI 分析
@@ -70,7 +71,7 @@ import logging
 import math
 import os
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence
 
 from bson import ObjectId
@@ -1732,6 +1733,182 @@ async def hermes_global_market(
         "analyzed_at": str(doc["analyzed_at"]) if hasattr(doc.get("analyzed_at"), "isoformat") else doc.get("analyzed_at"),
     }
     return result
+
+
+# ---------------------------------------------------------------------------
+# 站内新闻快讯（与看板 news-flash 页 /api/data-pulse/news 同源）
+# ---------------------------------------------------------------------------
+
+def _parse_news_since(value: Optional[str]) -> Optional[datetime]:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    for fmt in ("%Y%m%d", "%Y-%m-%d", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    raise ValueError("since 格式须为 YYYYMMDD / YYYY-MM-DD / YYYY-MM-DD HH:MM（UTC）")
+
+
+def _news_item_time(item: Dict[str, Any]) -> Optional[datetime]:
+    value = item.get("published_at")
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value
+    published = str(item.get("published") or "").strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(published, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _data_pulse_news_payload(
+    doc: Optional[Dict[str, Any]],
+    *,
+    category: Optional[str] = None,
+    limit: int = 30,
+    since: Optional[str] = None,
+    include_url: bool = False,
+) -> Dict[str, Any]:
+    if not doc:
+        return {
+            "success": False,
+            "error": "暂无新闻数据，数据同步引擎可能尚未运行。",
+        }
+
+    fetched_at = doc.get("fetched_at")
+    fetched_text = None
+    age_minutes = None
+    if isinstance(fetched_at, datetime):
+        if fetched_at.tzinfo is None:
+            fetched_at = fetched_at.replace(tzinfo=timezone.utc)
+        fetched_utc = fetched_at.astimezone(timezone.utc)
+        fetched_text = fetched_utc.strftime("%Y-%m-%d %H:%M UTC")
+        age_minutes = max(
+            0, int((datetime.now(timezone.utc) - fetched_utc).total_seconds() // 60)
+        )
+
+    since_dt = _parse_news_since(since)
+    raw_categories = (
+        doc.get("categories") if isinstance(doc.get("categories"), dict) else {}
+    )
+    if category:
+        category = category.strip()
+        if category not in raw_categories:
+            return {
+                "success": False,
+                "error": f"未知分类：{category}",
+                "available_categories": list(raw_categories.keys()),
+            }
+        selected = [(category, raw_categories.get(category))]
+    else:
+        selected = list(raw_categories.items())
+
+    out_categories: Dict[str, List[Dict[str, Any]]] = {}
+    returned = 0
+    truncated = False
+    for cat, items in selected:
+        if not isinstance(items, list):
+            continue
+        filtered: List[Dict[str, Any]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if since_dt is not None:
+                item_time = _news_item_time(item)
+                if item_time is not None and item_time < since_dt:
+                    continue
+            filtered.append(item)
+        filtered.sort(
+            key=lambda item: (
+                _news_item_time(item) or datetime.min,
+                str(item.get("published") or ""),
+            ),
+            reverse=True,
+        )
+        compact: List[Dict[str, Any]] = []
+        for item in filtered:
+            if returned >= limit:
+                truncated = True
+                break
+            title = str(item.get("title_zh") or item.get("title") or "").strip()
+            if not title:
+                continue
+            entry: Dict[str, Any] = {
+                "title": title,
+                "source": item.get("source"),
+                "published": item.get("published"),
+            }
+            if include_url and item.get("url"):
+                entry["url"] = item.get("url")
+            compact.append(entry)
+            returned += 1
+        if compact:
+            out_categories[cat] = compact
+
+    total = doc.get("total")
+    if not isinstance(total, (int, float)) or isinstance(total, bool):
+        total = sum(
+            len(items) for items in raw_categories.values() if isinstance(items, list)
+        )
+    payload: Dict[str, Any] = {
+        "success": True,
+        "fetched_at": fetched_text,
+        "age_minutes": age_minutes,
+        "is_fresh": age_minutes is not None and age_minutes < 120,
+        "total": int(total),
+        "returned": returned,
+        "categories": out_categories,
+    }
+    if truncated:
+        payload["note"] = (
+            f"结果已按 limit={limit} 截断；可传 category 或 since 缩小范围。"
+        )
+    return payload
+
+
+@read_router.get(
+    "/data-pulse/news", operation_id="data_pulse_news", tags=[MCP_READ_TAG]
+)
+async def hermes_data_pulse_news(
+    category: Optional[str] = Query(
+        None,
+        description="分类过滤：地缘政治 / 央行/利率 / 科技/AI / 全球经济 / 其他重要",
+    ),
+    limit: int = Query(30, ge=1, le=100),
+    since: Optional[str] = Query(
+        None, description="只保留该时间之后发布的新闻：YYYYMMDD 或 YYYY-MM-DD（UTC）"
+    ),
+    include_url: bool = Query(False, description="是否返回原文链接"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """站内新闻快讯（国际新闻缓存：BBC / CNBC / Yahoo Finance，约 30 分钟刷新）。
+
+    何时用：用户问「新闻快讯 / 盘中消息 / 隔夜外盘消息 / 哪些消息影响今日盘面」，
+    或需要按分类查最新国际新闻时。与看板「新闻快讯（news-flash）」页同源。
+    何时不用：查未来宏观日历用 market_events_weekly；查 A 股公司公告用 corporate_events；
+        查 AI 大盘总结用 market_summary。
+    返回：fetched_at / age_minutes / is_fresh / total / returned，
+        categories 下每条含 title（中文优先，缺失时英文原文）、source、published（UTC）；
+        include_url=true 时附带 url。只读缓存，不触发同步或 LLM。
+    注意：若 is_fresh=false 或 age_minutes 很大，需说明快讯可能滞后。
+    """
+    from routers.data_pulse import _get_international_news_doc
+
+    try:
+        return _data_pulse_news_payload(
+            _get_international_news_doc(),
+            category=category,
+            limit=limit,
+            since=since,
+            include_url=include_url,
+        )
+    except ValueError as e:
+        return {"success": False, "error": str(e)}
 
 
 # ---------------------------------------------------------------------------

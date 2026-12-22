@@ -80,7 +80,7 @@ PAGE_PROFILES: Dict[str, Dict[str, Any]] = {
         "新闻快讯",
         "overview",
         "市场新闻快讯与盘中重要资讯",
-        "可结合 market_summary 与站内快讯数据回答。",
+        "当前页最新快讯已注入页面摘要，可直接引用；需要按分类或时间筛选最新快讯时调用 data_pulse_news 工具，并结合 market_summary 分析今日盘面。",
         questions=[
             "总结最新新闻快讯里最重要的市场主线",
             "这些快讯里有哪些可能影响今天盘面的消息？",

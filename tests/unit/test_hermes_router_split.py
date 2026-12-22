@@ -18,6 +18,7 @@ def _paths(mode: str) -> set[str]:
 def test_read_mode_mounts_only_read_routes():
     paths = _paths("read")
     assert "/api/hermes-tools/market/summary" in paths
+    assert "/api/hermes-tools/data-pulse/news" in paths
     assert "/api/hermes-tools/ladder/reasoning" in paths
     assert "/api/hermes-tools/portfolio-research/options" in paths
     assert "/api/hermes-tools/portfolio-research/status/{job_id}" in paths
@@ -48,6 +49,7 @@ def test_actions_mode_mounts_only_action_routes():
     paths = _paths("actions")
     assert "/api/hermes-tools/analysis/deep" in paths
     assert "/api/hermes-tools/market/summary" not in paths
+    assert "/api/hermes-tools/data-pulse/news" not in paths
     assert "/api/hermes-tools/factor-backtest/prepare" not in paths
     assert "/api/hermes-tools/factor-incremental/prepare" not in paths
     assert "/api/hermes-tools/user/llm-config" not in paths
