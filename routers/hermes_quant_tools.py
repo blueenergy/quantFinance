@@ -7225,3 +7225,175 @@ def institutional_holdings_summary(
         new_only=new_only,
         top_n=top_n,
     )
+
+
+# ---------------------------------------------------------------------------
+# 投研知识库（只读；P1 公共库）
+# ---------------------------------------------------------------------------
+
+
+def _kb_filters(
+    *,
+    ticker: Optional[str] = None,
+    doc_type: Optional[str] = None,
+    report_period: Optional[str] = None,
+    published_at_lte: Optional[str] = None,
+    industry_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    from stock_data_access.kb import validate_filters
+
+    return validate_filters(
+        {
+            "ticker": ticker,
+            "doc_type": doc_type,
+            "report_period": report_period,
+            "published_at_lte": published_at_lte,
+            "industry_name": industry_name,
+        }
+    )
+
+
+@read_router.get("/knowledge/search", operation_id="knowledge_search", tags=[MCP_READ_TAG])
+async def knowledge_search(
+    query: str = Query(..., description="检索问题/关键词"),
+    ticker: Optional[str] = Query(None, description="股票代码，如 600519"),
+    doc_type: Optional[str] = Query(None, description="文档类型，如 annual_report"),
+    report_period: Optional[str] = Query(None, description="报告期，如 2025-12-31"),
+    published_at_lte: Optional[str] = Query(
+        None, description="披露日期上限（as-of），YYYY-MM-DD"
+    ),
+    industry_name: Optional[str] = Query(None, description="行业名称"),
+    top_k: int = Query(8, ge=1, le=30, description="返回片段数"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """检索投研知识库（年报/研报/公告等），返回片段与 doc_id/page 元数据。
+
+    何时用：需要从已入库投研文档中找原文依据时；可叠加 ticker/doc_type/as-of 过滤。
+    何时不用：需要结构化财务数值时用 Tushare/财务类工具；需要生成答案时用 /api/kb/qa。
+    返回：命中片段（doc_id、title、pages、chunk_id、content、score）；过滤在白名单内严格生效。
+    """
+    from services.kb import audit as kb_audit
+    from services.kb import retrieval as kb_retrieval
+    from services.kb.config import get_settings
+    from services.kb.errors import KbError
+    from services.kb.weknora_client import WeKnoraClient
+
+    settings = get_settings()
+    filters = _kb_filters(
+        ticker=ticker,
+        doc_type=doc_type,
+        report_period=report_period,
+        published_at_lte=published_at_lte,
+        industry_name=industry_name,
+    )
+    request_id = kb_audit.new_request_id()
+    try:
+        async with WeKnoraClient(settings) as client:
+            result = await kb_retrieval.search(
+                query,
+                filters,
+                client=client,
+                settings=settings,
+                collection=db["kb_documents"],
+                top_k=top_k,
+            )
+    except KbError as exc:
+        raise HTTPException(status_code=503, detail=f"知识库暂时不可用: {exc}") from exc
+
+    hits = [
+        {
+            "chunk_id": h.get("chunk_id"),
+            "doc_id": h.get("doc_id"),
+            "title": h.get("title"),
+            "pages": h.get("pages") or [],
+            "citable_page": bool(h.get("citable_page")),
+            "score": h.get("score"),
+            "content": h.get("content"),
+        }
+        for h in result.hits
+    ]
+    kb_audit.write_audit(
+        {
+            "request_id": request_id,
+            "user_id": "mcp",
+            "endpoint": "mcp_knowledge_search",
+            "query": query,
+            "filters": filters,
+            "retrieved_doc_ids": sorted({h.get("doc_id") for h in hits if h.get("doc_id")}),
+            "hit_count": len(hits),
+            "filter_mode": result.filter_mode,
+            "degraded": result.degraded,
+            "latency_ms": result.latency_ms,
+        },
+        collection=db["kb_audit"],
+    )
+    return {
+        "success": True,
+        "request_id": request_id,
+        "query": query,
+        "filters": filters,
+        "hits": hits,
+        "filter_mode": result.filter_mode,
+        "dropped_hits": result.dropped_hits,
+    }
+
+
+@read_router.get("/knowledge/get", operation_id="knowledge_get", tags=[MCP_READ_TAG])
+async def knowledge_get(
+    doc_id: str = Query(..., description="知识库文档 ID，例如 A02"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """按 doc_id 获取知识库文档元数据与解析状态。
+
+    何时用：检索命中 doc_id 后需要确认文档标题、报告期、披露日期、解析状态时。
+    何时不用：需要原文片段时用 knowledge_search。
+    返回：文档元数据（不含内部存储路径）。
+    """
+    from services.kb import metadata as kb_metadata
+    from services.kb.config import get_settings
+
+    settings = get_settings()
+    doc = kb_metadata.find_document(
+        doc_id, collection=db["kb_documents"], kb_id=settings.weknora_kb_id or None
+    )
+    if not doc:
+        raise HTTPException(status_code=404, detail="document not found")
+    return {"success": True, "document": kb_metadata.public_document(doc)}
+
+
+@read_router.get(
+    "/knowledge/collections",
+    operation_id="knowledge_list_collections",
+    tags=[MCP_READ_TAG],
+)
+async def knowledge_list_collections(
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """列出可访问的知识库集合（P1 为单一公共投研库）。
+
+    何时用：需要了解知识库覆盖范围（文档数、类型分布）或确认 KB 是否可用时。
+    何时不用：需要文档清单时用 /api/kb/documents；需要检索时用 knowledge_search。
+    返回：集合 ID、名称、文档总数、doc_type 分布。
+    """
+    from collections import Counter
+
+    from services.kb import metadata as kb_metadata
+    from services.kb.config import get_settings
+
+    settings = get_settings()
+    docs = kb_metadata.load_active_documents(
+        db["kb_documents"], kb_id=settings.weknora_kb_id or None
+    )
+    doc_types = Counter(str(d.get("doc_type") or "unknown") for d in docs)
+    return {
+        "success": True,
+        "collections": [
+            {
+                "id": settings.weknora_kb_id,
+                "name": "public",
+                "description": "公共投研知识库（年报/研报/公告，只读）",
+                "document_count": len(docs),
+                "doc_type_counts": dict(doc_types),
+            }
+        ],
+    }
