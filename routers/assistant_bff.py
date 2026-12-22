@@ -197,6 +197,21 @@ def _user_wants_ladder_context(text: str) -> bool:
     return False
 
 
+def _should_inject_ladder_context(text: str, context_tab: str = "") -> bool:
+    """Inject ladder data for ladder-page questions even without a keyword.
+
+    The ladder tab's suggested questions (e.g. "分析最高标和龙头的晋级逻辑")
+    do not always contain one of the keyword triggers.  When the request
+    context tells us the user is on the ladder page, always ground the answer
+    in the ladder payload.
+    """
+    if not _LADDER_INJECT_ENABLED:
+        return False
+    if str(context_tab or "").strip() == "limit-up-ladder":
+        return True
+    return _user_wants_ladder_context(text)
+
+
 def _ladder_json_for_system_prompt(payload: dict, max_chars: int) -> str:
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     if len(raw) <= max_chars:
@@ -535,11 +550,12 @@ async def chat_stream_hermes(
 
     system_fragments: List[str] = [_BASE_SYSTEM_PROMPT]
 
-    ctx_fragment = chat_store.context_fragment(_context_from_request(req.context))
+    context = _context_from_request(req.context)
+    ctx_fragment = chat_store.context_fragment(context)
     if ctx_fragment:
         system_fragments.append(ctx_fragment)
 
-    if _user_wants_ladder_context(text):
+    if _should_inject_ladder_context(text, context.get("tab", "")):
         try:
             ladder_payload = await asyncio.to_thread(build_daily_ladder_payload, None)
             system_fragments.append(

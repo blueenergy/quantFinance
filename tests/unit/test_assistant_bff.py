@@ -1,6 +1,10 @@
 """Unit tests for Hermes BFF stream parsing (MVP)."""
 
-from routers.assistant_bff import _parse_openai_sse_line
+from routers import assistant_bff
+from routers.assistant_bff import (
+    _parse_openai_sse_line,
+    _should_inject_ladder_context,
+)
 
 
 def test_parse_openai_delta_content():
@@ -14,3 +18,25 @@ def test_parse_openai_done():
 
 def test_parse_ignores_non_data():
     assert _parse_openai_sse_line(": keepalive") is None
+
+
+def test_ladder_tab_injects_without_keyword(monkeypatch):
+    monkeypatch.setattr(assistant_bff, "_LADDER_INJECT_ENABLED", True)
+    assert _should_inject_ladder_context(
+        "分析最高标和龙头的晋级逻辑", "limit-up-ladder"
+    )
+
+
+def test_ladder_keyword_injects_off_ladder_page(monkeypatch):
+    monkeypatch.setattr(assistant_bff, "_LADDER_INJECT_ENABLED", True)
+    assert _should_inject_ladder_context("总结今天连板天梯的高度", "home")
+
+
+def test_unrelated_page_does_not_inject(monkeypatch):
+    monkeypatch.setattr(assistant_bff, "_LADDER_INJECT_ENABLED", True)
+    assert not _should_inject_ladder_context("总结我最近的深度分析结论", "history")
+
+
+def test_ladder_injection_respects_disable_flag(monkeypatch):
+    monkeypatch.setattr(assistant_bff, "_LADDER_INJECT_ENABLED", False)
+    assert not _should_inject_ladder_context("连板天梯", "limit-up-ladder")
