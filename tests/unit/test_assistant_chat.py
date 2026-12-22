@@ -137,6 +137,51 @@ def test_suggestions_default_home_has_four_items(app_and_client):
     assert len(resp.json()["suggestions"]) == 4
 
 
+def test_suggestions_details_are_sanitized_and_used(app_and_client):
+    _, client, _ = app_and_client
+    resp = client.get(
+        "/api/assistant/suggestions",
+        params={
+            "tab": "strategy-lab",
+            "details": json.dumps(
+                {"batch_id": " batch-42 ", "view": "scan", "unknown": "drop-me"}
+            ),
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    texts = [item["text"] for item in body["suggestions"]]
+    assert any("batch-42" in text for text in texts)
+    assert body["context"]["details"] == {"view": "scan", "batch_id": "batch-42"}
+
+
+def test_suggestions_page_profiles_cover_non_key_tabs(app_and_client):
+    _, client, _ = app_and_client
+    risk = client.get("/api/assistant/suggestions?tab=market-risk")
+    assert risk.status_code == 200
+    assert any("风险预警" in item["text"] for item in risk.json()["suggestions"])
+
+    catalog = client.get(
+        "/api/assistant/suggestions",
+        params={
+            "tab": "data-catalog",
+            "details": json.dumps({"entry_key": "finance.stock_kline"}),
+        },
+    )
+    assert catalog.status_code == 200
+    assert any(
+        "finance.stock_kline" in item["text"]
+        for item in catalog.json()["suggestions"]
+    )
+
+    invalid = client.get(
+        "/api/assistant/suggestions",
+        params={"tab": "data-catalog", "details": "not-json"},
+    )
+    assert invalid.status_code == 200
+    assert "details" not in invalid.json()["context"]
+
+
 def test_conversation_crud_is_user_scoped(memory_store, app_and_client):
     _, client, current = app_and_client
 
@@ -254,6 +299,55 @@ def test_context_fragment_formats_known_tab():
     assert "连板天梯" in text
     assert "don't" not in text
     assert "不要编造" in text
+
+
+def test_context_fragment_includes_profile_details_and_hint():
+    text = assistant_chat.context_fragment(
+        {
+            "tab": "portfolio-research",
+            "symbol": "",
+            "name": "",
+            "details": {
+                "job_id": "job-123",
+                "job_name": "测试任务\n第二行",
+                "not_allowed": "should-drop",
+            },
+        }
+    )
+    assert "组合研究" in text
+    assert "页面定位" in text
+    assert "数据提示" in text
+    assert '"job_id": "job-123"' in text
+    assert "测试任务 第二行" in text
+    assert "not_allowed" not in text
+    assert "should-drop" not in text
+
+
+def test_normalize_context_drops_unknown_or_nested_details():
+    ctx = assistant_chat.normalize_context(
+        {
+            "tab": "model-training",
+            "details": {
+                "job_id": "job-9",
+                "model_id": {"nested": "nope"},
+                "evil": "nope",
+            },
+        }
+    )
+    assert ctx["details"] == {"job_id": "job-9"}
+    assert "evil" not in ctx["details"]
+
+
+def test_all_page_profiles_generate_context_and_suggestions():
+    from services import assistant_pages
+
+    for tab in assistant_pages.all_tab_ids():
+        text = assistant_chat.context_fragment({"tab": tab})
+        assert "【当前页面上下文】" in text
+        assert "页面定位" in text
+        items = assistant_chat.build_suggestions(tab=tab)
+        assert 3 <= len(items) <= 4
+        assert all(item["id"] and item["text"] for item in items)
 
 
 # ── DSH tenant assistant (Plan A) ───────────────────────────────────────────

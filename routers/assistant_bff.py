@@ -194,6 +194,7 @@ class ChatContextInput(BaseModel):
     tab: Optional[str] = Field(default=None, max_length=64)
     symbol: Optional[str] = Field(default=None, max_length=32)
     name: Optional[str] = Field(default=None, max_length=64)
+    details: Optional[Dict[str, Any]] = None
 
 
 class HermesChatStreamRequest(BaseModel):
@@ -341,6 +342,14 @@ def _user_wants_analysis_history_context(text: str) -> bool:
     return False
 
 
+def _should_inject_analysis_history_context(text: str, context_tab: str = "") -> bool:
+    if not _ANALYSIS_HISTORY_INJECT_ENABLED:
+        return False
+    if str(context_tab or "").strip() == "history":
+        return True
+    return _user_wants_analysis_history_context(text)
+
+
 def _guess_symbol_for_history(text: str) -> Optional[str]:
     """识别消息中的 A 股代码（可选），裸 6 位数字可与 .SH/.SZ 多种形式匹配。"""
     m = re.search(r"\b(\d{6})(\.(?:SZ|SH|BJ))?\b", text, re.I)
@@ -479,18 +488,32 @@ async def _hermes_stream_deltas(body: Dict[str, Any]) -> AsyncIterator[Dict[str,
         yield {"type": "error", "message": str(e)}
 
 
-def _context_from_request(context: Optional[ChatContextInput]) -> Dict[str, str]:
+def _context_from_request(context: Optional[ChatContextInput]) -> Dict[str, Any]:
     if context is None:
         return {}
     if hasattr(context, "model_dump"):
         data = context.model_dump()
     else:  # pydantic v1
         data = context.dict()
-    return {
-        "tab": str(data.get("tab") or "").strip(),
-        "symbol": str(data.get("symbol") or "").strip(),
-        "name": str(data.get("name") or "").strip(),
-    }
+    return chat_store.normalize_context(
+        {
+            "tab": data.get("tab"),
+            "symbol": data.get("symbol"),
+            "name": data.get("name"),
+            "details": data.get("details"),
+        }
+    )
+
+
+def _parse_details_query(raw: str) -> Dict[str, Any]:
+    text = str(raw or "").strip()
+    if not text or len(text) > 4096:
+        return {}
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 # ── Tenant DSH assistant backend ─────────────────────────────────────────────
@@ -790,7 +813,7 @@ def _legacy_transcript_fragment(messages: List[Dict[str, Any]]) -> str:
 
 async def _build_dsh_user_message(
     text: str,
-    context: Dict[str, str],
+    context: Dict[str, Any],
     uid: str,
     legacy_messages: List[Dict[str, Any]],
 ) -> str:
@@ -817,7 +840,7 @@ async def _build_dsh_user_message(
                 "【连板天梯数据】服务端暂时无法加载数据。请勿编造涨停梯队或股票列表；可说明暂时不可用。"
             )
 
-    if _user_wants_analysis_history_context(text):
+    if _should_inject_analysis_history_context(text, context.get("tab", "")):
         sym_guess = _guess_symbol_for_history(text)
         try:
             hist_payload = await asyncio.to_thread(
@@ -999,25 +1022,31 @@ async def get_assistant_suggestions(
     tab: str = Query(default="", max_length=64),
     symbol: str = Query(default="", max_length=32),
     name: str = Query(default="", max_length=64),
+    details: str = Query(default="", max_length=4096),
     current_user: dict = Depends(get_current_active_user),
 ):
     uid = _user_id(current_user)
     cols = _finance_collections()
+    context = chat_store.normalize_context(
+        {
+            "tab": tab,
+            "symbol": symbol,
+            "name": name,
+            "details": _parse_details_query(details),
+        }
+    )
     suggestions = chat_store.build_suggestions(
-        tab=tab,
-        symbol=symbol,
-        name=name,
+        tab=context.get("tab", ""),
+        symbol=context.get("symbol", ""),
+        name=context.get("name", ""),
+        details=context.get("details") or {},
         user_id=uid,
         finance_cols=cols,
         data_cols=cols,
     )
     return {
         "suggestions": suggestions,
-        "context": {
-            "tab": str(tab or "").strip(),
-            "symbol": chat_store.normalize_symbol(symbol),
-            "name": str(name or "").strip(),
-        },
+        "context": context,
     }
 
 
@@ -1388,7 +1417,7 @@ async def chat_stream_hermes(
                     "【连板天梯数据】服务端暂时无法加载数据。请勿编造涨停梯队或股票列表；可说明暂时不可用。"
                 )
 
-        if _user_wants_analysis_history_context(text):
+        if _should_inject_analysis_history_context(text, context.get("tab", "")):
             sym_guess = _guess_symbol_for_history(text)
             try:
                 hist_payload = await asyncio.to_thread(

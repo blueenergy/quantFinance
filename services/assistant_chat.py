@@ -11,33 +11,21 @@ rules from the current page context; no LLM call is made for suggestions.
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+
+from services import assistant_pages as chat_pages
 
 DEFAULT_TITLE = "新对话"
 MAX_TITLE_CHARS = 36
 MAX_HISTORY_MESSAGES = 16
 
 TAB_LABELS = {
-    "stock-workbench": "个股工作台",
-    "chart": "个股图表",
-    "watchlist": "自选股",
-    "history": "个股深度分析",
-    "limit-up-ladder": "连板天梯",
-    "market-analysis": "AI大盘分析",
-    "market-insights": "火眼金睛",
-    "portfolio-overview": "组合总览",
-    "portfolio-plans": "组合交易计划",
-    "portfolio-research": "组合研究",
-    "strategies": "策略配置",
-    "strategy-workers": "策略运行",
-    "strategy-pool": "策略股池",
-    "strategy-lab": "策略实验室",
-    "model-training": "模型工厂",
-    "securities": "账户工作台",
-    "trading-manual": "交易执行",
+    tab: str(profile.get("title") or tab)
+    for tab, profile in chat_pages.PAGE_PROFILES.items()
 }
 
 _INDEX_READY = False
@@ -390,11 +378,47 @@ def _stock_suggestions(symbol: str, name: str) -> List[Dict[str, str]]:
     ]
 
 
+def normalize_context(context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Normalize untrusted page context, keeping only allow-listed details."""
+    if not isinstance(context, dict):
+        return {}
+    tab = str(context.get("tab") or "").strip()[:64]
+    symbol = normalize_symbol(context.get("symbol"))[:32]
+    name = re.sub(r"\s+", " ", str(context.get("name") or "")).strip()[:64]
+    out: Dict[str, Any] = {"tab": tab, "symbol": symbol, "name": name}
+    details = chat_pages.sanitize_details(tab, context.get("details"))
+    if details:
+        out["details"] = details
+    return out
+
+
+def _profile_suggestions(tab_id: str, profile: Dict[str, Any]) -> List[Dict[str, str]]:
+    questions = [
+        str(q or "").strip()
+        for q in (profile.get("questions") or [])
+        if str(q or "").strip()
+    ]
+    if questions:
+        return [
+            _item(f"{tab_id}-{idx + 1}", question)
+            for idx, question in enumerate(questions[:4])
+        ]
+    title = str(profile.get("title") or tab_id)
+    focus = str(profile.get("focus") or title)
+    return [
+        _item(f"{tab_id}-summary", f"总结「{title}」页面当前最值得关注的信息"),
+        _item(f"{tab_id}-changes", f"围绕{title}，最近有哪些变化或异常值得分析？"),
+        _item(f"{tab_id}-next", f"结合{focus}，给我 3 条可执行的观察建议"),
+        _item(f"{tab_id}-risk", f"{title}里有哪些风险点或容易误读的数据？"),
+    ]
+
+
 def build_suggestions(
     *,
     tab: str,
     symbol: str = "",
     name: str = "",
+    details: Optional[Dict[str, Any]] = None,
     user_id: str = "",
     finance_cols: Any = None,
     data_cols: Any = None,
@@ -405,6 +429,8 @@ def build_suggestions(
     stock_name = str(name or "").strip()
     if sym and not stock_name:
         stock_name = _lookup_stock_name(data_cols, sym)
+    detail_map = chat_pages.sanitize_details(tab_id, details)
+    profile = chat_pages.get_profile(tab_id)
 
     if tab_id in ("stock-workbench", "chart") and sym:
         return _stock_suggestions(sym, stock_name)
@@ -434,11 +460,45 @@ def build_suggestions(
             _item("history-diff", "对比最近几份深度分析，有哪些观点变化？"),
         ]
 
+    if tab_id == "strategy-lab" and (detail_map.get("batch_id") or detail_map.get("loop_id")):
+        parts = []
+        if detail_map.get("batch_id"):
+            parts.append(f"实验批次 {detail_map['batch_id']}")
+        if detail_map.get("loop_id"):
+            parts.append(f"迭代 Loop {detail_map['loop_id']}")
+        label = "、".join(parts)
+        return [
+            _item("lab-summary", f"总结{label} 的回测结果、核心指标和结论"),
+            _item("lab-config", f"解释{label} 当前的策略、参数和股票池配置是否合理"),
+            _item("lab-risk", f"分析{label} 的回测风险、过拟合迹象和改进方向"),
+            _item("lab-next", f"基于{label} 的结果，给出下一轮实验建议"),
+        ]
+
+    if tab_id == "portfolio-plans" and detail_map.get("plan_id"):
+        plan_id = detail_map["plan_id"]
+        return [
+            _item("plan-status", f"检查组合交易计划 {plan_id} 当前的审核、发布和执行状态"),
+            _item("plan-risk", f"分析组合交易计划 {plan_id} 的持仓集中度、主要风险和执行前检查项"),
+            _item("plan-compare", "结合最新策略信号，说明该计划与最近其他计划的主要差异"),
+            _item("plan-explain", "解释当前组合交易计划的关键参数和生成逻辑"),
+        ]
+
     if tab_id in ("portfolio-overview", "portfolio-plans", "securities"):
         return [
             _item("portfolio-review", "帮我复盘当前持仓的集中度、浮盈亏和主要风险"),
             _item("portfolio-adjust", "结合最新策略信号，给出当前持仓的调整建议"),
             _item("portfolio-plan", "最近组合交易计划有哪些变化需要我确认？"),
+        ]
+
+    if tab_id == "portfolio-research" and detail_map.get("job_id"):
+        job_id = detail_map["job_id"]
+        job_name = detail_map.get("job_name")
+        label = f"组合研究任务 {job_id}" + (f"（{job_name}）" if job_name else "")
+        return [
+            _item("research-selected-summary", f"总结{label} 的扫描结果和推荐组合"),
+            _item("research-selected-config", f"解释{label} 的参数配置、约束条件和风险点"),
+            _item("research-selected-compare", "对比该任务与其他近期组合研究，哪组参数更稳健？"),
+            _item("research-selected-next", f"基于{label} 的结果，给出下一步验证建议"),
         ]
 
     if tab_id == "portfolio-research":
@@ -448,11 +508,51 @@ def build_suggestions(
             _item("research-risk", "组合研究结果里有哪些风险点需要我注意？"),
         ]
 
-    if tab_id in ("strategies", "strategy-workers", "strategy-pool", "strategy-lab"):
+    if tab_id == "strategy-workers":
+        return _profile_suggestions(tab_id, profile or {})
+
+    if tab_id in ("strategies", "strategy-pool", "strategy-lab"):
         return [
             _item("strategy-running", "现在有哪些策略在跑，状态如何？"),
             _item("strategy-signal", "最近策略信号和交易执行有哪些异常？"),
             _item("strategy-health", "帮我检查策略运行状态和心跳"),
+        ]
+
+    if tab_id == "model-training" and (
+        detail_map.get("job_id") or detail_map.get("model_id") or detail_map.get("view")
+    ):
+        view = detail_map.get("view", "")
+        job_id = detail_map.get("job_id", "")
+        model_id = detail_map.get("model_id", "")
+        if job_id:
+            return [
+                _item("model-job-summary", f"总结模型训练任务 {job_id} 的参数、指标和结论"),
+                _item("model-job-diagnose", f"诊断模型训练任务 {job_id} 是否存在失败、过拟合或数据问题"),
+                _item("model-job-compare", "把这个训练任务和近期同类型任务做对比，哪次更优？"),
+                _item("model-job-next", f"基于任务 {job_id} 的结果，给出下一步改进建议"),
+            ]
+        if model_id:
+            return [
+                _item("model-registry-summary", f"解释模型 {model_id} 的用途、版本和当前状态"),
+                _item("model-registry-risk", f"检查模型 {model_id} 的评估指标和上线风险"),
+                _item("model-registry-compare", f"把模型 {model_id} 与同目录其他模型做对比"),
+            ]
+        if view == "periodic":
+            return [
+                _item("model-periodic-summary", "当前有哪些周期训练任务，运行状态如何？"),
+                _item("model-periodic-risk", "周期训练任务里有哪些失败、延迟或配置风险？"),
+                _item("model-periodic-next", "帮我评估当前周期训练安排是否合理"),
+            ]
+        if view == "shadow-runs":
+            return [
+                _item("model-shadow-summary", "总结当前影子运行的模型和最新结果"),
+                _item("model-shadow-risk", "影子运行里有哪些异常、回撤或偏差需要关注？"),
+                _item("model-shadow-compare", "对比影子运行模型与线上模型的表现差异"),
+            ]
+        return [
+            _item("model-catalog-summary", "总结当前模型目录和已注册模型的状态"),
+            _item("model-catalog-latest", "模型目录里最近有哪些新增或变更需要关注？"),
+            _item("model-catalog-risk", "模型目录里有哪些模型指标异常或需要复核？"),
         ]
 
     if tab_id == "model-training":
@@ -468,6 +568,53 @@ def build_suggestions(
             _item("market-risk", "今天市场有哪些需要警惕的风险？"),
             _item("market-ladder", "连板天梯和短线情绪现在什么情况？"),
         ]
+
+    if tab_id == "data-catalog":
+        entry_key = detail_map.get("entry_key", "")
+        if entry_key:
+            return [
+                _item("catalog-entry-explain", f"解释数据目录条目 {entry_key} 的用途、字段、来源和更新频率"),
+                _item("catalog-entry-risk", f"检查数据目录条目 {entry_key} 的数据质量、保留策略和下游消费方"),
+                _item("catalog-entry-use", f"使用数据目录条目 {entry_key} 时有哪些注意事项和风险？"),
+            ]
+        filters = [
+            f"{key}={detail_map[key]}"
+            for key in ("database", "domain", "layer", "status", "query")
+            if detail_map.get(key)
+        ]
+        if filters:
+            scope = "、".join(filters)
+            return [
+                _item("catalog-filter-list", f"总结数据目录在筛选条件 {scope} 下的主要数据集"),
+                _item("catalog-filter-choice", f"筛选条件 {scope} 下哪些数据集最适合投研分析？"),
+                _item("catalog-filter-risk", "这些数据集在使用前有哪些口径或质量风险？"),
+            ]
+        return _profile_suggestions(tab_id, profile or {})
+
+    if tab_id == "trade-executions":
+        filters = [
+            f"{label}={detail_map[key]}"
+            for key, label in (
+                ("view_mode", "视图"),
+                ("symbol", "标的"),
+                ("strategy", "策略"),
+                ("status_filter", "状态"),
+                ("date_range", "日期范围"),
+                ("selected_date", "日期"),
+            )
+            if detail_map.get(key)
+        ]
+        if filters:
+            scope = "、".join(filters)
+            return [
+                _item("executions-summary", f"总结当前交易记录筛选条件（{scope}）下的整体情况"),
+                _item("executions-issues", f"在筛选条件（{scope}）下，有哪些异常委托或未成交记录？"),
+                _item("executions-pnl", f"结合筛选条件（{scope}），分析交易执行效果和风险"),
+            ]
+        return _profile_suggestions(tab_id, profile or {})
+
+    if profile:
+        return _profile_suggestions(tab_id, profile)
 
     if sym:
         return _stock_suggestions(sym, stock_name)
@@ -485,14 +632,26 @@ def context_fragment(context: Optional[Dict[str, Any]]) -> str:
         return ""
     tab = str(context.get("tab") or "").strip()
     symbol = normalize_symbol(context.get("symbol"))
-    name = str(context.get("name") or "").strip()
+    name = re.sub(r"\s+", " ", str(context.get("name") or "")).strip()
+    details = chat_pages.sanitize_details(tab, context.get("details"))
     if not tab and not symbol:
         return ""
+    profile = chat_pages.get_profile(tab)
     lines = ["【当前页面上下文】"]
     if tab:
-        label = TAB_LABELS.get(tab, tab)
+        label = chat_pages.page_label(tab) or tab
         lines.append(f"页面：{label}（{tab}）")
+        if profile and profile.get("focus"):
+            lines.append(f"页面定位：{profile['focus']}")
     if symbol:
         lines.append(f"标的：{symbol}{f'（{name}）' if name else ''}")
+    if details:
+        lines.append(
+            "页面参数：" + json.dumps(details, ensure_ascii=False, sort_keys=True)
+        )
+    if profile and profile.get("data_hint"):
+        lines.append(
+            f"数据提示：{profile['data_hint']} 仅使用当前账号有权限的只读数据。"
+        )
     lines.append("说明：这是用户在量化看板当前停留的页面。回答时优先围绕该页面对象；数据不足时明确说明，不要编造。")
     return "\n".join(lines)

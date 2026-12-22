@@ -2,7 +2,10 @@
 
 from routers import assistant_bff
 from routers.assistant_bff import (
+    ChatContextInput,
+    _context_from_request,
     _parse_openai_sse_line,
+    _should_inject_analysis_history_context,
     _should_inject_ladder_context,
 )
 
@@ -40,3 +43,26 @@ def test_unrelated_page_does_not_inject(monkeypatch):
 def test_ladder_injection_respects_disable_flag(monkeypatch):
     monkeypatch.setattr(assistant_bff, "_LADDER_INJECT_ENABLED", False)
     assert not _should_inject_ladder_context("连板天梯", "limit-up-ladder")
+
+
+def test_history_tab_injects_history_without_keyword(monkeypatch):
+    monkeypatch.setattr(assistant_bff, "_ANALYSIS_HISTORY_INJECT_ENABLED", True)
+    assert _should_inject_analysis_history_context(
+        "对比最近几份深度分析", "history"
+    )
+    assert not _should_inject_analysis_history_context(
+        "今天大盘怎么样", "market-analysis"
+    )
+
+
+def test_context_from_request_sanitizes_details():
+    ctx = _context_from_request(
+        ChatContextInput(
+            tab="portfolio-research",
+            symbol="",
+            name="",
+            details={"job_id": "job-1", "unknown": "drop"},
+        )
+    )
+    assert ctx["tab"] == "portfolio-research"
+    assert ctx["details"] == {"job_id": "job-1"}
