@@ -446,6 +446,7 @@ async def kb_reparse_document(
             "status": "queued",
             "attempts": 0,
             "requested_by": _user_id(current_user),
+            "next_attempt_at": now,
             "created_at": now,
             "updated_at": now,
         }

@@ -121,6 +121,7 @@ def register_upload(
         "filename": safe_name,
         "sha256": sha256,
         "requested_by": str(user.get("id") or user.get("username") or ""),
+        "next_attempt_at": now,
         "created_at": now,
         "updated_at": now,
     }

@@ -224,6 +224,9 @@ def test_admin_upload_and_duplicate_detection(app, tmp_path, monkeypatch):
     assert coll.count_documents({"doc_id": body["doc_id"]}) == 1
     assert coll.count_documents({}) == 2  # fixture A02 + uploaded doc
     assert coll.database["kb_ingest_jobs"].count_documents({}) == 1
+    job = coll.database["kb_ingest_jobs"].find_one({})
+    assert job["status"] == "queued"
+    assert job.get("next_attempt_at") is not None
 
     resp = client.post("/api/kb/documents", files=files, data=data)
     assert resp.status_code == 200
