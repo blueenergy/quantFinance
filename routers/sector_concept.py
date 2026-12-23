@@ -189,24 +189,23 @@ async def get_latest_analysis(
     }
 
 
-@router.get("/tree", summary="获取热点题材树")
+@router.get("/tree", summary="获取热点题材树（东财概念口径）")
 async def get_hot_topic_tree(
     mode: str = Query("auto", description="口径: auto / intraday / eod"),
     date: str = Query(None, description="交易日期 YYYYMMDD，不传则取最近交易日"),
     current_user: dict = Depends(get_current_active_user),
 ):
-    """热点题材树：父层(申万一级) -> 叶子(题材) -> 催化事件。
+    """热点题材树：父层(东财行业) -> 叶子(东财概念) -> 催化事件。
 
     口径：
-    - ``intraday``：盘中实时，来自 quant_data 的涨停天梯快照，申万行业聚类；
-    - ``eod``：收盘定稿，来自 Tushare 东财概念板块（定时任务预生成，本接口只读）；
-    - ``auto``：优先 eod，没有就降级 intraday，并在响应里标明降级原因。
+    - ``intraday``：盘中实时概念（``concept_intraday``，严格归因校验）；
+    - ``eod``：收盘定稿（``eod``，Tushare 东财概念，定时任务预生成）；
+    - ``auto``：优先 eod，没有就降级 concept_intraday，并标明降级原因。
 
-    盘中与收盘两份都保留，可通过 ``GET /sector-concept/tree/snapshots`` 比对。
+    东财概念与申万行业**严格隔离**；申万行业图见 ``GET /sector-concept/sw-tree``。
     """
     from services.hot_topic_tree import (
-        build_intraday_tree,
-        list_snapshots,
+        build_concept_intraday_tree,
         load_latest_available,
         load_tree,
         tree_freshness,
@@ -236,9 +235,9 @@ async def get_hot_topic_tree(
     if mode in ("auto", "eod"):
         tree = load_tree("eod", trade_date)
         if tree is not None and mode == "auto" and not _tree_has_leaves(tree):
-            # 收盘树存在但为空（历史 bug 落的空档）：auto 自动降级到盘中口径
+            # 收盘树存在但为空（历史 bug 落的空档）：auto 自动降级到概念盘中口径
             tree = None
-            fallback_reason = "收盘口径树为空，先用盘中口径"
+            fallback_reason = "收盘口径树为空，先用概念盘中口径"
         if tree is None and mode == "eod":
             return {
                 "success": False,
@@ -247,17 +246,22 @@ async def get_hot_topic_tree(
                 "mode": "eod",
             }
         if tree is None and not fallback_reason:
-            fallback_reason = "收盘口径尚未生成，先用盘中口径"
+            fallback_reason = "收盘口径尚未生成，先用概念盘中口径"
 
     if tree is None:
-        tree = build_intraday_tree(trade_date)
+        tree = load_tree("concept_intraday", trade_date)
         if tree is None:
-            # 当天没有（可能选到非交易日，或盘中快照还没落库）→ 回退到最近一份
-            tree = load_latest_available("intraday", trade_date)
+            tree = build_concept_intraday_tree(trade_date)
+        if tree is None:
+            # 当天没有（可能选到非交易日，或概念盘中快照尚未落库）→ 回退最近一份
+            tree = load_latest_available("concept_intraday", trade_date)
             if tree is None:
                 return {
                     "success": False,
-                    "error": f"{trade_date} 暂无题材树数据",
+                    "error": (
+                        f"{trade_date} 暂无概念口径题材树数据"
+                        "（概念盘中口径自新快照启用后可用；历史日期可看收盘口径）"
+                    ),
                     "trade_date": trade_date,
                     "mode": mode,
                 }
@@ -269,7 +273,7 @@ async def get_hot_topic_tree(
 
     meta = tree.get("meta") or {}
     resolved_td = meta.get("trade_date") or trade_date
-    resolved_mode = meta.get("mode") or ("eod" if mode == "eod" else "intraday")
+    resolved_mode = meta.get("mode") or ("eod" if mode == "eod" else "concept_intraday")
     try:
         from services.theme_timeline import annotate_tree
 
@@ -278,6 +282,9 @@ async def get_hot_topic_tree(
     except Exception:
         pass
     freshness = tree_freshness(tree)
+    from services.hot_topic_tree import list_snapshots
+
+    validation = (meta.get("driver_validation") or {})
     return {
         "success": True,
         "mode": meta.get("mode"),
@@ -290,8 +297,109 @@ async def get_hot_topic_tree(
         "computed_at": freshness["computed_at"],
         "data_updated_at": freshness["data_updated_at"],
         "snapshot_minute": freshness["snapshot_minute"],
+        "analysis_updated_at": validation.get("analysis_updated_at"),
+        "analysis_bucket": validation.get("analysis_bucket"),
+        "pending_symbols": validation.get("pending_symbols") or [],
         "fallback_reason": fallback_reason,
-        "snapshots": list_snapshots(trade_date),
+        "snapshots": list_snapshots(trade_date, modes=("eod", "concept_intraday")),
+    }
+
+
+@router.get("/sw-tree", summary="获取申万行业题材树（独立口径）")
+async def get_sw_hot_topic_tree(
+    mode: str = Query("auto", description="口径: auto / intraday / eod"),
+    date: str = Query(None, description="交易日期 YYYYMMDD，不传则取最近交易日"),
+    current_user: dict = Depends(get_current_active_user),
+):
+    """申万行业口径题材树：父层申万一级 -> 叶子申万二级。
+
+    与东财概念树完全隔离：盘中存 ``intraday``，收盘定稿存 ``sw_eod``。
+    历史旧盘中快照（同为行业口径）继续作为行业图历史展示。
+    """
+    from services.hot_topic_tree import (
+        build_sw_tree,
+        list_snapshots,
+        load_latest_available_any,
+        load_tree,
+        tree_freshness,
+    )
+
+    mode = (mode or "auto").lower()
+    if mode not in ("auto", "intraday", "eod"):
+        raise HTTPException(400, "mode must be 'auto', 'intraday' or 'eod'")
+
+    trade_date = (date or "").replace("-", "")
+    if not trade_date:
+        today = datetime.now().strftime("%Y%m%d")
+        from db import get_data_db
+
+        cal = get_data_db()["trade_calendar"]
+        try:
+            from utils.latest_sse_open_day import latest_sse_open_day
+
+            trade_date = latest_sse_open_day(cal, today)
+        except Exception:
+            trade_date = today
+
+    fallback_reason = ""
+    tree = None
+    if mode in ("auto", "eod"):
+        tree = load_tree("sw_eod", trade_date)
+        if tree is None:
+            fallback_reason = "申万收盘定稿尚未生成，先用行业盘中口径"
+        if tree is None:
+            tree = load_tree("intraday", trade_date)
+            if tree is None:
+                tree = build_sw_tree(trade_date, eod=False)
+            if tree is None:
+                tree = load_latest_available_any(("sw_eod", "intraday"), trade_date)
+            if tree is None:
+                return {
+                    "success": False,
+                    "error": f"{trade_date} 暂无申万行业题材树数据",
+                    "trade_date": trade_date,
+                    "mode": mode,
+                }
+            if tree.get("trade_date") != trade_date:
+                fallback_reason = (
+                    fallback_reason
+                    or f"{trade_date} 无行业快照，显示最近一份（{tree.get('trade_date')}）"
+                )
+                trade_date = tree.get("trade_date") or trade_date
+    else:
+        tree = load_tree("intraday", trade_date)
+        if tree is None:
+            tree = build_sw_tree(trade_date, eod=False)
+        if tree is None:
+            tree = load_latest_available_any(("intraday",), trade_date)
+            if tree is None:
+                return {
+                    "success": False,
+                    "error": f"{trade_date} 暂无申万行业盘中数据",
+                    "trade_date": trade_date,
+                    "mode": mode,
+                }
+            fallback_reason = f"{trade_date} 无数据，显示最近一份（{tree.get('trade_date')}）"
+            trade_date = tree.get("trade_date") or trade_date
+
+    meta = tree.get("meta") or {}
+    resolved_td = meta.get("trade_date") or trade_date
+    freshness = tree_freshness(tree)
+    return {
+        "success": True,
+        "mode": meta.get("mode"),
+        "taxonomy": "shenwan",
+        "trade_date": resolved_td,
+        "branches": tree.get("branches") or [],
+        "stats": tree.get("stats") or {},
+        "meta": meta,
+        "generated_at": tree.get("generated_at"),
+        "as_of": freshness["as_of"],
+        "computed_at": freshness["computed_at"],
+        "data_updated_at": freshness["data_updated_at"],
+        "snapshot_minute": freshness["snapshot_minute"],
+        "fallback_reason": fallback_reason,
+        "snapshots": list_snapshots(trade_date, modes=("sw_eod", "intraday")),
     }
 
 
@@ -314,7 +422,10 @@ async def get_theme_timeline(
     from services.theme_timeline import build_timeline
 
     trade_date = (date or "").replace("-", "") or None
-    return build_timeline(name, mode=mode, days=days, on_or_before=trade_date)
+    # 概念树的口径已统一为东财概念：intraday 映射到 concept_intraday，
+    # 避免把申万行业盘中台账混进概念时间线。
+    timeline_mode = "concept_intraday" if (mode or "").lower() == "intraday" else mode
+    return build_timeline(name, mode=timeline_mode, days=days, on_or_before=trade_date)
 
 
 @router.get("/tree/snapshots", summary="列出当日题材树快照")

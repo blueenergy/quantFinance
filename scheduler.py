@@ -312,8 +312,10 @@ def generate_sector_concept_analysis_task(job_id: str):
 def hot_topic_tree_intraday_task(job_id: str = None):
     """热点题材树 —— 盘中快照（每 15 分钟，仅交易时段）。
 
-    只读 quant_data，无外部调用；快照落 finance.hot_topic_tree，
-    与收盘定稿（eod）并存以便比对。
+    同时落两份**互相隔离**的口径：
+    - ``concept_intraday``：东财行业 → 东财概念（严格归因校验）；
+    - ``intraday``：申万一级 → 申万二级（真实成分归属，独立行业图）。
+    只读 quant_data 本地集合，无外部调用。
     """
     try:
         from db import get_data_db
@@ -330,22 +332,33 @@ def hot_topic_tree_intraday_task(job_id: str = None):
         if not is_sse_open_day(get_data_db()["trade_calendar"], trade_date):
             return
 
-        from services.hot_topic_tree import build_intraday_tree, save_tree
+        from services.hot_topic_tree import (
+            build_concept_intraday_tree,
+            build_sw_tree,
+            save_tree,
+        )
 
-        tree = build_intraday_tree(trade_date)
-        if tree:
-            save_tree(tree)
+        concept_tree = build_concept_intraday_tree(trade_date)
+        if concept_tree:
+            save_tree(concept_tree)
         else:
-            log.info("[HotTopicTree] 盘中快照跳过：%s 暂无涨停天梯数据", trade_date)
+            log.info("[HotTopicTree] 概念盘中快照跳过：%s 暂无概念快照", trade_date)
+
+        sw_tree = build_sw_tree(trade_date, eod=False)
+        if sw_tree:
+            save_tree(sw_tree)
+        else:
+            log.info("[HotTopicTree] 行业盘中快照跳过：%s 暂无涨停/申万归属", trade_date)
     except Exception as e:
         log.error("[HotTopicTree] 盘中快照失败: %s", e, exc_info=True)
 
 
 def hot_topic_tree_eod_task(job_id: str = None):
-    """热点题材树 —— 收盘定稿（Tushare 东财概念口径）。
+    """热点题材树 —— 收盘定稿（东财概念 + 申万行业两张独立图）。
 
     Tushare 的概念板块/资金流在收盘后约 15:30 才发布，16:20 跑一次；
-    数据未到时登记一个 15 分钟后的单次重试，不阻塞调度线程。
+    概念数据未到时登记一个 15 分钟后的单次重试，不阻塞调度线程。
+    申万行业图只读本地数据，先落库，不随概念重试重复等待。
     """
     try:
         from db import get_data_db
@@ -356,7 +369,11 @@ def hot_topic_tree_eod_task(job_id: str = None):
         if not is_sse_open_day(get_data_db()["trade_calendar"], trade_date):
             return
 
-        from services.hot_topic_tree import build_eod_tree, save_tree
+        from services.hot_topic_tree import build_eod_tree, build_sw_tree, save_tree
+
+        sw_tree = build_sw_tree(trade_date, eod=True)
+        if sw_tree:
+            save_tree(sw_tree)
 
         tree = build_eod_tree(trade_date)
         if tree:

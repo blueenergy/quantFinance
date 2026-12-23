@@ -282,6 +282,10 @@ def get_data_db():
         "limit_up_ladder": data_db["limit_up_ladder"],
         "limit_down_ladder": data_db["limit_down_ladder"],
         "sector_flow": data_db["sector_flow"],
+        # Eastmoney concept intraday snapshots + limit-up stock concept map
+        # (written by quant-data-engine run_concept_intraday_sync)
+        "concept_board_intraday": data_db["concept_board_intraday"],
+        "concept_stock_map": data_db["concept_stock_map"],
         "theme_lag_candidates": data_db["theme_lag_candidates"],
         "theme_lag_candidate_validation": data_db["theme_lag_candidate_validation"],
         "daily_gold_snapshots": data_db["daily_gold_snapshots"],

@@ -1,18 +1,27 @@
 """
-热点题材树：把当日市场结构组织成「父层(申万一级) → 叶子(题材) → 催化事件」的树。
+热点题材树：把当日市场结构组织成「父层(东财行业) → 叶子(东财概念) → 催化事件」的树。
 
-两种口径，同一套输出契约（``branches[]``），前端只认契约不认口径：
+两套**互相隔离**的口径，同一套输出契约（``branches[]``），前端只认契约不认口径：
 
-============  ==========================  ==========================  ================
-口径          父层                        叶子                        数据源
-============  ==========================  ==========================  ================
-``intraday``  申万一级（由涨停聚类反查）   申万二级/三级（涨停聚类）    本地 Mongo，实时算
-``eod``       申万一级（概念成分股众数）   东财概念板块                 Tushare，收盘预生成
-============  ==========================  ==========================  ================
+==================  ==============================  ==========================  ======================
+口径                父层                            叶子                        数据源
+==================  ==============================  ==========================  ======================
+``eod``             东财行业板块（命中股众数）      东财概念板块                Tushare，收盘预生成
+``concept_intraday``东财行业板块（命中股众数）      东财概念板块                本地 Mongo 概念快照，实时算
+``intraday``        申万一级                        申万二级（真成分归属）      本地 Mongo，行业口径
+``sw_eod``          申万一级                        申万二级（真成分归属）      本地 Mongo，收盘定稿
+==================  ==============================  ==========================  ======================
+
+- 东财概念与申万行业**不混用**：概念树只读 ``concept_board_intraday`` /
+  ``concept_stock_map`` / 东财概念 EOD；行业树只读 ``sw_index_member``。
+- 盘中概念命中一律**严格校验**：涨停股没有归因、或归因文本未命中概念名时，
+  不展示该命中（宁缺勿错）。EOD 保留旧的「无归因股票兜底」口径。
+- 归因更新时间读 ``finance.analysis_tasks.completed_at`` / ``params.bucket``，
+  不读 ``limit_up_analysis.created_at``（它会被收盘 final pass 覆盖）。
 
 设计约束：
 - **API 路径永不调用 Tushare**。EOD 树由定时任务预生成落库，接口只读；
-  EOD 缺失时降级到 intraday 并在响应里标明降级原因。
+  EOD 缺失时降级到 concept_intraday 并在响应里标明降级原因。
 - 热度分是**描述性**的（今天哪块在动），不是预测信号；权重未经回测，见
   ``docs`` 注释。
 - 催化事件按**全局去重**：一条事件只挂给热度最高的那个叶子，避免「黄仁勋听证会」
@@ -619,6 +628,431 @@ def build_intraday_tree(trade_date: str) -> Optional[Dict[str, Any]]:
     return _assemble(nodes, load_events(trade_date), stats, meta)
 
 
+# ── 东财概念口径（盘中 + 收盘共用）────────────────────────────────
+
+def _load_analysis_freshness(trade_date: str) -> Dict[str, Any]:
+    """最近的涨停归因任务完成时间 / bucket。
+
+    ``limit_up_analysis.created_at`` 会被每日 final pass 重写，不能当实时性指标；
+    任务队列的 ``completed_at`` 才是真实的归因更新时间。
+    """
+    try:
+        from db import get_db_collections
+
+        coll = get_db_collections()["analysis_tasks"]
+        doc = coll.find_one(
+            {
+                "type": "limit_up_sector_batch",
+                "params.date": trade_date,
+                "status": "completed",
+            },
+            {"_id": 0, "completed_at": 1, "params.bucket": 1},
+            sort=[("completed_at", -1)],
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[HotTopicTree] 读取 analysis_tasks 失败: %s", exc)
+        return {}
+    if not doc:
+        return {}
+    return {
+        "analysis_updated_at": _iso_time(doc.get("completed_at")),
+        "analysis_bucket": (doc.get("params") or {}).get("bucket"),
+    }
+
+
+def _industry_names(industry_boards: Iterable[Dict[str, Any]]) -> List[str]:
+    names = [str(b.get("name") or "").strip() for b in industry_boards]
+    return sorted({name for name in names if name}, key=len, reverse=True)
+
+
+def _resolve_industry_name(raw: str, names: List[str]) -> str:
+    """东财涨停池 ``hybk`` 常被截断到 4 字（汽车零部），按前缀还原全名。"""
+    raw = (raw or "").strip()
+    if not raw:
+        return ""
+    if raw in names:
+        return raw
+    for name in names:
+        if name.startswith(raw):
+            return name
+    return raw
+
+
+def _stock_industry(doc: Dict[str, Any]) -> str:
+    return str(
+        doc.get("industry")
+        or doc.get("primary_sector")
+        or doc.get("limit_reason")
+        or ""
+    ).strip()
+
+
+def build_concept_intraday_tree(trade_date: str) -> Optional[Dict[str, Any]]:
+    """盘中概念口径：东财概念板块快照 + 涨停股 → 概念映射 + 严格归因校验。
+
+    数据由 ``quant_data_engine.tasks.run_concept_intraday_sync`` 写入本地，本函数
+    不调用任何外部接口。没有概念快照时返回 ``None``（概念盘中口径自新快照起可用）。
+    """
+    from db import get_data_db
+
+    data = get_data_db()
+    snap = data["concept_board_intraday"].find_one(
+        {"date": trade_date}, sort=[("snapshot_at", -1)]
+    )
+    boards = (snap or {}).get("boards") or []
+    if not snap or not boards:
+        return None
+
+    industry_names = _industry_names((snap or {}).get("industry_boards") or [])
+
+    limit_docs = list(data["daily_limit_up"].find({"date": trade_date}))
+    limit_up: Dict[str, Dict[str, Any]] = {}
+    for doc in limit_docs:
+        status = doc.get("status") or doc.get("limit_up_status") or ""
+        if status == "broken":
+            continue
+        symbol = str(doc.get("symbol") or "")
+        if not symbol:
+            continue
+        limit_up[symbol] = {
+            "name": doc.get("name") or "",
+            "industry": _stock_industry(doc),
+            "fd_amount": _num(doc.get("seal_amount")) / 1e8,
+            "open_times": _int(doc.get("open_count")),
+            "limit_times": max(_int(doc.get("streak")), 1),
+            "first_time": str(doc.get("limit_up_time") or ""),
+        }
+    if not limit_up:
+        return None
+
+    stock_concepts: Dict[str, List[Dict[str, str]]] = {}
+    for doc in data["concept_stock_map"].find({"date": trade_date}):
+        symbol = str(doc.get("symbol") or "")
+        if symbol:
+            stock_concepts[symbol] = list(doc.get("concepts") or [])
+
+    drivers = _load_limit_up_drivers(trade_date)
+    driver_enabled = bool(drivers)
+    pending = sorted(s for s in limit_up if s not in drivers)
+    by_symbol_concepts: Dict[str, Dict[str, Dict[str, str]]] = {}
+    for symbol, items in stock_concepts.items():
+        by_symbol_concepts[symbol] = {
+            str(item.get("code") or ""): item for item in items if item.get("code")
+        }
+
+    concepts: List[Dict[str, Any]] = []
+    for board in boards:
+        code = str(board.get("code") or "")
+        name = str(board.get("name") or "")
+        if not code or not name:
+            continue
+        if any(p in name for p in TECH_CONCEPT_PAT):
+            continue
+        hits = [
+            symbol for symbol in limit_up
+            if code in by_symbol_concepts.get(symbol, {})
+        ]
+        if not hits:
+            continue
+        up_num = _int(board.get("up_num"))
+        down_num = _int(board.get("down_num"))
+        breadth = up_num - down_num
+        pct = _num(board.get("pct_change"))
+        net = _num(board.get("net_amount"))
+        concepts.append({
+            "code": code,
+            "name": name,
+            "pct_change": pct,
+            "net_amount": net,
+            "limit_up_count": 0,
+            "up_num": up_num,
+            "down_num": down_num,
+            "breadth": breadth,
+            "max_streak": 0,
+            "leader": None,
+            "l1": "",
+            "heat_pre": pct + breadth * 0.06 + (net if net > 0 else net * 0.3),
+            "all_hit_symbols": hits,
+        })
+
+    if not concepts:
+        return None
+
+    candidates = _select_eod_candidates(concepts, drivers)
+    for concept in candidates:
+        terms = _concept_terms(concept.get("name") or "")
+        validated_hits = [
+            symbol for symbol in concept.get("all_hit_symbols") or []
+            if symbol in drivers
+            and _driver_matches_terms(
+                str((drivers.get(symbol) or {}).get("text") or ""), terms
+            )
+        ]
+        concept["hit_symbols"] = validated_hits
+        concept["limit_up_count"] = len(validated_hits)
+        concept["max_streak"] = max(
+            [limit_up[s]["limit_times"] for s in validated_hits] or [0]
+        )
+        industries = Counter(
+            _resolve_industry_name(limit_up[s]["industry"], industry_names)
+            for s in validated_hits
+            if limit_up[s]["industry"]
+        )
+        concept["l1"] = industries.most_common(1)[0][0] if industries else ""
+        if validated_hits:
+            lead = sorted(
+                validated_hits,
+                key=lambda s: (-limit_up[s]["limit_times"], -limit_up[s]["fd_amount"]),
+            )[0]
+            concept["leader"] = {
+                "name": limit_up[lead]["name"],
+                "symbol": lead,
+                "streak": limit_up[lead]["limit_times"],
+                "seal_amount": round(limit_up[lead]["fd_amount"], 2),
+                "limit_up_time": limit_up[lead]["first_time"],
+                "driver_tag": str((drivers.get(lead) or {}).get("tag") or ""),
+            }
+
+    picked_codes: List[Dict[str, Any]] = []
+    picked_sets: List[set] = []
+    for concept in candidates:
+        if concept["limit_up_count"] <= 0:
+            continue
+        hits = set(concept["hit_symbols"])
+        if not hits:
+            continue
+        if any(
+            len(hits & picked) / len(hits) > LEAF_CONTAINMENT_THRESHOLD
+            for picked in picked_sets
+        ):
+            continue
+        picked_codes.append(concept)
+        picked_sets.append(hits)
+
+    nodes: List[Dict[str, Any]] = []
+    for concept in picked_codes:
+        leader = concept["leader"]
+        heat = (
+            concept["limit_up_count"] * HEAT_LIMIT_UP
+            + concept["pct_change"] * HEAT_PCT
+            + max(concept["net_amount"], 0) * HEAT_NET
+            + concept["max_streak"] * HEAT_STREAK
+            + concept["breadth"] * HEAT_BREADTH
+        )
+        hit_details = []
+        for symbol in sorted(
+            concept["hit_symbols"],
+            key=lambda s: (-limit_up[s]["limit_times"], -limit_up[s]["fd_amount"]),
+        ):
+            driver = drivers.get(symbol) or {}
+            hit_details.append({
+                "symbol": symbol,
+                "name": limit_up[symbol]["name"],
+                "streak": limit_up[symbol]["limit_times"],
+                "driver_tag": str(driver.get("tag") or ""),
+                "verified": True,
+            })
+        nodes.append({
+            "name": concept["name"],
+            "l1": concept["l1"] or "未分类",
+            "heat": heat,
+            "limit_up_count": concept["limit_up_count"],
+            "max_streak": concept["max_streak"],
+            "broken_count": 0,
+            "pct_change": concept["pct_change"],
+            "net_amount": concept["net_amount"],
+            "leader": leader,
+            "hit_symbols": concept["hit_symbols"],
+            "hit_details": hit_details,
+            "facts": [
+                f"{concept['limit_up_count']}家涨停·最高{max(concept['max_streak'], 1)}板",
+                (f"领涨 {leader['name']}（{leader['streak']}板 封单{leader['seal_amount']:.2f}亿）" if leader else ""),
+                (f"涨停归因：{leader['driver_tag']}" if leader and leader.get("driver_tag") else ""),
+                f"板块{concept['pct_change']:+.1f}%·净流入{concept['net_amount']:+.0f}亿",
+            ],
+        })
+    nodes.sort(key=lambda n: -n["heat"])
+
+    ladder = data["limit_up_ladder"].find_one({"date": trade_date}) or {}
+    indicators = ladder.get("indicators") or {}
+    stats = {
+        "total_limit_up": len(limit_up),
+        "max_streak": max([v["limit_times"] for v in limit_up.values()] or [0]),
+        "sentiment_score": _int(indicators.get("sentiment_score")),
+    }
+    freshness = _load_analysis_freshness(trade_date)
+    meta = {
+        "mode": "concept_intraday",
+        "trade_date": trade_date,
+        "data_source": (
+            "quant_data.concept_board_intraday / concept_stock_map / daily_limit_up"
+            " + quant_analyzer.limit_up_analysis"
+        ),
+        "data_updated_at": _iso_time(snap.get("snapshot_at")),
+        "computed_at": datetime.now().isoformat(),
+        "driver_validation": {
+            "enabled": driver_enabled,
+            "strict": True,
+            "drivers": len(drivers),
+            "limit_up": len(limit_up),
+            "pending_symbols": pending,
+            **freshness,
+        },
+        "note": "盘中概念口径：东财概念板块，未校验命中不展示",
+    }
+    return _assemble(nodes, load_events(trade_date), stats, meta)
+
+
+# ── 申万行业口径（独立图）────────────────────────────────────────
+
+_SW_MEMBERSHIP_CACHE: Dict[str, Any] = {"at": 0.0, "map": {}}
+
+
+def _sw_membership() -> Dict[str, Dict[str, str]]:
+    """股票代码 -> {l1, l2}，来自 ``sw_index_member`` 的真实成分归属。"""
+    now = time.time()
+    if now - _SW_MEMBERSHIP_CACHE["at"] < _SW_CACHE_TTL and _SW_MEMBERSHIP_CACHE["map"]:
+        return _SW_MEMBERSHIP_CACHE["map"]
+
+    from db import get_data_db
+
+    out: Dict[str, Dict[str, str]] = {}
+    projection = {
+        "_id": 0, "con_code": 1, "ts_code": 1,
+        "l1_name": 1, "l2_name": 1, "in_date": 1, "out_date": 1,
+    }
+    try:
+        cursor = get_data_db()["sw_index_member"].find(
+            {"out_date": None},
+            projection,
+        )
+        for doc in cursor:
+            if doc.get("out_date"):
+                continue
+            symbol = doc.get("con_code") or doc.get("ts_code") or ""
+            if symbol:
+                out[symbol] = {
+                    "l1": doc.get("l1_name") or "",
+                    "l2": doc.get("l2_name") or "",
+                }
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[HotTopicTree] 读取 sw_index_member 失败: %s", exc)
+        return {}
+    _SW_MEMBERSHIP_CACHE["at"] = now
+    _SW_MEMBERSHIP_CACHE["map"] = out
+    return out
+
+
+def build_sw_tree(trade_date: str, *, eod: bool = False) -> Optional[Dict[str, Any]]:
+    """申万行业口径：父层申万一级 → 叶子申万二级（真成分归属）。
+
+    ``eod=False`` 存 ``intraday``（与历史行业快照同一模式），``eod=True`` 存
+    ``sw_eod``。只读本地集合。
+    """
+    from db import get_data_db
+
+    data = get_data_db()
+    limit_docs = list(data["daily_limit_up"].find({"date": trade_date}))
+    if not limit_docs:
+        return None
+
+    membership = _sw_membership()
+    by_leaf: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    leaf_l1: Dict[str, Counter] = defaultdict(Counter)
+    broken_by_leaf: Counter = Counter()
+    total_limit_up = 0
+    for doc in limit_docs:
+        symbol = str(doc.get("symbol") or "")
+        if not symbol:
+            continue
+        sw = membership.get(symbol) or {}
+        leaf = sw.get("l2") or ""
+        if not leaf:
+            raw = _stock_industry(doc)
+            leaf = raw or "未分类"
+        l1 = sw.get("l1") or ""
+        if l1:
+            leaf_l1[leaf][l1] += 1
+        status = doc.get("status") or doc.get("limit_up_status") or ""
+        if status == "broken":
+            broken_by_leaf[leaf] += 1
+            continue
+        total_limit_up += 1
+        by_leaf[leaf].append(doc)
+    if not by_leaf:
+        return None
+
+    nodes: List[Dict[str, Any]] = []
+    for leaf, stocks in by_leaf.items():
+        count = len(stocks)
+        max_streak = max([_int(s.get("streak")) for s in stocks] or [0])
+        lead = sorted(
+            stocks, key=lambda s: (-_int(s.get("streak")), -_num(s.get("seal_amount")))
+        )[0]
+        broken = broken_by_leaf.get(leaf, 0)
+        heat = count * HEAT_LIMIT_UP + max_streak * HEAT_STREAK - broken * 0.5
+        leader = {
+            "name": lead.get("name") or "",
+            "symbol": lead.get("symbol") or "",
+            "streak": _int(lead.get("streak")),
+            "seal_amount": round(_num(lead.get("seal_amount")) / 1e8, 2),
+            "limit_up_time": lead.get("limit_up_time") or "",
+        }
+        l1_counter = leaf_l1.get(leaf) or Counter()
+        nodes.append({
+            "name": leaf,
+            "l1": l1_counter.most_common(1)[0][0] if l1_counter else "未分类",
+            "heat": heat,
+            "limit_up_count": count,
+            "max_streak": max_streak,
+            "broken_count": broken,
+            "pct_change": None,
+            "net_amount": None,
+            "leader": leader,
+            "hit_symbols": [s.get("symbol") for s in stocks],
+            "hit_details": [
+                {
+                    "symbol": s.get("symbol"),
+                    "name": s.get("name") or "",
+                    "streak": _int(s.get("streak")),
+                    "driver_tag": "",
+                    "verified": False,
+                }
+                for s in sorted(
+                    stocks, key=lambda s: (-_int(s.get("streak")), -_num(s.get("seal_amount")))
+                )
+            ],
+            "facts": [
+                f"{count}家涨停·最高{max(max_streak, 1)}板",
+                f"领涨 {leader['name']}（{leader['streak']}板 封单{leader['seal_amount']:.2f}亿）",
+                (f"炸板{broken}家" if broken else ""),
+            ],
+        })
+    nodes.sort(key=lambda n: -n["heat"])
+
+    ladder = data["limit_up_ladder"].find_one({"date": trade_date}) or {}
+    indicators = ladder.get("indicators") or {}
+    meta = {
+        "mode": "sw_eod" if eod else "intraday",
+        "taxonomy": "shenwan",
+        "trade_date": trade_date,
+        "data_source": "quant_data.daily_limit_up / sw_index_member",
+        "data_updated_at": _iso_time(ladder.get("created_at")),
+        "computed_at": datetime.now().isoformat(),
+        "note": (
+            "收盘定稿口径，申万行业（真实成分归属）"
+            if eod
+            else "盘中口径，申万行业（真实成分归属），随涨停滚动变化"
+        ),
+    }
+    stats = {
+        "total_limit_up": total_limit_up,
+        "max_streak": max([_int(v.get("streak")) for v in limit_docs] or [0]),
+        "sentiment_score": _int(indicators.get("sentiment_score")),
+    }
+    return _assemble(nodes, load_events(trade_date), stats, meta)
+
+
 # ── 收盘口径（Tushare）─────────────────────────────────────────────
 
 class _RateLimiter:
@@ -701,7 +1135,7 @@ def _limit_up_from_local(trade_date: str) -> Dict[str, Dict[str, Any]]:
 
 
 def build_eod_tree(trade_date: str) -> Optional[Dict[str, Any]]:
-    """收盘口径：东财概念板块 + 资金流 + 涨停，按概念成分股归到申万一级。
+    """收盘口径：东财概念板块 + 资金流 + 涨停，按东财行业归父层。
 
     **只在定时任务里调用**（30+ 次 Tushare 请求，耗时几十秒）。
     """
@@ -720,15 +1154,9 @@ def build_eod_tree(trade_date: str) -> Optional[Dict[str, Any]]:
         limiter.wait()
         lu_df = pro.limit_list_d(trade_date=trade_date)
         limiter.wait()
-        member_df = pro.index_member_all()
-        limiter.wait()
     except Exception as exc:
         log.warning("[HotTopicTree] Tushare 拉取失败: %s", exc)
         return None
-
-    sw_of: Dict[str, str] = {}
-    for _, row in member_df.iterrows():
-        sw_of[row["ts_code"]] = row.get("l1_name") or ""
 
     # limit_list_d 同时返回 U(涨停)、D(跌停)、Z(炸板)；只保留涨停。
     if lu_df is not None and not lu_df.empty and "limit" in lu_df.columns:
@@ -843,9 +1271,12 @@ def build_eod_tree(trade_date: str) -> Optional[Dict[str, Any]]:
             if driver_enabled
             and _is_standalone_driver(str((drivers.get(s) or {}).get("text") or ""))
         ]
-        # 父层用校验后的命中股行业众数；没有校验命中时才退回概念成分众数。
-        l1_source = validated_hits if validated_hits else members
-        l1_counter = Counter(sw_of.get(s, "") for s in l1_source if sw_of.get(s))
+        # 父层统一为东财行业（涨停池 industry / 本地 daily_limit_up.industry），
+        # 不再混入申万一级；无校验命中时概念本来就会被丢弃，不做成分兜底。
+        l1_counter = Counter(
+            limit_up[s].get("industry") or "" for s in validated_hits
+            if limit_up[s].get("industry")
+        )
         concept["l1"] = l1_counter.most_common(1)[0][0] if l1_counter else ""
         concept["max_streak"] = max(
             [limit_up[s]["limit_times"] for s in validated_hits] or [0]
@@ -965,9 +1396,9 @@ def build_eod_tree(trade_date: str) -> Optional[Dict[str, Any]]:
             ),
         },
         "note": (
-            "收盘定稿口径，东方财富概念板块；涨停命中已按个股涨停归因校验"
+            "收盘定稿口径，东方财富概念板块（父层东财行业）；涨停命中已按个股涨停归因校验"
             if driver_enabled
-            else "收盘定稿口径，东方财富概念板块"
+            else "收盘定稿口径，东方财富概念板块（父层东财行业）"
         ),
     }
     return _assemble(nodes, load_events(trade_date), stats, meta)
@@ -1056,7 +1487,7 @@ def collection():
 
 
 def save_tree(tree: Dict[str, Any]) -> None:
-    """落库。intraday 按快照时刻存多份，eod 每天一份。"""
+    """落库。EOD 每天一份，其余（概念盘中 / 行业盘中）按快照时刻存多份。"""
     if not tree:
         return
     meta = tree.get("meta") or {}
@@ -1071,15 +1502,15 @@ def save_tree(tree: Dict[str, Any]) -> None:
         "stats": tree.get("stats") or {},
         "meta": meta,
     }
-    if mode == "eod":
+    if mode in ("eod", "sw_eod"):
         collection().replace_one(
-            {"mode": "eod", "trade_date": trade_date}, doc, upsert=True
+            {"mode": mode, "trade_date": trade_date}, doc, upsert=True
         )
     else:
         # 同一天同一分钟只留一份（重试/重复触发时覆盖）
         collection().replace_one(
             {
-                "mode": "intraday",
+                "mode": mode,
                 "trade_date": trade_date,
                 "snapshot_minute": now.strftime("%H%M"),
             },
@@ -1107,8 +1538,18 @@ def load_latest_available(mode: str, on_or_before: str) -> Optional[Dict[str, An
 
     用于选了非交易日 / 当天还没生成时的回退（与 ``ladder_daily`` 的 is_fallback 同思路）。
     """
+    return load_latest_available_any((mode,), on_or_before)
+
+
+def load_latest_available_any(
+    modes: Iterable[str], on_or_before: str
+) -> Optional[Dict[str, Any]]:
+    """跨多个 mode 取最近一份「日期 <= on_or_before」的快照。"""
+    mode_list = list(modes)
+    if not mode_list:
+        return None
     doc = collection().find_one(
-        {"mode": mode, "trade_date": {"$lte": on_or_before}},
+        {"mode": {"$in": mode_list}, "trade_date": {"$lte": on_or_before}},
         sort=[("trade_date", -1), ("generated_at", -1)],
     )
     if not doc:
@@ -1119,10 +1560,13 @@ def load_latest_available(mode: str, on_or_before: str) -> Optional[Dict[str, An
     return doc
 
 
-def list_snapshots(trade_date: str) -> List[Dict[str, Any]]:
+def list_snapshots(trade_date: str, modes: Optional[Iterable[str]] = None) -> List[Dict[str, Any]]:
     """列出当日已有的快照（盘中各时点 + 收盘定稿），用于前端切换与比对。"""
+    query: Dict[str, Any] = {"trade_date": trade_date}
+    if modes is not None:
+        query["mode"] = {"$in": list(modes)}
     rows = []
-    for doc in collection().find({"trade_date": trade_date}).sort("generated_at", 1):
+    for doc in collection().find(query).sort("generated_at", 1):
         rows.append({
             "mode": doc.get("mode"),
             "snapshot_minute": doc.get("snapshot_minute"),
@@ -1141,7 +1585,7 @@ def tree_freshness(tree: Dict[str, Any]) -> Dict[str, Any]:
     data_updated_at = _iso_time(meta.get("data_updated_at"))
     as_of = data_updated_at or generated_at or computed_at
     snapshot_minute = tree.get("snapshot_minute")
-    if not snapshot_minute and meta.get("mode") == "intraday" and computed_at:
+    if not snapshot_minute and meta.get("mode") in ("intraday", "concept_intraday") and computed_at:
         match = re.search(r"[T ](\d{2}):(\d{2})", str(computed_at))
         if match:
             snapshot_minute = f"{match.group(1)}{match.group(2)}"
@@ -1155,11 +1599,14 @@ def tree_freshness(tree: Dict[str, Any]) -> Dict[str, Any]:
 
 __all__ = [
     "build_intraday_tree",
+    "build_concept_intraday_tree",
+    "build_sw_tree",
     "build_eod_tree",
     "load_events",
     "save_tree",
     "load_tree",
     "load_latest_available",
+    "load_latest_available_any",
     "list_snapshots",
     "tree_freshness",
     "collection",

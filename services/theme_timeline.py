@@ -285,16 +285,22 @@ def _resolve_mode(
     *,
     collection=None,
 ) -> Tuple[str, List[Dict[str, Any]]]:
-    """auto 口径：优先 eod（非空），否则 intraday。"""
+    """auto 口径：优先 eod（非空），否则 concept_intraday。
+
+    ``intraday`` 仍保留读取旧的申万行业台账；概念接口在 router 侧把它映射成
+    ``concept_intraday``。
+    """
     mode = (mode or "auto").lower()
-    if mode not in ("auto", "eod", "intraday"):
-        raise ValueError("mode must be 'auto', 'eod' or 'intraday'")
-    if mode in ("eod", "intraday"):
+    if mode not in ("auto", "eod", "intraday", "concept_intraday"):
+        raise ValueError("mode must be 'auto', 'eod', 'intraday' or 'concept_intraday'")
+    if mode in ("eod", "intraday", "concept_intraday"):
         return mode, _load_daily_leaves(mode, on_or_before=on_or_before, collection=collection)
     eod_daily = _load_daily_leaves("eod", on_or_before=on_or_before, collection=collection)
     if eod_daily:
         return "eod", eod_daily
-    return "intraday", _load_daily_leaves("intraday", on_or_before=on_or_before, collection=collection)
+    return "concept_intraday", _load_daily_leaves(
+        "concept_intraday", on_or_before=on_or_before, collection=collection
+    )
 
 
 def build_timeline(
@@ -613,7 +619,7 @@ def sync_all(
         reg_col = reg_col if reg_col is not None else default_reg
     ensure_indexes(obs_col, reg_col)
     result: Dict[str, Any] = {}
-    for mode in ("eod", "intraday"):
+    for mode in ("eod", "intraday", "concept_intraday"):
         obs = sync_observations(
             mode,
             on_or_before=on_or_before,
@@ -638,7 +644,7 @@ def _cli(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--dates", type=int, default=5, help="每日增量同步的回看交易日数（默认 5）")
     parser.add_argument("--date", default=None, help="截止交易日 YYYYMMDD")
     parser.add_argument("--timeline", default=None, help="打印某个题材的时间线（只读）")
-    parser.add_argument("--mode", default="auto", choices=["auto", "eod", "intraday"])
+    parser.add_argument("--mode", default="auto", choices=["auto", "eod", "intraday", "concept_intraday"])
     parser.add_argument("--days", type=int, default=DEFAULT_TIMELINE_DAYS)
     args = parser.parse_args(argv)
 

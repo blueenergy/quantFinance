@@ -274,17 +274,17 @@ def test_build_timeline_respects_days_window_but_keeps_global_first_seen():
 
 
 @pytest.mark.unit
-def test_build_timeline_auto_falls_back_to_intraday_last_snapshot_per_day():
+def test_build_timeline_auto_falls_back_to_concept_intraday_last_snapshot_per_day():
     docs = [
         _tree_doc("20261201", [], mode="eod"),
-        _tree_doc("20261201", [_leaf("行业A", heat=1.0)], mode="intraday",
+        _tree_doc("20261201", [_leaf("概念A", heat=1.0)], mode="concept_intraday",
                   generated_at=datetime(2026, 12, 1, 2, 0)),
-        _tree_doc("20261201", [_leaf("行业A", heat=8.0, limit_up=6)], mode="intraday",
+        _tree_doc("20261201", [_leaf("概念A", heat=8.0, limit_up=6)], mode="concept_intraday",
                   generated_at=datetime(2026, 12, 1, 7, 0)),
     ]
-    res = tl.build_timeline("行业A", mode="auto", days=10, collection=_TreeCollection(docs))
+    res = tl.build_timeline("概念A", mode="auto", days=10, collection=_TreeCollection(docs))
     assert res["success"] is True
-    assert res["mode"] == "intraday"
+    assert res["mode"] == "concept_intraday"
     assert res["series"][0]["heat"] == 8.0  # 取当日最后一份快照
 
 
