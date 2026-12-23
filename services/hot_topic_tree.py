@@ -1154,9 +1154,17 @@ def build_eod_tree(trade_date: str) -> Optional[Dict[str, Any]]:
         limiter.wait()
         lu_df = pro.limit_list_d(trade_date=trade_date)
         limiter.wait()
+        # 东财行业板块名称表：涨停池 industry 常被截断到 4 字，用来还原父层全名。
+        ind_df = pro.dc_index(trade_date=trade_date, idx_type="行业板块")
+        limiter.wait()
     except Exception as exc:
         log.warning("[HotTopicTree] Tushare 拉取失败: %s", exc)
         return None
+    industry_names = (
+        _industry_names({"name": row.get("name") or ""} for _, row in ind_df.iterrows())
+        if ind_df is not None and not ind_df.empty
+        else []
+    )
 
     # limit_list_d 同时返回 U(涨停)、D(跌停)、Z(炸板)；只保留涨停。
     if lu_df is not None and not lu_df.empty and "limit" in lu_df.columns:
@@ -1274,7 +1282,8 @@ def build_eod_tree(trade_date: str) -> Optional[Dict[str, Any]]:
         # 父层统一为东财行业（涨停池 industry / 本地 daily_limit_up.industry），
         # 不再混入申万一级；无校验命中时概念本来就会被丢弃，不做成分兜底。
         l1_counter = Counter(
-            limit_up[s].get("industry") or "" for s in validated_hits
+            _resolve_industry_name(limit_up[s].get("industry") or "", industry_names)
+            for s in validated_hits
             if limit_up[s].get("industry")
         )
         concept["l1"] = l1_counter.most_common(1)[0][0] if l1_counter else ""
