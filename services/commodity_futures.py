@@ -211,6 +211,35 @@ def collect_commodity_moves(
     return moves
 
 
+def aggregate_commodity_moves(moves: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Collapse multi-day moves to one row per variety (latest anomalous day).
+
+    ``moves`` is sorted by trade_date desc, so the first row for a variety is
+    its latest move.  Adds ``move_days`` and ``max_abs_pct_chg``.
+    """
+    grouped: Dict[str, Dict[str, Any]] = {}
+    for move in moves or []:
+        code = str(move.get("ts_code") or "").strip()
+        if not code:
+            continue
+        pct = _to_float(move.get("pct_chg"))
+        abs_pct = abs(pct) if pct is not None else 0.0
+        if code not in grouped:
+            entry = dict(move)
+            entry["move_days"] = 1
+            entry["max_abs_pct_chg"] = round(abs_pct, 2)
+            grouped[code] = entry
+        else:
+            entry = grouped[code]
+            entry["move_days"] = int(entry.get("move_days") or 1) + 1
+            entry["max_abs_pct_chg"] = round(
+                max(float(entry.get("max_abs_pct_chg") or 0.0), abs_pct), 2
+            )
+    out = list(grouped.values())
+    out.sort(key=lambda m: (m.get("trade_date"), abs(m.get("pct_chg") or 0)), reverse=True)
+    return out
+
+
 def recent_commodity_moves(
     fut_daily: Any,
     *,
@@ -225,7 +254,8 @@ def recent_commodity_moves(
         lookback_days=lookback_days,
         move_threshold_pct=move_threshold_pct,
     )
+    deduped = aggregate_commodity_moves(moves)
     return [
         {**m, "pct_chg": round(m["pct_chg"], 2)}
-        for m in moves[: max(0, int(top_n))]
+        for m in deduped[: max(0, int(top_n))]
     ]
