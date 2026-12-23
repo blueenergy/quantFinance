@@ -327,3 +327,47 @@ def test_futures_varieties_endpoint(authed_client):
     assert "LI.GFE" in codes
     assert "SI.GFE" in codes
     assert "PS.GFE" in codes
+
+
+@pytest.mark.unit
+def test_futures_commodity_moves_endpoint(monkeypatch, authed_client):
+    from routers import futures as futures_router
+
+    class _CommodityFutColl:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def find(self, flt, proj):
+            code = flt.get("ts_code")
+            return _EmptyMongoCursor(
+                [row for row in self.rows if row.get("ts_code") == code]
+            )
+
+    rows = [
+        {"ts_code": "LI.GFE", "trade_date": "20261215", "close": 76440.0, "pre_close": 75540.0},
+        {"ts_code": "LI.GFE", "trade_date": "20261216", "close": 80560.0, "pre_close": 76440.0},
+        {"ts_code": "LI.GFE", "trade_date": "20261217", "close": 81640.0, "pre_close": 80560.0},
+        {"ts_code": "AU.SHF", "trade_date": "20261217", "close": 800.0, "pre_close": 801.0},
+        {"ts_code": "IM.CFX", "trade_date": "20261217", "close": 7000.0, "pre_close": 6500.0},
+    ]
+    monkeypatch.setattr(futures_router, "_fut_daily", _CommodityFutColl(rows))
+
+    resp = authed_client.get(
+        "/api/futures/commodity-moves",
+        params={"as_of": "20261217", "lookback_days": 5, "move_threshold_pct": 3},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["success"] is True
+    assert body["count"] == 1
+    move = body["data"]["moves"][0]
+    assert move["ts_code"] == "LI.GFE"
+    assert move["name"] == "氢氧化锂"
+    assert move["trade_date"] == "20261216"
+    assert move["pct_chg"] == pytest.approx(5.39)
+    assert move["related_sectors"] == ["锂电材料", "电池"]
+    assert move["chain_link"] == {
+        "chain": "lithium_battery",
+        "node_id": "mat_lithium_hydroxide",
+        "node_name": "氢氧化锂",
+    }
