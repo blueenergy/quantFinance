@@ -541,3 +541,93 @@ def test_build_eod_tree_validates_hits_with_limit_up_drivers(monkeypatch):
 def test_standalone_driver_pattern():
     assert htt._is_standalone_driver("放量异动涨停 更偏个股资金推动")
     assert not htt._is_standalone_driver("华为算力异动+资金回封")
+
+
+# ── 盘中树时间点 ──────────────────────────────────────────────────
+
+class _IntradayLadderCollection:
+    def __init__(self, doc):
+        self.doc = doc
+
+    def find_one(self, query):
+        return self.doc
+
+
+class _IntradayLimitCollection:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def find(self, query):
+        return self.rows
+
+
+@pytest.mark.unit
+def test_build_intraday_tree_exposes_data_updated_and_computed_at(monkeypatch):
+    import db as db_module
+
+    ladder = {
+        "date": "20261223",
+        "created_at": datetime(2026, 12, 23, 14, 30, 5),
+        "indicators": {"total_limit_up": 1, "max_streak": 1, "sentiment_score": 60},
+        "sector_ranking": [{"sector": "半导体", "count": 1}],
+    }
+    rows = [{
+        "date": "20261223", "symbol": "000001.SZ", "name": "某股",
+        "status": "limit_up", "limit_reason": "半导体", "primary_sector": "半导体",
+        "streak": 1, "seal_amount": 100000000, "limit_up_time": "093000",
+    }]
+    monkeypatch.setattr(
+        db_module,
+        "get_data_db",
+        lambda: {
+            "limit_up_ladder": _IntradayLadderCollection(ladder),
+            "daily_limit_up": _IntradayLimitCollection(rows),
+        },
+    )
+    monkeypatch.setattr(htt, "_sw_sector_to_l1", lambda: {"半导体": "电子"})
+    monkeypatch.setattr(htt, "load_events", lambda td: [])
+
+    tree = htt.build_intraday_tree("20261223")
+    meta = tree["meta"]
+    assert meta["data_updated_at"] == "2026-12-23T14:30:05"
+    assert meta["computed_at"]
+    freshness = htt.tree_freshness(tree)
+    assert freshness["as_of"] == "2026-12-23T14:30:05"
+    assert freshness["data_updated_at"] == "2026-12-23T14:30:05"
+    assert freshness["computed_at"] == meta["computed_at"]
+    assert freshness["snapshot_minute"] == meta["computed_at"][11:13] + meta["computed_at"][14:16]
+
+
+@pytest.mark.unit
+def test_tree_freshness_handles_snapshot_and_eod():
+    snapshot = {
+        "mode": "intraday",
+        "generated_at": "2026-12-23T10:15:00.123456",
+        "snapshot_minute": "1015",
+        "meta": {"mode": "intraday"},
+    }
+    f = htt.tree_freshness(snapshot)
+    assert f["as_of"] == "2026-12-23T10:15:00.123456"
+    assert f["computed_at"] == "2026-12-23T10:15:00.123456"
+    assert f["snapshot_minute"] == "1015"
+
+    eod = {
+        "mode": "eod",
+        "generated_at": "2026-12-23T16:20:00",
+        "meta": {"mode": "eod"},
+    }
+    fe = htt.tree_freshness(eod)
+    assert fe["as_of"] == "2026-12-23T16:20:00"
+    assert fe["snapshot_minute"] is None
+
+    live = {
+        "meta": {
+            "mode": "intraday",
+            "data_updated_at": "2026-12-23T14:30:05",
+            "computed_at": "2026-12-23T14:31:10",
+        }
+    }
+    fl = htt.tree_freshness(live)
+    assert fl["as_of"] == "2026-12-23T14:30:05"
+    assert fl["computed_at"] == "2026-12-23T14:31:10"
+    assert fl["snapshot_minute"] == "1431"

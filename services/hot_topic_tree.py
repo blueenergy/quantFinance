@@ -61,6 +61,14 @@ def _int(value: Any, default: int = 0) -> int:
     return int(_num(value, default))
 
 
+def _iso_time(value: Any) -> Optional[str]:
+    """datetime / 字符串 -> ISO 字符串；空值 -> None。"""
+    if isinstance(value, datetime):
+        return value.isoformat()
+    text = str(value or "").strip()
+    return text or None
+
+
 # ── 技术性/统计性概念过滤（东财概念里混着大量这类）──────────────────
 # 「昨日连板」「历史新高」「破增发价股」「融资融券」「HS300_」这类不是题材，
 # 留着会把热度榜前排全占掉。
@@ -599,11 +607,14 @@ def build_intraday_tree(trade_date: str) -> Optional[Dict[str, Any]]:
         "promotion_rate_1to2": indicators.get("promotion_rate_1to2"),
         "high_tier_count": _int(indicators.get("high_tier_count")),
     }
+    ladder_updated_at = _iso_time(ladder.get("created_at"))
     meta = {
         "mode": "intraday",
         "trade_date": trade_date,
         "data_source": "quant_data.limit_up_ladder / daily_limit_up / sw_index_member",
         "note": "盘中口径，申万行业聚类，随行情滚动变化",
+        "data_updated_at": ladder_updated_at,
+        "computed_at": datetime.now().isoformat(),
     }
     return _assemble(nodes, load_events(trade_date), stats, meta)
 
@@ -1122,6 +1133,26 @@ def list_snapshots(trade_date: str) -> List[Dict[str, Any]]:
     return rows
 
 
+def tree_freshness(tree: Dict[str, Any]) -> Dict[str, Any]:
+    """响应时间字段：数据截止时间、本次计算/存储时间、快照分钟。"""
+    meta = tree.get("meta") or {}
+    generated_at = _iso_time(tree.get("generated_at"))
+    computed_at = _iso_time(meta.get("computed_at")) or generated_at
+    data_updated_at = _iso_time(meta.get("data_updated_at"))
+    as_of = data_updated_at or generated_at or computed_at
+    snapshot_minute = tree.get("snapshot_minute")
+    if not snapshot_minute and meta.get("mode") == "intraday" and computed_at:
+        match = re.search(r"[T ](\d{2}):(\d{2})", str(computed_at))
+        if match:
+            snapshot_minute = f"{match.group(1)}{match.group(2)}"
+    return {
+        "as_of": as_of,
+        "computed_at": computed_at,
+        "data_updated_at": data_updated_at,
+        "snapshot_minute": snapshot_minute,
+    }
+
+
 __all__ = [
     "build_intraday_tree",
     "build_eod_tree",
@@ -1130,5 +1161,6 @@ __all__ = [
     "load_tree",
     "load_latest_available",
     "list_snapshots",
+    "tree_freshness",
     "collection",
 ]

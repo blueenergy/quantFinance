@@ -209,6 +209,7 @@ async def get_hot_topic_tree(
         list_snapshots,
         load_latest_available,
         load_tree,
+        tree_freshness,
     )
 
     mode = (mode or "auto").lower()
@@ -276,6 +277,7 @@ async def get_hot_topic_tree(
         meta = tree.get("meta") or meta
     except Exception:
         pass
+    freshness = tree_freshness(tree)
     return {
         "success": True,
         "mode": meta.get("mode"),
@@ -284,6 +286,10 @@ async def get_hot_topic_tree(
         "stats": tree.get("stats") or {},
         "meta": meta,
         "generated_at": tree.get("generated_at"),
+        "as_of": freshness["as_of"],
+        "computed_at": freshness["computed_at"],
+        "data_updated_at": freshness["data_updated_at"],
+        "snapshot_minute": freshness["snapshot_minute"],
         "fallback_reason": fallback_reason,
         "snapshots": list_snapshots(trade_date),
     }
