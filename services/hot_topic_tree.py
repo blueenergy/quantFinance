@@ -36,6 +36,7 @@ log = logging.getLogger("quantFinance.hot_topic_tree")
 MAX_BRANCHES = 7            # 最多几个申万一级分支
 MAX_LEAVES_PER_BRANCH = 2   # 每个分支最多几个叶子
 MAX_EOD_CANDIDATES = 36     # EOD 口径要拉成分股的概念数上限（每个概念一次 Tushare 调用）
+MAX_DRIVER_CANDIDATES = 20  # 归因文本命中概念名的额外候选上限（补 heat_pre 初筛的召回）
 LEAF_CONTAINMENT_THRESHOLD = 0.5   # 叶子去重：被已选概念覆盖超过这个比例就跳过
 
 # ── 热度权重（描述性，非预测；未回测，改动前先想清楚）──────────────
@@ -91,6 +92,206 @@ TECH_CONCEPT_PAT = (
     "定增", "增发", "市盈率", "近期强", "近期弱", "强势股", "弱势股", "微利", "绩优",
     "送转", "员工持股", "连板", "涨停", "炸板", "触板", "两融",
 )
+
+# ── 涨停归因校验（2026-12-23）─────────────────────────────────────
+# 东财概念成分非常宽泛（一只股票可以同时属于 40+ 个概念），单看「成分股 ∩ 涨停」
+# 会把「彩票概念」「净水概念」「体外诊断概念」这类当日并未被资金炒作的标签挂到
+# 涨停股上。这里用 quant_analyzer.limit_up_analysis 的 per-stock 涨停归因文本
+# 做校验：只有归因文本命中概念关键词的涨停股，才算该概念的命中。
+
+CONCEPT_SUFFIX_RE = re.compile(r"(概念|板块|指数|Ⅱ|Ⅲ|II|III)$")
+
+# 概念名 -> 归因文本里可能出现的同义说法。只列容易与概念名不一致的；
+# 其余概念用去掉「概念/板块/指数/Ⅱ」后的基础词做匹配。
+THEME_DRIVER_ALIAS: Dict[str, List[str]] = {
+    "水产概念": ["水产", "渔业", "海洋渔业", "海洋经济"],
+    "华为概念": ["华为算力", "华为", "昇腾", "鲲鹏", "鸿蒙"],
+    "华为昇腾": ["华为昇腾", "昇腾"],
+    "算力概念": ["算力", "智算", "AIDC"],
+    "算力租赁": ["算力租赁"],
+    "体外诊断概念": ["体外诊断", "IVD", "诊断试剂"],
+    "数字货币": ["数字货币", "数字人民币", "稳定币"],
+    "机器人概念": ["机器人", "人形机器人"],
+    "半导体概念": ["半导体", "芯片"],
+    "芯片概念": ["芯片", "半导体"],
+    "新能源车": ["新能源车", "新能源汽车"],
+    "人工智能": ["人工智能", "大模型", "AI对话"],
+    "CPO概念": ["CPO"],
+    "光通信模块": ["光通信", "光模块"],
+    "商业航天": ["商业航天", "卫星互联网"],
+}
+
+# 个股归因里出现这些词、且没有命中任何概念时，视为独立行情，不作为题材命中。
+DRIVER_STANDALONE_PAT = re.compile(
+    r"孤立|独立行情|独立封板|个股资金推动|个股行为|纯资金|资金推动|"
+    r"无明确.*催化|未发现.*催化|未见.*催化|缺乏.*催化|无相关资讯催化|"
+    r"妖股|放量异动"
+)
+
+
+def _concept_terms(name: str) -> List[str]:
+    """把东财概念名转成归因文本匹配词：原名 + 去后缀基础名 + 别名。"""
+    raw = (name or "").strip()
+    if not raw:
+        return []
+    terms: List[str] = []
+
+    def add(term: str) -> None:
+        term = (term or "").strip()
+        if len(term) >= 2 and term not in terms:
+            terms.append(term)
+
+    add(raw)
+    base = raw
+    while True:
+        stripped = CONCEPT_SUFFIX_RE.sub("", base).strip()
+        if stripped == base:
+            break
+        base = stripped
+    add(base)
+    for alias in THEME_DRIVER_ALIAS.get(raw, []) + THEME_DRIVER_ALIAS.get(base, []):
+        add(alias)
+    return terms
+
+
+def _matched_terms(text: str, terms: Iterable[str]) -> List[str]:
+    haystack = (text or "").lower()
+    if not haystack:
+        return []
+    return [term for term in terms if term and term.lower() in haystack]
+
+
+def _driver_matches_terms(text: str, terms: Iterable[str]) -> bool:
+    return bool(_matched_terms(text, terms))
+
+
+def _is_standalone_driver(text: str) -> bool:
+    return bool(DRIVER_STANDALONE_PAT.search(text or ""))
+
+
+def _load_limit_up_drivers(trade_date: str) -> Dict[str, Dict[str, Any]]:
+    """读取 ``quant_analyzer.limit_up_analysis`` 的个股涨停归因。
+
+    返回 ``{symbol: {tag, reason, core_reason, text, quality}}``；读不到时返回空 dict，
+    调用方据此退回旧的「只看东财成分」口径。
+    """
+    try:
+        from db import get_analyzer_db
+
+        docs = list(
+            get_analyzer_db()["limit_up_analysis"].find(
+                {"date": trade_date, "stock_status": "limit_up"},
+                {
+                    "_id": 0,
+                    "symbol": 1,
+                    "reasoning": 1,
+                    "result_quality": 1,
+                },
+            )
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[HotTopicTree] 读取 limit_up_analysis 失败: %s", exc)
+        return {}
+
+    out: Dict[str, Dict[str, Any]] = {}
+    for doc in docs:
+        symbol = str(doc.get("symbol") or "")
+        if not symbol:
+            continue
+        reasoning = doc.get("reasoning") or {}
+        tag = str(reasoning.get("tag") or "").strip()
+        reason = str(reasoning.get("reason") or "").strip()
+        core_reason = str(reasoning.get("core_reason") or "").strip()
+        if not tag or tag.upper() == "ERROR" or reason == "分析失败":
+            continue
+        text = " ".join(part for part in (tag, reason, core_reason) if part)
+        if not text:
+            continue
+        out[symbol] = {
+            "tag": tag,
+            "reason": reason,
+            "core_reason": core_reason,
+            "text": text,
+            "quality": reasoning.get("result_quality") or doc.get("result_quality"),
+        }
+    return out
+
+
+def _select_eod_candidates(
+    concepts: List[Dict[str, Any]],
+    drivers: Dict[str, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """热度初筛 + 涨停归因召回。"""
+    ordered = sorted(concepts, key=lambda c: -_num(c.get("heat_pre")))
+    selected = ordered[:MAX_EOD_CANDIDATES]
+    selected_codes = {c["code"] for c in selected}
+    if not drivers:
+        return selected
+
+    driver_texts = {
+        symbol: str(driver.get("text") or "")
+        for symbol, driver in drivers.items()
+        if driver.get("text")
+    }
+    driver_tags = {
+        symbol: str(driver.get("tag") or "")
+        for symbol, driver in drivers.items()
+    }
+
+    def score(concept: Dict[str, Any]) -> None:
+        terms = _concept_terms(concept.get("name") or "")
+        matches: List[str] = []
+        best_text = 0
+        best_tag = 0
+        for symbol, text in driver_texts.items():
+            matched = _matched_terms(text, terms)
+            if not matched:
+                continue
+            matches.append(symbol)
+            best_text = max(best_text, max(len(term) for term in matched))
+            tag_matched = _matched_terms(driver_tags.get(symbol, ""), terms)
+            if tag_matched:
+                best_tag = max(best_tag, max(len(term) for term in tag_matched))
+        concept["driver_match_symbols"] = matches
+        concept["driver_tag_score"] = best_tag
+        concept["driver_match_score"] = max(best_text, best_tag)
+
+    extra: List[Dict[str, Any]] = []
+    for concept in ordered:
+        if concept["code"] in selected_codes:
+            continue
+        score(concept)
+        if concept.get("driver_match_symbols"):
+            extra.append(concept)
+
+    # 优先看 tag（归因标题）里的具体匹配：「华为算力」命中 tag 的华为概念
+    # 应排在只在正文里出现「算力概念」的算力概念之前。
+    extra.sort(
+        key=lambda c: (
+            -_int(c.get("driver_tag_score")),
+            -_int(c.get("driver_match_score")),
+            -len(c.get("driver_match_symbols") or []),
+            -_num(c.get("heat_pre")),
+        )
+    )
+    for concept in extra[:MAX_DRIVER_CANDIDATES]:
+        selected.append(concept)
+
+    for concept in selected:
+        if "driver_match_score" not in concept:
+            score(concept)
+
+    # 归因匹配越具体的概念先进入叶子去重，避免「算力租赁/算力概念」这类
+    # 泛匹配抢走「华为概念」的唯一命中股。
+    selected.sort(
+        key=lambda c: (
+            -_int(c.get("driver_tag_score")),
+            -_int(c.get("driver_match_score")),
+            -_num(c.get("heat_pre")),
+        )
+    )
+    return selected
+
 
 # ── 题材 → 事件关键词（人工别名表）────────────────────────────────
 # 只列「同一件事」的显式映射；匹配不上的叶子退回盘面事实。
@@ -244,6 +445,8 @@ def _assemble(
                     "pct_change": (round(_num(n["pct_change"]), 2) if n.get("pct_change") is not None else None),
                     "net_amount": (round(_num(n["net_amount"]), 2) if n.get("net_amount") is not None else None),
                     "leader": n.get("leader"),
+                    "hit_symbols": n.get("hit_symbols") or [],
+                    "hit_details": n.get("hit_details") or [],
                     "events": n.get("events") or [],
                     "facts": n.get("facts") or [],
                 }
@@ -516,6 +719,10 @@ def build_eod_tree(trade_date: str) -> Optional[Dict[str, Any]]:
     for _, row in member_df.iterrows():
         sw_of[row["ts_code"]] = row.get("l1_name") or ""
 
+    # limit_list_d 同时返回 U(涨停)、D(跌停)、Z(炸板)；只保留涨停。
+    if lu_df is not None and not lu_df.empty and "limit" in lu_df.columns:
+        lu_df = lu_df[lu_df["limit"] == "U"]
+
     limit_up: Dict[str, Dict[str, Any]] = {}
     for _, row in lu_df.iterrows():
         limit_up[row["ts_code"]] = {
@@ -540,6 +747,14 @@ def build_eod_tree(trade_date: str) -> Optional[Dict[str, Any]]:
         # 没有涨停数据无法算热度；返回 None 让调度登记 15 分钟重试，避免落空树
         log.warning("[HotTopicTree] %s 无涨停数据（Tushare/本地均为空），放弃本次生成", trade_date)
         return None
+
+    drivers = _load_limit_up_drivers(trade_date)
+    driver_enabled = bool(drivers)
+    if not driver_enabled:
+        log.info(
+            "[HotTopicTree] %s 无可用涨停归因（limit_up=%d），退回旧口径",
+            trade_date, len(limit_up),
+        )
 
     mf_of: Dict[str, Dict[str, float]] = {}
     regional_codes: set = set()
@@ -584,8 +799,9 @@ def build_eod_tree(trade_date: str) -> Optional[Dict[str, Any]]:
             "heat_pre": pct + breadth * 0.06 + (net if net > 0 else net * 0.3),
         })
     concepts.sort(key=lambda c: -c["heat_pre"])
+    candidates = _select_eod_candidates(concepts, drivers if driver_enabled else {})
 
-    for concept in concepts[:MAX_EOD_CANDIDATES]:
+    for concept in candidates:
         try:
             mem_df = pro.dc_member(ts_code=concept["code"], trade_date=trade_date)
             limiter.wait()
@@ -594,23 +810,48 @@ def build_eod_tree(trade_date: str) -> Optional[Dict[str, Any]]:
             continue
         members = list(mem_df["con_code"]) if (mem_df is not None and not mem_df.empty) else []
         hits = [s for s in members if s in limit_up]
+        terms = _concept_terms(concept.get("name") or "")
+        if driver_enabled:
+            # 有归因数据的股票必须命中概念词；当日分析缺失/失败的股票
+            # 无法校验，按旧口径保留为 fallback，避免部分日期分析失败导致空树。
+            validated_hits = [
+                s for s in hits
+                if s not in drivers
+                or _driver_matches_terms(
+                    str((drivers.get(s) or {}).get("text") or ""), terms
+                )
+            ]
+        else:
+            validated_hits = list(hits)
         concept["member_count"] = len(members)
-        concept["limit_up_count"] = len(hits)
-        concept["hit_symbols"] = hits
-        l1_counter = Counter(sw_of.get(s, "") for s in members if sw_of.get(s))
+        concept["all_hit_symbols"] = hits
+        concept["hit_symbols"] = validated_hits
+        concept["limit_up_count"] = len(validated_hits)
+        concept["standalone_symbols"] = [
+            s for s in hits
+            if driver_enabled
+            and _is_standalone_driver(str((drivers.get(s) or {}).get("text") or ""))
+        ]
+        # 父层用校验后的命中股行业众数；没有校验命中时才退回概念成分众数。
+        l1_source = validated_hits if validated_hits else members
+        l1_counter = Counter(sw_of.get(s, "") for s in l1_source if sw_of.get(s))
         concept["l1"] = l1_counter.most_common(1)[0][0] if l1_counter else ""
-        concept["max_streak"] = max([limit_up[s]["limit_times"] for s in hits] or [0])
-        if hits:
+        concept["max_streak"] = max(
+            [limit_up[s]["limit_times"] for s in validated_hits] or [0]
+        )
+        if validated_hits:
             lead = sorted(
-                hits,
+                validated_hits,
                 key=lambda s: (-limit_up[s]["limit_times"], -limit_up[s]["fd_amount"]),
             )[0]
+            driver = (drivers.get(lead) or {}) if driver_enabled else {}
             concept["leader"] = {
                 "name": limit_up[lead]["name"],
                 "symbol": lead,
                 "streak": limit_up[lead]["limit_times"],
                 "seal_amount": round(limit_up[lead]["fd_amount"], 2),
                 "limit_up_time": limit_up[lead]["first_time"],
+                "driver_tag": str(driver.get("tag") or ""),
             }
 
     # 叶子去重：东财概念高度重叠（"先进封装" 73% 的涨停股都在"高带宽内存"里、
@@ -621,7 +862,7 @@ def build_eod_tree(trade_date: str) -> Optional[Dict[str, Any]]:
     # 并集口径会把所有其他主线误杀。
     picked_codes: List[Dict[str, Any]] = []
     picked_sets: List[set] = []
-    for concept in concepts[:MAX_EOD_CANDIDATES]:
+    for concept in candidates:
         if concept["limit_up_count"] <= 0:
             continue
         hits = set(concept["hit_symbols"])
@@ -646,6 +887,19 @@ def build_eod_tree(trade_date: str) -> Optional[Dict[str, Any]]:
             + concept["max_streak"] * HEAT_STREAK
             + concept["breadth"] * HEAT_BREADTH
         )
+        hit_details = []
+        for symbol in sorted(
+            concept["hit_symbols"],
+            key=lambda s: (-limit_up[s]["limit_times"], -limit_up[s]["fd_amount"]),
+        ):
+            driver = (drivers.get(symbol) or {}) if driver_enabled else {}
+            hit_details.append({
+                "symbol": symbol,
+                "name": limit_up[symbol]["name"],
+                "streak": limit_up[symbol]["limit_times"],
+                "driver_tag": str(driver.get("tag") or ""),
+                "verified": bool(driver_enabled and driver),
+            })
         nodes.append({
             "name": concept["name"],
             "l1": concept["l1"] or "未分类",
@@ -656,9 +910,12 @@ def build_eod_tree(trade_date: str) -> Optional[Dict[str, Any]]:
             "pct_change": concept["pct_change"],
             "net_amount": concept["net_amount"],
             "leader": leader,
+            "hit_symbols": concept["hit_symbols"],
+            "hit_details": hit_details,
             "facts": [
                 f"{concept['limit_up_count']}家涨停·最高{max(concept['max_streak'], 1)}板",
                 (f"领涨 {leader['name']}（{leader['streak']}板 封单{leader['seal_amount']:.2f}亿）" if leader else ""),
+                (f"涨停归因：{leader['driver_tag']}" if leader and leader.get("driver_tag") else ""),
                 f"板块{concept['pct_change']:+.1f}%·净流入{concept['net_amount']:+.0f}亿",
             ],
         })
@@ -671,8 +928,36 @@ def build_eod_tree(trade_date: str) -> Optional[Dict[str, Any]]:
     meta = {
         "mode": "eod",
         "trade_date": trade_date,
-        "data_source": "Tushare dc_index / dc_member / moneyflow_ind_dc / limit_list_d",
-        "note": "收盘定稿口径，东方财富概念板块",
+        "data_source": (
+            "Tushare dc_index / dc_member / moneyflow_ind_dc / limit_list_d"
+            " + quant_analyzer.limit_up_analysis"
+            if driver_enabled
+            else "Tushare dc_index / dc_member / moneyflow_ind_dc / limit_list_d"
+        ),
+        "driver_validation": {
+            "enabled": driver_enabled,
+            "drivers": len(drivers),
+            "limit_up": len(limit_up),
+            "fallback_symbols": (
+                sorted(symbol for symbol in limit_up if symbol not in drivers)
+                if driver_enabled else []
+            ),
+            "standalone_symbols": (
+                sorted(
+                    symbol
+                    for symbol in limit_up
+                    if _is_standalone_driver(
+                        str((drivers.get(symbol) or {}).get("text") or "")
+                    )
+                )
+                if driver_enabled else []
+            ),
+        },
+        "note": (
+            "收盘定稿口径，东方财富概念板块；涨停命中已按个股涨停归因校验"
+            if driver_enabled
+            else "收盘定稿口径，东方财富概念板块"
+        ),
     }
     return _assemble(nodes, load_events(trade_date), stats, meta)
 

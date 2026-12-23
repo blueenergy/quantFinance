@@ -308,6 +308,7 @@ def test_build_eod_tree_falls_back_to_local_limit_up_when_tushare_empty(monkeypa
     monkeypatch.setattr(htt, "_get_pro", lambda: _FakePro())
     monkeypatch.setattr(htt._RateLimiter, "wait", lambda self: None)
     monkeypatch.setattr(htt, "load_events", lambda td: [])
+    monkeypatch.setattr(htt, "_load_limit_up_drivers", lambda td: {})
     monkeypatch.setattr(htt, "_limit_up_from_local", lambda td: {
         "000001.SZ": {
             "name": "某股", "industry": "", "fd_amount": 1.0, "open_times": 0,
@@ -330,6 +331,213 @@ def test_build_eod_tree_returns_none_when_no_limit_up_anywhere(monkeypatch):
     monkeypatch.setattr(htt, "_get_pro", lambda: _FakePro())
     monkeypatch.setattr(htt._RateLimiter, "wait", lambda self: None)
     monkeypatch.setattr(htt, "load_events", lambda td: [])
+    monkeypatch.setattr(htt, "_load_limit_up_drivers", lambda td: {})
     monkeypatch.setattr(htt, "_limit_up_from_local", lambda td: {})
 
     assert htt.build_eod_tree("20261222") is None
+
+
+# ── 涨停归因校验（2026-12-23）─────────────────────────────────────
+
+@pytest.mark.unit
+def test_concept_terms_strip_suffix_and_alias():
+    terms = htt._concept_terms("水产概念")
+    assert "水产" in terms
+    assert "渔业" in terms
+    assert "体外诊断" in htt._concept_terms("体外诊断概念")
+    assert "IT服务" in htt._concept_terms("IT服务Ⅱ")
+
+
+@pytest.mark.unit
+def test_select_eod_candidates_recalls_driver_matched_concepts():
+    concepts = [
+        {"code": f"BK{i:04d}", "name": f"历史概念{i}", "heat_pre": 100 - i * 2}
+        for i in range(htt.MAX_EOD_CANDIDATES + 1)
+    ]
+    concepts.append({"code": "BK_HW", "name": "华为概念", "heat_pre": -100})
+    drivers = {
+        "002197.SZ": {
+            "tag": "华为算力异动+资金回封",
+            "text": "华为算力异动+资金回封 华为算力概念局部异动",
+        }
+    }
+
+    selected = htt._select_eod_candidates(concepts, drivers)
+    names = [c["name"] for c in selected]
+    assert "华为概念" in names
+    assert len(selected) <= htt.MAX_EOD_CANDIDATES + htt.MAX_DRIVER_CANDIDATES
+
+
+@pytest.mark.unit
+def test_select_eod_candidates_prefers_tag_specific_concept():
+    concepts = [
+        {"code": "BK_HSL", "name": "算力概念", "heat_pre": -15.97},
+        {"code": "BK_HW", "name": "华为概念", "heat_pre": -36.48},
+    ]
+    drivers = {
+        "002197.SZ": {
+            "tag": "华为算力异动+资金回封",
+            "text": "华为算力异动+资金回封 华为算力概念局部异动 华为算力题材辨识度",
+        }
+    }
+
+    selected = htt._select_eod_candidates(concepts, drivers)
+    names = [c["name"] for c in selected]
+    assert names.index("华为概念") < names.index("算力概念")
+
+
+@pytest.mark.unit
+def test_load_limit_up_drivers_maps_reasoning_text_and_skips_non_limit_up(monkeypatch):
+    import db as db_module
+
+    docs = [
+        {
+            "date": "20261223", "symbol": "002197.SZ", "stock_status": "limit_up",
+            "reasoning": {
+                "tag": "华为算力异动+资金回封",
+                "reason": "华为算力概念局部异动带动资金集中进攻",
+                "core_reason": "华为算力题材辨识度",
+            },
+            "result_quality": "ok",
+        },
+        {
+            "date": "20261223", "symbol": "002242.SZ", "stock_status": "broken",
+            "reasoning": {"tag": "炸板"},
+        },
+        {
+            "date": "20261223", "symbol": "000818.SZ", "stock_status": "limit_up",
+            "reasoning": {"tag": "ERROR", "reason": "分析失败"},
+        },
+    ]
+
+    class _FakeCollection:
+        def find(self, query, projection=None):
+            return [
+                doc for doc in docs
+                if doc.get("date") == query.get("date")
+                and doc.get("stock_status") == query.get("stock_status")
+            ]
+
+    monkeypatch.setattr(
+        db_module, "get_analyzer_db", lambda: {"limit_up_analysis": _FakeCollection()}
+    )
+
+    out = htt._load_limit_up_drivers("20261223")
+    assert set(out) == {"002197.SZ"}
+    assert out["002197.SZ"]["tag"] == "华为算力异动+资金回封"
+    assert "华为算力题材辨识度" in out["002197.SZ"]["text"]
+    assert out["002197.SZ"]["quality"] == "ok"
+
+
+class _DriverAwarePro:
+    def __init__(self, concepts, members, limit_rows, member_l1):
+        self._concepts = concepts
+        self._members = members
+        self._limit_rows = limit_rows
+        self._member_l1 = member_l1
+
+    def dc_index(self, trade_date=None, idx_type=None):
+        import pandas as pd
+
+        return pd.DataFrame(self._concepts)
+
+    def moneyflow_ind_dc(self, trade_date=None):
+        import pandas as pd
+
+        return pd.DataFrame(columns=["ts_code", "net_amount", "net_amount_rate", "content_type"])
+
+    def limit_list_d(self, trade_date=None):
+        import pandas as pd
+
+        return pd.DataFrame(self._limit_rows)
+
+    def index_member_all(self):
+        import pandas as pd
+
+        return pd.DataFrame([
+            {"ts_code": symbol, "l1_name": l1}
+            for symbol, l1 in self._member_l1.items()
+        ])
+
+    def dc_member(self, ts_code=None, trade_date=None):
+        import pandas as pd
+
+        return pd.DataFrame([{"con_code": s} for s in self._members.get(ts_code, [])])
+
+
+@pytest.mark.unit
+def test_build_eod_tree_validates_hits_with_limit_up_drivers(monkeypatch):
+    concepts = [
+        {"ts_code": "BK001", "name": "彩票概念", "pct_change": 0.5, "up_num": 5, "down_num": 5},
+        {"ts_code": "BK002", "name": "净水概念", "pct_change": -1.2, "up_num": 8, "down_num": 13},
+        {"ts_code": "BK003", "name": "体外诊断概念", "pct_change": -1.6, "up_num": 8, "down_num": 61},
+        {"ts_code": "BK004", "name": "水产概念", "pct_change": -0.02, "up_num": 5, "down_num": 12},
+        {"ts_code": "BK005", "name": "华为概念", "pct_change": -3.0, "up_num": 57, "down_num": 615},
+    ]
+    members = {
+        "BK001": ["002197.SZ"],
+        "BK002": ["002242.SZ"],
+        "BK003": ["002086.SZ"],
+        "BK004": ["002086.SZ", "002696.SZ", "600467.SH"],
+        "BK005": ["002197.SZ"],
+    }
+    limit_rows = [
+        {"ts_code": "002197.SZ", "name": "证通电子", "industry": "IT服务Ⅱ", "fd_amount": 17000000, "open_times": 8, "limit_times": 1, "first_time": "09:38:00", "limit": "U"},
+        {"ts_code": "002242.SZ", "name": "九阳股份", "industry": "小家电", "fd_amount": 524000000, "open_times": 4, "limit_times": 1, "first_time": "13:22:00", "limit": "U"},
+        {"ts_code": "002086.SZ", "name": "东方海洋", "industry": "农产品加", "fd_amount": 323000000, "open_times": 1, "limit_times": 1, "first_time": "09:32:00", "limit": "U"},
+        {"ts_code": "002696.SZ", "name": "百洋股份", "industry": "饲料", "fd_amount": 100000000, "open_times": 0, "limit_times": 2, "first_time": "09:35:00", "limit": "U"},
+        {"ts_code": "600467.SH", "name": "好当家", "industry": "渔业", "fd_amount": 80000000, "open_times": 0, "limit_times": 1, "first_time": "09:40:00", "limit": "U"},
+        {"ts_code": "000001.SZ", "name": "跌停股", "industry": "银行", "fd_amount": 0, "open_times": 0, "limit_times": 0, "first_time": "", "limit": "D"},
+        {"ts_code": "000002.SZ", "name": "炸板股", "industry": "银行", "fd_amount": 0, "open_times": 2, "limit_times": 0, "first_time": "", "limit": "Z"},
+    ]
+    member_l1 = {
+        "002197.SZ": "计算机",
+        "002242.SZ": "家用电器",
+        "002086.SZ": "农林牧渔",
+        "002696.SZ": "农林牧渔",
+        "600467.SH": "农林牧渔",
+    }
+    drivers = {
+        "002197.SZ": {"tag": "华为算力异动+资金回封", "text": "华为算力异动+资金回封 华为算力概念局部异动"},
+        "002242.SZ": {"tag": "放量异动涨停", "text": "放量异动涨停 更偏个股资金推动 未发现明确的家电行业催化"},
+        "002086.SZ": {"tag": "水产养殖+秘鲁渔业事件催化", "text": "水产养殖+秘鲁渔业事件催化 海洋渔业及水产题材辨识度"},
+        "002696.SZ": {"tag": "水产养殖概念逆市涨停", "text": "水产养殖概念逆市涨停 布局水产养殖"},
+    }
+
+    monkeypatch.setattr(htt, "_get_pro", lambda: _DriverAwarePro(concepts, members, limit_rows, member_l1))
+    monkeypatch.setattr(htt._RateLimiter, "wait", lambda self: None)
+    monkeypatch.setattr(htt, "load_events", lambda td: [])
+    monkeypatch.setattr(htt, "_load_limit_up_drivers", lambda td: drivers)
+
+    tree = htt.build_eod_tree("20261223")
+    assert tree is not None
+    assert tree["meta"]["driver_validation"]["enabled"] is True
+    assert "002242.SZ" in tree["meta"]["driver_validation"]["standalone_symbols"]
+    assert "600467.SH" in tree["meta"]["driver_validation"]["fallback_symbols"]
+    assert tree["stats"]["total_limit_up"] == 5
+    leaves = [c for b in tree["branches"] for c in b["children"]]
+    by_name = {leaf["name"]: leaf for leaf in leaves}
+    assert set(by_name) == {"水产概念", "华为概念"}
+
+    water = by_name["水产概念"]
+    assert water["limit_up_count"] == 3
+    assert set(water["hit_symbols"]) == {"002086.SZ", "002696.SZ", "600467.SH"}
+    assert water["leader"]["symbol"] == "002696.SZ"
+    fallback_row = next(h for h in water["hit_details"] if h["symbol"] == "600467.SH")
+    assert fallback_row["verified"] is False
+
+    huawei = by_name["华为概念"]
+    assert huawei["limit_up_count"] == 1
+    assert huawei["leader"]["symbol"] == "002197.SZ"
+    assert "华为算力异动" in huawei["leader"]["driver_tag"]
+    assert huawei["hit_details"][0]["driver_tag"] == "华为算力异动+资金回封"
+    assert any("涨停归因：" in f for f in huawei["facts"])
+
+    for name in ("彩票概念", "净水概念", "体外诊断概念"):
+        assert name not in by_name
+
+
+@pytest.mark.unit
+def test_standalone_driver_pattern():
+    assert htt._is_standalone_driver("放量异动涨停 更偏个股资金推动")
+    assert not htt._is_standalone_driver("华为算力异动+资金回封")
