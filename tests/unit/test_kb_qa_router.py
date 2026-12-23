@@ -268,3 +268,8 @@ def test_qa_requires_login():
     client = TestClient(app)
     resp = client.post("/api/kb/qa", json={"query": "q"})
     assert resp.status_code == 401
+
+
+def test_qa_prompt_checks_subject_match():
+    assert "其他公司" in kb_qa.SYSTEM_PROMPT
+    assert "其他机构或其他报告" in kb_qa.SYSTEM_PROMPT
