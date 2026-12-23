@@ -429,6 +429,57 @@ def _get_pro():
         return None
 
 
+def _limit_up_from_local(trade_date: str) -> Dict[str, Dict[str, Any]]:
+    """本地 ``quant_data.daily_limit_up`` 兜底。
+
+    Tushare ``limit_list_d`` 当日数据晚于收盘口径任务（16:20）才发布（实测 12-23 15:20
+    仍为 0 行），当天 16:20 直接调用会得到空表并落一份 0 叶子的收盘树。本地
+    ``daily_limit_up`` 由 data-engine 15:10 写入，字段语义与 ``limit_list_d`` 对齐。
+    """
+    try:
+        from db import get_data_db
+
+        docs = list(
+            get_data_db()["daily_limit_up"].find(
+                {"date": trade_date, "status": {"$ne": "broken"}},
+                {
+                    "symbol": 1,
+                    "name": 1,
+                    "limit_reason": 1,
+                    "primary_sector": 1,
+                    "industry": 1,
+                    "seal_amount": 1,
+                    "open_count": 1,
+                    "streak": 1,
+                    "limit_up_time": 1,
+                },
+            )
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[HotTopicTree] 读取本地 daily_limit_up 失败: %s", exc)
+        return {}
+
+    out: Dict[str, Dict[str, Any]] = {}
+    for doc in docs:
+        symbol = str(doc.get("symbol") or "")
+        if not symbol:
+            continue
+        out[symbol] = {
+            "name": doc.get("name") or "",
+            "industry": (
+                doc.get("limit_reason")
+                or doc.get("primary_sector")
+                or doc.get("industry")
+                or ""
+            ),
+            "fd_amount": _num(doc.get("seal_amount")) / 1e8,
+            "open_times": _int(doc.get("open_count")),
+            "limit_times": max(_int(doc.get("streak")), 1),
+            "first_time": str(doc.get("limit_up_time") or ""),
+        }
+    return out
+
+
 def build_eod_tree(trade_date: str) -> Optional[Dict[str, Any]]:
     """收盘口径：东财概念板块 + 资金流 + 涨停，按概念成分股归到申万一级。
 
@@ -471,6 +522,18 @@ def build_eod_tree(trade_date: str) -> Optional[Dict[str, Any]]:
             "last_time": str(row.get("last_time") or ""),
             "turnover_ratio": _num(row.get("turnover_ratio")),
         }
+
+    if not limit_up:
+        limit_up = _limit_up_from_local(trade_date)
+        if limit_up:
+            log.info(
+                "[HotTopicTree] %s limit_list_d 为空，改用本地 daily_limit_up（%d 只）",
+                trade_date, len(limit_up),
+            )
+    if not limit_up:
+        # 没有涨停数据无法算热度；返回 None 让调度登记 15 分钟重试，避免落空树
+        log.warning("[HotTopicTree] %s 无涨停数据（Tushare/本地均为空），放弃本次生成", trade_date)
+        return None
 
     mf_of: Dict[str, Dict[str, float]] = {}
     regional_codes: set = set()

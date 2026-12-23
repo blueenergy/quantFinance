@@ -377,6 +377,21 @@ def hot_topic_tree_eod_task(job_id: str = None):
         log.error("[HotTopicTree] 收盘定稿失败: %s", e, exc_info=True)
 
 
+def theme_registry_sync_task(job_id: str = None):
+    """题材台账同步（16:45）：把题材树日度观测写入 finance.theme_observations /
+    theme_registry，供跨日时间线、阶段标签与后续研究使用。
+
+    幂等；回看最近 5 个交易日；只读本地快照，不调用 Tushare。
+    """
+    try:
+        from services.theme_timeline import sync_all
+
+        result = sync_all(max_days=5)
+        log.info("[ThemeRegistry] 同步完成: %s", result)
+    except Exception as e:
+        log.error("[ThemeRegistry] 同步失败: %s", e, exc_info=True)
+
+
 def generate_global_analysis_task(job_id: str):
     """Schedule Global Market Analysis task (Runs at 08:30 AM)."""
     from db import get_db_collections
@@ -1014,6 +1029,7 @@ TASK_MAP = {
     'sector_concept_analysis_dc': generate_sector_concept_analysis_task,
     'hot_topic_tree_intraday': hot_topic_tree_intraday_task,
     'hot_topic_tree_eod': hot_topic_tree_eod_task,
+    'theme_registry_sync': theme_registry_sync_task,
     'hot_stock_poll_ths': lambda: hot_stock_poll_task('ths'),
     'hot_stock_poll_dc': lambda: hot_stock_poll_task('dc'),
     'theme_lag_validation_subscribe_1530': lambda: theme_lag_validation_subscription_scan_task(
@@ -1097,6 +1113,14 @@ DEFAULT_SCHEDULES = {
         'type': "cron",
         'hour': 16,
         'minute': 20,
+        'day_of_week': 'mon-fri',
+        'is_active': True,
+    },
+    'theme_registry_sync': {
+        'name': "题材台账同步 (16:45)",
+        'type': "cron",
+        'hour': 16,
+        'minute': 45,
         'day_of_week': 'mon-fri',
         'is_active': True,
     },

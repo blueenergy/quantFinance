@@ -234,6 +234,10 @@ async def get_hot_topic_tree(
     tree = None
     if mode in ("auto", "eod"):
         tree = load_tree("eod", trade_date)
+        if tree is not None and mode == "auto" and not _tree_has_leaves(tree):
+            # 收盘树存在但为空（历史 bug 落的空档）：auto 自动降级到盘中口径
+            tree = None
+            fallback_reason = "收盘口径树为空，先用盘中口径"
         if tree is None and mode == "eod":
             return {
                 "success": False,
@@ -241,7 +245,7 @@ async def get_hot_topic_tree(
                 "trade_date": trade_date,
                 "mode": "eod",
             }
-        if tree is None:
+        if tree is None and not fallback_reason:
             fallback_reason = "收盘口径尚未生成，先用盘中口径"
 
     if tree is None:
@@ -263,10 +267,19 @@ async def get_hot_topic_tree(
             tree = {**tree, "meta": {**(tree.get("meta") or {}), "trade_date": trade_date}}
 
     meta = tree.get("meta") or {}
+    resolved_td = meta.get("trade_date") or trade_date
+    resolved_mode = meta.get("mode") or ("eod" if mode == "eod" else "intraday")
+    try:
+        from services.theme_timeline import annotate_tree
+
+        annotate_tree(tree, resolved_mode, resolved_td)
+        meta = tree.get("meta") or meta
+    except Exception:
+        pass
     return {
         "success": True,
         "mode": meta.get("mode"),
-        "trade_date": meta.get("trade_date") or trade_date,
+        "trade_date": resolved_td,
         "branches": tree.get("branches") or [],
         "stats": tree.get("stats") or {},
         "meta": meta,
@@ -274,6 +287,28 @@ async def get_hot_topic_tree(
         "fallback_reason": fallback_reason,
         "snapshots": list_snapshots(trade_date),
     }
+
+
+def _tree_has_leaves(tree: dict) -> bool:
+    for branch in tree.get("branches") or []:
+        if branch.get("children"):
+            return True
+    return False
+
+
+@router.get("/theme/{name}/timeline", summary="题材跨日时间线与阶段")
+async def get_theme_timeline(
+    name: str,
+    mode: str = Query("auto", description="口径: auto / eod / intraday"),
+    days: int = Query(60, ge=5, le=250, description="回看交易日数"),
+    date: str = Query(None, description="截止交易日期 YYYYMMDD，不传则取最近"),
+    current_user: dict = Depends(get_current_active_user),
+):
+    """跨日题材时间线 + 描述性阶段标签（不调用 Tushare；规则未回测，非交易信号）。"""
+    from services.theme_timeline import build_timeline
+
+    trade_date = (date or "").replace("-", "") or None
+    return build_timeline(name, mode=mode, days=days, on_or_before=trade_date)
 
 
 @router.get("/tree/snapshots", summary="列出当日题材树快照")

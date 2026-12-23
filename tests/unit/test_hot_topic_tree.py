@@ -210,3 +210,110 @@ def test_technical_concepts_are_filtered():
 
     for name in ("半导体概念", "固态电池", "充电桩", "商业航天", "钙钛矿电池"):
         assert not any(p in name for p in htt.TECH_CONCEPT_PAT), name
+
+
+# ── 收盘口径 limit_list_d 空表时本地兜底 ─────────────────────────────
+
+class _LocalLimitUpCollection:
+    def __init__(self, docs):
+        self.docs = docs
+
+    def find(self, query=None, projection=None):
+        rows = [
+            d for d in self.docs
+            if d.get("date") == (query or {}).get("date")
+            and d.get("status") != "broken"
+        ]
+        return rows
+
+
+@pytest.mark.unit
+def test_limit_up_from_local_maps_daily_limit_up_fields(monkeypatch):
+    import db as db_module
+
+    rows = [
+        {
+            "date": "20261222", "symbol": "000001.SZ", "name": "某股", "status": "limit_up",
+            "limit_reason": "农化制品", "seal_amount": 31374613, "open_count": 0,
+            "streak": 2, "limit_up_time": 111130,
+        },
+        {
+            "date": "20261222", "symbol": "000002.SZ", "name": "炸板股", "status": "broken",
+            "streak": 1, "seal_amount": 0,
+        },
+    ]
+    monkeypatch.setattr(db_module, "get_data_db", lambda: {"daily_limit_up": _LocalLimitUpCollection(rows)})
+
+    out = htt._limit_up_from_local("20261222")
+    assert set(out) == {"000001.SZ"}
+    assert out["000001.SZ"]["name"] == "某股"
+    assert out["000001.SZ"]["industry"] == "农化制品"
+    assert out["000001.SZ"]["fd_amount"] == pytest.approx(0.31374613)
+    assert out["000001.SZ"]["limit_times"] == 2
+    assert out["000001.SZ"]["first_time"] == "111130"
+
+
+class _FakePro:
+    def __init__(self, limit_list_rows=None):
+        import pandas as pd
+
+        self._pd = pd
+        self._limit_rows = limit_list_rows
+
+    def dc_index(self, trade_date=None, idx_type=None):
+        pd = self._pd
+        return pd.DataFrame([
+            {"ts_code": "BK0001", "name": "华为昇腾", "pct_change": 3.0, "up_num": 20, "down_num": 5},
+        ])
+
+    def moneyflow_ind_dc(self, trade_date=None):
+        pd = self._pd
+        return pd.DataFrame([
+            {"ts_code": "BK0001", "net_amount": 1e9, "net_amount_rate": 5.0, "content_type": "概念"},
+        ])
+
+    def limit_list_d(self, trade_date=None):
+        pd = self._pd
+        if self._limit_rows:
+            return pd.DataFrame(self._limit_rows)
+        return pd.DataFrame(columns=["ts_code", "name", "industry"])
+
+    def index_member_all(self):
+        pd = self._pd
+        return pd.DataFrame([{"ts_code": "000001.SZ", "l1_name": "电子"}])
+
+    def dc_member(self, ts_code=None, trade_date=None):
+        pd = self._pd
+        return pd.DataFrame([{"con_code": "000001.SZ"}])
+
+
+@pytest.mark.unit
+def test_build_eod_tree_falls_back_to_local_limit_up_when_tushare_empty(monkeypatch):
+    monkeypatch.setattr(htt, "_get_pro", lambda: _FakePro())
+    monkeypatch.setattr(htt._RateLimiter, "wait", lambda self: None)
+    monkeypatch.setattr(htt, "load_events", lambda td: [])
+    monkeypatch.setattr(htt, "_limit_up_from_local", lambda td: {
+        "000001.SZ": {
+            "name": "某股", "industry": "", "fd_amount": 1.0, "open_times": 0,
+            "limit_times": 2, "first_time": "093000", "last_time": "", "turnover_ratio": 0.0,
+        }
+    })
+
+    tree = htt.build_eod_tree("20261222")
+    assert tree is not None
+    assert tree["stats"]["total_limit_up"] == 1
+    leaves = [c for b in tree["branches"] for c in b["children"]]
+    assert len(leaves) == 1
+    assert leaves[0]["name"] == "华为昇腾"
+    assert leaves[0]["limit_up_count"] == 1
+    assert leaves[0]["max_streak"] == 2
+
+
+@pytest.mark.unit
+def test_build_eod_tree_returns_none_when_no_limit_up_anywhere(monkeypatch):
+    monkeypatch.setattr(htt, "_get_pro", lambda: _FakePro())
+    monkeypatch.setattr(htt._RateLimiter, "wait", lambda self: None)
+    monkeypatch.setattr(htt, "load_events", lambda td: [])
+    monkeypatch.setattr(htt, "_limit_up_from_local", lambda td: {})
+
+    assert htt.build_eod_tree("20261222") is None

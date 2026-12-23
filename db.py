@@ -125,6 +125,9 @@ def get_db_collections() -> Dict[str, Collection]:
         "theme_lag_validation_subscriptions": db["theme_lag_validation_subscriptions"],
         # 热点题材树快照（intraday 每个时点一份 + eod 每天一份；见 services/hot_topic_tree.py）
         "hot_topic_tree": db["hot_topic_tree"],
+        # 题材台账（见 services/theme_timeline.py）：日度观测 + 题材注册表（首见/阶段历史）
+        "theme_observations": db["theme_observations"],
+        "theme_registry": db["theme_registry"],
         "app_settings": db["app_settings"],  # 全局可配置项（如主导航按等级可见性）
         # 评分等仍落在主库；AI/分析结果请用 get_analyzer_db()
         "stock_scores": db["stock_scores"],
