@@ -320,7 +320,10 @@ def test_futures_varieties_endpoint(authed_client):
     assert resp.status_code == 200
     body = resp.json()
     assert body["success"] is True
-    assert body["count"] == 16
+    assert body["count"] == 19
     codes = [row["ts_code"] for row in body["data"]["all"]]
     assert "IF.CFX" in codes
     assert "LC.GFE" in codes
+    assert "LI.GFE" in codes
+    assert "SI.GFE" in codes
+    assert "PS.GFE" in codes

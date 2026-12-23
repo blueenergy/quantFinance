@@ -24,6 +24,9 @@ FUT_COMMODITY: List[Dict[str, Any]] = [
     {"ts_code": "CF.ZCE", "name": "棉花", "group": "commodity", "spot_ts_code": None},
     {"ts_code": "TA.ZCE", "name": "PTA", "group": "commodity", "spot_ts_code": None},
     {"ts_code": "LC.GFE", "name": "碳酸锂", "group": "commodity", "spot_ts_code": None},
+    {"ts_code": "LI.GFE", "name": "氢氧化锂", "group": "commodity", "spot_ts_code": None},
+    {"ts_code": "SI.GFE", "name": "工业硅", "group": "commodity", "spot_ts_code": None},
+    {"ts_code": "PS.GFE", "name": "多晶硅", "group": "commodity", "spot_ts_code": None},
 ]
 
 FUT_VARIETIES: List[Dict[str, Any]] = FUT_INDEX + FUT_COMMODITY
