@@ -622,6 +622,9 @@ def sync_all(
             collection=collection,
             obs_col=obs_col,
         )
+        if rebuild:
+            # observations 已按 mode 清空重建，registry 同步清掉旧题材（如已被过滤的噪音叶子）
+            reg_col.delete_many({"mode": mode})
         reg = refresh_registry(mode, obs_col=obs_col, reg_col=reg_col)
         result[mode] = {**obs, **reg}
     return result
@@ -631,6 +634,7 @@ def _cli(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="题材时间线 / 台账同步")
     parser.add_argument("--sync", action="store_true", help="同步 observations + registry")
     parser.add_argument("--backfill", action="store_true", help="全量回填（等价 --sync 且不限制天数）")
+    parser.add_argument("--rebuild", action="store_true", help="先清空所选口径的台账再重建")
     parser.add_argument("--dates", type=int, default=5, help="每日增量同步的回看交易日数（默认 5）")
     parser.add_argument("--date", default=None, help="截止交易日 YYYYMMDD")
     parser.add_argument("--timeline", default=None, help="打印某个题材的时间线（只读）")
@@ -649,7 +653,7 @@ def _cli(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     if args.sync or args.backfill:
         max_days = None if args.backfill else args.dates
-        result = sync_all(on_or_before=args.date, max_days=max_days)
+        result = sync_all(on_or_before=args.date, max_days=max_days, rebuild=args.rebuild)
         print(result)
         return 0
     parser.print_help()

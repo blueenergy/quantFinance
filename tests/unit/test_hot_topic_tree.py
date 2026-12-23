@@ -212,6 +212,19 @@ def test_technical_concepts_are_filtered():
         assert not any(p in name for p in htt.TECH_CONCEPT_PAT), name
 
 
+@pytest.mark.unit
+def test_statistical_concepts_leaked_in_20261223_backfill_are_filtered():
+    """2026-12-23 回填暴露的统计/风格类概念应被过滤，且不误伤真实题材。"""
+    for name in (
+        "最近多板", "趋势股", "百日新高", "股东户数增加", "股东户数减少",
+        "低市净率", "高市净率", "2026中报扭亏",
+    ):
+        assert any(p in name for p in htt.TECH_CONCEPT_PAT), name
+
+    for name in ("机器人概念", "华为概念", "低空经济", "固态电池", "商业航天", "新消费"):
+        assert not any(p in name for p in htt.TECH_CONCEPT_PAT), name
+
+
 # ── 收盘口径 limit_list_d 空表时本地兜底 ─────────────────────────────
 
 class _LocalLimitUpCollection:

@@ -426,3 +426,21 @@ def test_sync_all_syncs_both_modes_and_creates_indexes():
     assert result["intraday"]["themes"] == 1
     assert len(obs_col.indexes) >= 1
     assert len(reg_col.indexes) >= 1
+
+
+@pytest.mark.unit
+def test_sync_all_rebuild_drops_stale_registry_entries_for_mode_only():
+    docs = [
+        _tree_doc("20261201", [_leaf("概念A")], mode="eod"),
+        _tree_doc("20261201", [_leaf("行业A")], mode="intraday"),
+    ]
+    obs_col = _WriteCollection(unique_key=("mode", "trade_date", "name"))
+    reg_col = _WriteCollection(unique_key=("mode", "name"))
+    reg_col.docs[("eod", "最近多板")] = {"mode": "eod", "name": "最近多板", "current_stage": "主线"}
+    reg_col.docs[("intraday", "旧行业")] = {"mode": "intraday", "name": "旧行业"}
+
+    tl.sync_all(
+        collection=_TreeCollection(docs), obs_col=obs_col, reg_col=reg_col, rebuild=True
+    )
+
+    assert set(reg_col.docs) == {("eod", "概念A"), ("intraday", "行业A")}
