@@ -661,8 +661,9 @@ def _load_analysis_freshness(trade_date: str) -> Dict[str, Any]:
 
 
 def _industry_names(industry_boards: Iterable[Dict[str, Any]]) -> List[str]:
+    """行业板块名称表。截断名做前缀还原时取**最短**匹配（非金属材料 → Ⅱ，不误落Ⅲ）。"""
     names = [str(b.get("name") or "").strip() for b in industry_boards]
-    return sorted({name for name in names if name}, key=len, reverse=True)
+    return sorted({name for name in names if name}, key=lambda n: (len(n), n))
 
 
 def _resolve_industry_name(raw: str, names: List[str]) -> str:

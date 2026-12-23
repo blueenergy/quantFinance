@@ -104,10 +104,16 @@ def _drivers():
 
 @pytest.mark.unit
 def test_resolve_industry_name_restores_truncated_hybk():
-    names = ["汽车零部件", "计算机设备", "农林牧渔"]
+    names = htt._industry_names([
+        {"name": "汽车零部件"}, {"name": "计算机设备"}, {"name": "农林牧渔"},
+        {"name": "非金属材料Ⅲ"}, {"name": "非金属材料Ⅱ"}, {"name": "银行Ⅲ"}, {"name": "银行Ⅱ"},
+    ])
     assert htt._resolve_industry_name("汽车零部", names) == "汽车零部件"
     assert htt._resolve_industry_name("计算机设备", names) == "计算机设备"
     assert htt._resolve_industry_name("未知行业", names) == "未知行业"
+    # 截断名同时匹配Ⅱ/Ⅲ时取最短（Ⅱ）匹配，与涨停池行业口径一致
+    assert htt._resolve_industry_name("非金属材", names) == "非金属材料Ⅱ"
+    assert htt._resolve_industry_name("银行", names) == "银行Ⅱ"
 
 
 @pytest.mark.unit
