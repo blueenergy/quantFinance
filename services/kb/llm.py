@@ -38,6 +38,7 @@ async def chat(
     transport: Optional[httpx.AsyncBaseTransport] = None,
     max_tokens: Optional[int] = None,
     temperature: Optional[float] = None,
+    timeout: Optional[float] = None,
 ) -> LlmResult:
     settings = settings or get_settings()
     if not settings.llm_base_url:
@@ -49,7 +50,7 @@ async def chat(
 
     started = time.monotonic()
     last_error: Optional[Exception] = None
-    budget = max(1.0, settings.llm_timeout)
+    budget = max(1.0, timeout if timeout is not None else settings.llm_timeout)
     deadline = started + budget
 
     for model_idx, model in enumerate(models):

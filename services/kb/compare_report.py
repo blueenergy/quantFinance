@@ -36,6 +36,67 @@ _COMPARE_SYSTEM_PROMPT = (
 )
 
 
+_LLM_FACT_KEYS = (
+    "doc_id",
+    "page",
+    "period",
+    "period_basis",
+    "value_raw",
+    "value_num",
+    "value_cny",
+    "value_pct",
+    "value_text",
+    "unit_raw",
+    "unit",
+    "currency",
+)
+
+
+def _compact_fact_for_llm(fact: Mapping[str, Any]) -> Dict[str, Any]:
+    return {
+        key: fact[key]
+        for key in _LLM_FACT_KEYS
+        if fact.get(key) is not None
+    }
+
+
+def _compact_diff_for_llm(diff: Mapping[str, Any]) -> Dict[str, Any]:
+    """Trim diff JSON to the fields needed for explanation.
+
+    Keeps every deterministic summary/diff number but drops fact_id,
+    knowledge_id, titles and confidence metadata to keep the prompt small
+    enough for the compare timeout.
+    """
+    items = []
+    for item in diff.get("items") or []:
+        row: Dict[str, Any] = {}
+        for key in (
+            "status",
+            "key",
+            "missing_side",
+            "left_value",
+            "right_value",
+            "abs_diff",
+            "pct_diff",
+            "range_check",
+            "basis_differs",
+        ):
+            if item.get(key) is not None:
+                row[key] = item[key]
+        row["left"] = [
+            _compact_fact_for_llm(f) for f in (item.get("left") or [])
+        ]
+        row["right"] = [
+            _compact_fact_for_llm(f) for f in (item.get("right") or [])
+        ]
+        items.append(row)
+    return {
+        "version": diff.get("version"),
+        "summary": diff.get("summary") or {},
+        "items": items,
+    }
+
+
 def _clean(doc: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
     if doc is None:
         return None
@@ -94,7 +155,8 @@ async def explain_diff(
             "model": None,
             "fallback_used": False,
         }
-    evidence = json.dumps(diff, ensure_ascii=False, sort_keys=True)
+    compact = _compact_diff_for_llm(diff)
+    evidence = json.dumps(compact, ensure_ascii=False, sort_keys=True)
     diff_for_prompt = evidence[:60000]
     messages = [
         {"role": "system", "content": _COMPARE_SYSTEM_PROMPT},
@@ -109,7 +171,10 @@ async def explain_diff(
     for attempt in range(2):
         try:
             result = await kb_llm.chat(
-                messages, settings=settings, transport=transport
+                messages,
+                settings=settings,
+                transport=transport,
+                timeout=max(settings.llm_timeout, 25.0),
             )
         except (LlmNotConfigured, LlmError) as exc:
             _log.warning("compare explanation unavailable: %s", exc)

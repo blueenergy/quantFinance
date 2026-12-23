@@ -245,3 +245,25 @@ def test_facts_list_filters(app):
     assert resp.json()["total"] == 1
     resp = client.get("/api/kb/compare/cmp_missing")
     assert resp.status_code == 404
+
+
+def test_compare_llm_prompt_is_compact_and_keeps_diff_numbers(app, monkeypatch):
+    app, _, _ = app
+    calls = _patch_chat(
+        monkeypatch,
+        ["B01 预测营业收入 1753 亿元，B02 预测 1747 亿元。"],
+    )
+    client = TestClient(app)
+    resp = client.post(
+        "/api/kb/compare",
+        json={"left_doc_ids": ["B01"], "right_doc_ids": ["B02"]},
+    )
+    body = resp.json()
+    assert body["explanation"]
+    prompt = calls[0][1]["content"]
+    assert '"summary"' in prompt
+    assert "175300000000" in prompt
+    assert "174700000000" in prompt
+    assert "600000000" in prompt
+    assert "fact_id" not in prompt
+    assert '"title"' not in prompt
