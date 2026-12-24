@@ -882,6 +882,7 @@ def build_concept_intraday_tree(trade_date: str) -> Optional[Dict[str, Any]]:
         "sentiment_score": _int(indicators.get("sentiment_score")),
     }
     freshness = _load_analysis_freshness(trade_date)
+    quotes_available = bool(snap.get("quotes_available", True))
     meta = {
         "mode": "concept_intraday",
         "trade_date": trade_date,
@@ -891,6 +892,8 @@ def build_concept_intraday_tree(trade_date: str) -> Optional[Dict[str, Any]]:
         ),
         "data_updated_at": _iso_time(snap.get("snapshot_at")),
         "computed_at": datetime.now().isoformat(),
+        "quotes_available": quotes_available,
+        "quotes_updated_at": _iso_time(snap.get("quotes_updated_at")),
         "driver_validation": {
             "enabled": driver_enabled,
             "strict": True,
@@ -899,7 +902,11 @@ def build_concept_intraday_tree(trade_date: str) -> Optional[Dict[str, Any]]:
             "pending_symbols": pending,
             **freshness,
         },
-        "note": "盘中概念口径：东财概念板块，未校验命中不展示",
+        "note": (
+            "盘中概念口径：东财概念板块，未校验命中不展示"
+            if quotes_available
+            else "盘中概念口径：东财概念板块，未校验命中不展示（实时板块行情暂缺）"
+        ),
     }
     return _assemble(nodes, load_events(trade_date), stats, meta)
 
