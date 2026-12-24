@@ -362,6 +362,14 @@ def _load_limit_up_map(data: Mapping[str, Any], trade_date: str) -> Tuple[Dict[s
     return names, streaks
 
 
+def _tushare_concept_code(code: str) -> str:
+    """Tushare ``dc_member`` requires the Eastmoney suffix, e.g. BK1100.DC."""
+    raw = str(code or "").strip()
+    if not raw:
+        return ""
+    return raw if raw.upper().endswith(".DC") else f"{raw}.DC"
+
+
 def _load_members_via_tushare(
     concepts: List[Dict[str, Any]],
     trade_date: str,
@@ -417,11 +425,12 @@ def _load_members_via_tushare(
             continue
         found = False
         last_err = None
+        tushare_code = _tushare_concept_code(code)
         for attempt_date in [trade_date, prev_open]:
             if not attempt_date:
                 continue
             try:
-                df = pro.dc_member(ts_code=code, trade_date=attempt_date)
+                df = pro.dc_member(ts_code=tushare_code, trade_date=attempt_date)
                 if idx < len(concepts) - 1 and member_sleep_s > 0:
                     _time.sleep(member_sleep_s)
                 if df is None or getattr(df, "empty", True):

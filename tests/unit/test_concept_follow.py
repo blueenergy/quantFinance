@@ -164,6 +164,13 @@ def _data_with_snapshot():
 
 
 @pytest.mark.unit
+def test_tushare_concept_code_appends_dc_suffix():
+    assert cf._tushare_concept_code("BK1100") == "BK1100.DC"
+    assert cf._tushare_concept_code("BK1100.DC") == "BK1100.DC"
+    assert cf._tushare_concept_code("") == ""
+
+
+@pytest.mark.unit
 def test_components_are_bounded_and_limit_up_lag_is_zero():
     assert cf.concept_heat_component(2, 2, 3.0, 2.0) == pytest.approx(22.4)
     assert 0 <= cf.concept_heat_component(20, 10, 30, 100) <= 40
