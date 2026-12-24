@@ -99,6 +99,10 @@ from services.backtest_batch_service import (
     refresh_batch_summary,
 )
 from services.holder_taxonomy import ALL_CATEGORIES, parse_categories
+from services.portfolio_lineage_tools import (
+    get_portfolio_lineage_detail as get_portfolio_lineage_detail_payload,
+    list_portfolio_lineages as list_portfolio_lineages_payload,
+)
 from services.portfolio_research_tools import (
     PortfolioResearchPlan,
     build_portfolio_research_options,
@@ -5502,6 +5506,90 @@ async def user_portfolio_snapshot(
         get_data_db(),
         securities_account_id=securities_account_id,
         equity_limit=equity_limit,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 组合 lineage（live / paper 组合账本，只读）
+# ---------------------------------------------------------------------------
+# 注意：``params_hash``（常见 12 位 hex）是组合 lineage 的标识，不是
+# ``portfolio_research_jobs`` 的组合研究方向任务 job_id（UUID）。参数扫描/
+# 回测复盘仍用 ``portfolio_research_jobs`` / ``portfolio_research_result``。
+
+
+@read_router.get("/portfolio/lineages", operation_id="portfolio_lineages", tags=[MCP_READ_TAG])
+async def hermes_portfolio_lineages(
+    user: dict = Depends(get_user_from_header_token),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """
+    列出当前用户的 live/paper 组合 lineage（按 strategy_template_id + params_hash 唯一）。
+
+    返回 params_hash、策略模板、execution_venue（live/paper）、标题与 narrative、
+    latest_plan_id、调仓周期、model_id、起止 base_date 等。
+
+    用于定位 ``params_hash``（如 ``ba63f7d7df87``）：它不是组合研究任务 job_id；
+    参数扫描任务请用 portfolio_research_jobs。随后用 portfolio_lineage_detail
+    读取该组合的净值曲线、最新持仓、成交与调仓计划。
+    """
+    return list_portfolio_lineages_payload(
+        get_trading_db_collections(),
+        get_db_collections(),
+        str(user["id"]),
+    )
+
+
+@read_router.get("/portfolio/lineage", operation_id="portfolio_lineage_detail", tags=[MCP_READ_TAG])
+async def hermes_portfolio_lineage_detail(
+    params_hash: Optional[str] = Query(
+        None, description="组合 lineage 的 params_hash（如 ba63f7d7df87）；与 plan_id 二选一"
+    ),
+    plan_id: Optional[str] = Query(
+        None, description="该 lineage 下任意 plan_id；与 params_hash 二选一"
+    ),
+    strategy_template_id: Optional[str] = Query(
+        None,
+        description="可选；当同一 params_hash 命中多个策略模板时用于消歧",
+    ),
+    start_date: Optional[str] = Query(None, description="权益曲线起始日 YYYYMMDD"),
+    end_date: Optional[str] = Query(None, description="权益曲线截止日 YYYYMMDD"),
+    equity_limit: int = Query(
+        120, ge=1, le=240, description="权益曲线最多返回最近 N 个交易日"
+    ),
+    include_positions: bool = Query(True, description="是否返回最新 paper 持仓快照"),
+    include_executions: bool = Query(True, description="是否返回 paper 成交记录"),
+    execution_limit: int = Query(
+        100, ge=1, le=300, description="成交记录最多返回最近 N 条"
+    ),
+    user: dict = Depends(get_user_from_header_token),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """
+    读取当前用户某个组合 lineage（live/paper）的只读账本明细。
+
+    输入 params_hash（如 ba63f7d7df87）或 plan_id。返回：
+    - portfolio：lineage 元信息 + narrative
+    - current_plan / params：最新计划、下次调仓日与关键参数
+    - equity：paper 权益曲线（date/equity/cash/market_value），可按日期过滤
+    - latest_positions：最新持仓、行业权重
+    - executions：paper 成交记录（最近 N 条，按时间升序）
+    - plans：调仓/监控计划历史
+
+    这是 paper/live 组合账本，不是参数扫描（组合研究任务用 portfolio_research_*）。
+    """
+    return get_portfolio_lineage_detail_payload(
+        get_trading_db_collections(),
+        get_db_collections(),
+        str(user["id"]),
+        params_hash=params_hash,
+        plan_id=plan_id,
+        strategy_template_id=strategy_template_id,
+        start_date=start_date,
+        end_date=end_date,
+        equity_limit=equity_limit,
+        include_positions=include_positions,
+        include_executions=include_executions,
+        execution_limit=execution_limit,
     )
 
 
