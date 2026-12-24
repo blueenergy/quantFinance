@@ -60,6 +60,7 @@ DEFAULT_MODULE_CATALOG = [
     {"key": "theme-lag-recommend", "title": "📌 主题补涨", "group": "screening", "order": 16, "description": "主题补涨候选（已关闭）。", "state": "closed", "quota": None},
     {"key": "daily-gold-picks", "title": "⭐ 每日金股", "group": "screening", "order": 17, "description": "每日金股推荐（已关闭）。", "state": "closed", "quota": None},
     {"key": "sector-concept", "title": "📈 概念板块", "group": "screening", "order": 18, "description": "概念板块的资金、涨幅与热度排行。", "state": "subscribable", "quota": None},
+    {"key": "concept-follow", "title": "🧭 概念跟涨预测", "group": "screening", "order": 18, "description": "基于盘中概念热度树预测 T+1 同概念成员跟涨潜力，并展示事后验证与样本可靠性（规则基线 v1，非交易信号）。", "state": "default", "quota": None},
     {"key": "hot-stock", "title": "🔥 热股分析", "group": "screening", "order": 19, "description": "热门个股的资金流向、情绪与题材归因。", "state": "subscribable", "quota": None},
     {"key": "etf", "title": "💰 ETF淘金", "group": "stock", "order": 20, "description": "ETF 份额、资金流与轮动机会。", "state": "subscribable", "quota": None},
     {"key": "earnings-hunter", "title": "🎯 财报猎手", "group": "stock", "order": 21, "description": "财报季的业绩超预期与预告信号。", "state": "subscribable", "quota": None},

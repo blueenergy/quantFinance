@@ -37,6 +37,7 @@ KNOWN_MAIN_TABS: List[tuple] = [
     ("theme-lag-recommend", False),
     ("daily-gold-picks", False),
     ("sector-concept", True),
+    ("concept-follow", False),
     ("hot-stock", True),
     ("etf", True),
     ("earnings-hunter", True),

@@ -394,6 +394,44 @@ def hot_topic_tree_eod_task(job_id: str = None):
         log.error("[HotTopicTree] 收盘定稿失败: %s", e, exc_info=True)
 
 
+def concept_follow_prediction_task(job_id: str = None):
+    """概念跟涨 T+1 预测（15:20）：基于收盘前的概念盘中热度树生成全成员候选池。
+
+    预测在 T 日盘后冻结，只依赖 T 日及之前的数据；T+1 验证由
+    ``concept_follow_validation_task`` 在 EOD 行情落库后执行。
+    """
+    job_id = job_id or "concept_follow_prediction"
+    if not _acquire_scheduler_job_lock(job_id, ttl_seconds=900):
+        log.info("[ConceptFollow] another scheduler instance owns prediction lock, skip")
+        return
+    try:
+        from services.concept_follow import run_daily_prediction
+
+        result = run_daily_prediction()
+        log.info("[ConceptFollow] 预测完成: %s", result)
+    except Exception as e:
+        log.error("[ConceptFollow] 预测失败: %s", e, exc_info=True)
+    finally:
+        _release_scheduler_job_lock(job_id)
+
+
+def concept_follow_validation_task(job_id: str = None):
+    """概念跟涨 T+1 验证（20:30）：扫描未验证预测，T+1 EOD 行情就绪后结算。"""
+    job_id = job_id or "concept_follow_validation"
+    if not _acquire_scheduler_job_lock(job_id, ttl_seconds=900):
+        log.info("[ConceptFollow] another scheduler instance owns validation lock, skip")
+        return
+    try:
+        from services.concept_follow import run_pending_validations
+
+        result = run_pending_validations()
+        log.info("[ConceptFollow] 验证完成: %s", result)
+    except Exception as e:
+        log.error("[ConceptFollow] 验证失败: %s", e, exc_info=True)
+    finally:
+        _release_scheduler_job_lock(job_id)
+
+
 def theme_registry_sync_task(job_id: str = None):
     """题材台账同步（16:45）：把题材树日度观测写入 finance.theme_observations /
     theme_registry，供跨日时间线、阶段标签与后续研究使用。
@@ -1046,6 +1084,8 @@ TASK_MAP = {
     'sector_concept_analysis_dc': generate_sector_concept_analysis_task,
     'hot_topic_tree_intraday': hot_topic_tree_intraday_task,
     'hot_topic_tree_eod': hot_topic_tree_eod_task,
+    'concept_follow_prediction': concept_follow_prediction_task,
+    'concept_follow_validation': concept_follow_validation_task,
     'theme_registry_sync': theme_registry_sync_task,
     'hot_stock_poll_ths': lambda: hot_stock_poll_task('ths'),
     'hot_stock_poll_dc': lambda: hot_stock_poll_task('dc'),
@@ -1130,6 +1170,22 @@ DEFAULT_SCHEDULES = {
         'type': "cron",
         'hour': 16,
         'minute': 20,
+        'day_of_week': 'mon-fri',
+        'is_active': True,
+    },
+    'concept_follow_prediction': {
+        'name': "概念跟涨 T+1 预测 (15:20)",
+        'type': "cron",
+        'hour': 15,
+        'minute': 20,
+        'day_of_week': 'mon-fri',
+        'is_active': True,
+    },
+    'concept_follow_validation': {
+        'name': "概念跟涨 T+1 验证 (20:30)",
+        'type': "cron",
+        'hour': 20,
+        'minute': 30,
         'day_of_week': 'mon-fri',
         'is_active': True,
     },

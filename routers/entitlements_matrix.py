@@ -55,6 +55,7 @@ _NAV_ROWS: List[Tuple[str, str, int]] = [
     ("china-macro", "🇨🇳 中国宏观", 18),
     ("us-rates", "🇺🇸 美国利率", 19),
     ("sector-concept", "📈 概念板块", 20),
+    ("concept-follow", "🧭 概念跟涨预测", 21),
     ("hot-stock", "🔥 热股分析", 30),
     ("etf", "💰 ETF淘金", 40),
     ("earnings-hunter", "🎯 财报猎手", 50),

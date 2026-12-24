@@ -454,6 +454,7 @@ def _assemble(
             "heat": round(max(_num(n.get("heat")) for n in items), 2),
             "children": [
                 {
+                    **({"code": n["code"]} if n.get("code") else {}),
                     "name": n["name"],
                     "heat": round(_num(n.get("heat")), 2),
                     "limit_up_count": _int(n.get("limit_up_count")),
@@ -854,6 +855,7 @@ def build_concept_intraday_tree(trade_date: str) -> Optional[Dict[str, Any]]:
                 "verified": True,
             })
         nodes.append({
+            "code": concept["code"],
             "name": concept["name"],
             "l1": concept["l1"] or "未分类",
             "heat": heat,
@@ -1360,6 +1362,7 @@ def build_eod_tree(trade_date: str) -> Optional[Dict[str, Any]]:
                 "verified": bool(driver_enabled and driver),
             })
         nodes.append({
+            "code": concept["code"],
             "name": concept["name"],
             "l1": concept["l1"] or "未分类",
             "heat": heat,

@@ -92,6 +92,7 @@ from routers.hk_valuation import router as hk_valuation_router
 from routers.x_influencer import router as x_influencer_router
 from routers.scheduler_admin import router as scheduler_admin_router
 from routers.sector_concept import router as sector_concept_router
+from routers.concept_follow import router as concept_follow_router
 from routers.hot_stock import router as hot_stock_router
 from routers.etf import router as etf_router
 from routers.etf_national_team import router as etf_national_team_router
@@ -328,6 +329,7 @@ app.include_router(hk_valuation_router, prefix="/api", tags=["港股估值"])
 app.include_router(x_influencer_router, prefix="/api", tags=["X大V情报"])
 app.include_router(scheduler_admin_router, prefix="/api/admin/scheduler", tags=["定时任务管理"])
 app.include_router(sector_concept_router, prefix="/api", tags=["板块与概念解析"])
+app.include_router(concept_follow_router, prefix="/api/concept-follow", tags=["概念跟涨预测"])
 app.include_router(hot_stock_router, prefix="/api", tags=["盘中热股捕捉"])
 app.include_router(etf_router, prefix="/api", tags=["ETF智能分析"])
 app.include_router(etf_national_team_router, prefix="/api", tags=["国家队ETF监控"])

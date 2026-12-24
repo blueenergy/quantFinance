@@ -285,7 +285,12 @@ def get_data_db():
         # Eastmoney concept intraday snapshots + limit-up stock concept map
         # (written by quant-data-engine run_concept_intraday_sync)
         "concept_board_intraday": data_db["concept_board_intraday"],
+        "concept_board_catalog": data_db["concept_board_catalog"],
         "concept_stock_map": data_db["concept_stock_map"],
+        # Concept follow-up T+1 predictions + post-hoc validation
+        # (written by quantFinance scheduler; read by /api/concept-follow)
+        "concept_follow_predictions": data_db["concept_follow_predictions"],
+        "concept_follow_validation": data_db["concept_follow_validation"],
         "theme_lag_candidates": data_db["theme_lag_candidates"],
         "theme_lag_candidate_validation": data_db["theme_lag_candidate_validation"],
         "daily_gold_snapshots": data_db["daily_gold_snapshots"],
