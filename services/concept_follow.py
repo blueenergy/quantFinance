@@ -1032,6 +1032,18 @@ def run_daily_prediction(
     if calendar is not None and not _is_open_day(calendar, td):
         return {"skipped": "not_open_day", "trade_date": td}
 
+    coll = _safe_data(data, PREDICTION_COLLECTION)
+    if coll is None:
+        return {"skipped": "no_collection", "trade_date": td}
+    existing = None
+    try:
+        existing = coll.find_one({"pred_date": td, "rule_version": RULE_VERSION})
+    except Exception:
+        existing = None
+    if existing:
+        # 预测在 T 日盘后冻结；重复触发不得用更晚到达的行情覆盖当日预测。
+        return {"skipped": "already_exists", "trade_date": td, "pred_date": td}
+
     from services.hot_topic_tree import build_concept_intraday_tree, load_tree
 
     tree = load_tree("concept_intraday", td)
@@ -1055,9 +1067,6 @@ def run_daily_prediction(
     )
     if not doc:
         return {"skipped": "no_candidates", "trade_date": td}
-    coll = _safe_data(data, PREDICTION_COLLECTION)
-    if coll is None:
-        return {"skipped": "no_collection", "trade_date": td}
     save_prediction_doc(coll, doc)
     return {
         "trade_date": td,

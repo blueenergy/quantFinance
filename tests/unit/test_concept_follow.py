@@ -404,3 +404,22 @@ def test_run_pending_validations_waits_for_tushare_eod_then_validates():
     res3 = cf.run_pending_validations(data=data, as_of_date="20261225", now=datetime(2026, 12, 25, 20, 32), min_price_rows=2)
     assert res3["validated"] == 0
     assert len(data["concept_follow_validation"].docs) == 1
+
+
+@pytest.mark.unit
+def test_run_daily_prediction_does_not_overwrite_frozen_prediction():
+    data = _DB()
+    data["trade_calendar"] = _calendar(["20261224"])
+    existing = {
+        "pred_date": "20261224",
+        "rule_version": cf.RULE_VERSION,
+        "generated_at": datetime(2026, 12, 24, 15, 20),
+        "candidate_count": 1,
+        "candidates": [{"symbol": "000001.SZ", "score": 1.0}],
+    }
+    data["concept_follow_predictions"] = _Coll([existing])
+    res = cf.run_daily_prediction(
+        "20261224", data=data, now=datetime(2026, 12, 24, 16, 30)
+    )
+    assert res["skipped"] == "already_exists"
+    assert data["concept_follow_predictions"].docs[0]["candidates"] == existing["candidates"]
