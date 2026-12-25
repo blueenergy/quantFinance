@@ -4,6 +4,7 @@
 """
 
 import jwt
+import logging
 import os
 from datetime import datetime, timedelta
 from typing import Any, Dict
@@ -25,12 +26,16 @@ from auth import (
     log_login_attempt,
     ACCESS_TOKEN_EXPIRE_MINUTES,
     issue_account_activation_jwt,
+    issue_refresh_token,
+    consume_refresh_token,
+    revoke_refresh_token,
     users_collection,
 )
 from services.captcha import create_captcha as create_captcha_challenge, verify_captcha
 
 from services.email_service import email_service
 
+_log = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -46,6 +51,28 @@ class ActivateAccountRequest(BaseModel):
 
 class ResendActivationRequest(BaseModel):
     email: EmailStr
+
+
+class RefreshTokenRequest(BaseModel):
+    refresh_token: str
+
+
+class LogoutRequest(BaseModel):
+    refresh_token: str
+
+
+def _build_user_response(user: dict) -> UserResponse:
+    return UserResponse(
+        id=user["id"],
+        username=user["username"],
+        email=user["email"],
+        full_name=user.get("full_name"),
+        is_active=user.get("is_active", True),
+        is_admin=user.get("is_admin", False),
+        service_level=user.get("service_level", "free"),
+        created_at=user["created_at"],
+        last_login=user.get("last_login"),
+    )
 
 
 @router.post("/register", response_model=UserResponse)
@@ -294,28 +321,60 @@ def login(user_data: UserLogin, request: Request):
     
     access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     access_token = create_access_token(
-        data={"sub": user["username"], "user_id": user["id"]}, 
+        data={"sub": user["username"], "user_id": user["id"]},
         expires_delta=access_token_expires
     )
-    
+
+    # 签发 refresh token（30 天可轮换）；失败不阻断登录
+    refresh_token = None
+    try:
+        refresh_token = issue_refresh_token(user, user_agent=user_agent)
+    except Exception:
+        _log.warning("issue_refresh_token failed for %s", user.get("username"), exc_info=True)
+
     # 准备用户响应数据
-    user_response = UserResponse(
-        id=user["id"],
-        username=user["username"],
-        email=user["email"],
-        full_name=user.get("full_name"),
-        is_active=user.get("is_active", True),
-        is_admin=user.get("is_admin", False),
-        service_level=user.get("service_level", "free"),
-        created_at=user["created_at"],
-        last_login=user.get("last_login")
-    )
-    
+    user_response = _build_user_response(user)
+
     return Token(
         access_token=access_token,
         token_type="bearer",
-        user=user_response
+        user=user_response,
+        refresh_token=refresh_token,
     )
+
+
+@router.post("/refresh", response_model=Token)
+def refresh_access_token(payload: RefreshTokenRequest):
+    """用 refresh token 换新 access token（轮换 refresh token；旧 token 立即失效）。"""
+    user = consume_refresh_token(payload.refresh_token)
+    if not user:
+        raise HTTPException(
+            status_code=401,
+            detail="登录已过期，请重新登录",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    access_token = create_access_token(
+        data={"sub": user["username"], "user_id": user["id"]},
+        expires_delta=access_token_expires,
+    )
+    new_refresh_token = issue_refresh_token(user, user_agent=user.get("user_agent"))
+    return Token(
+        access_token=access_token,
+        token_type="bearer",
+        user=_build_user_response(user),
+        refresh_token=new_refresh_token,
+    )
+
+
+@router.post("/logout")
+def logout(payload: LogoutRequest):
+    """撤销 refresh token（幂等；access token 仍会自然过期）。"""
+    try:
+        revoke_refresh_token(payload.refresh_token)
+    except Exception:
+        _log.warning("revoke_refresh_token failed on logout", exc_info=True)
+    return {"success": True, "message": "已退出登录"}
 
 
 @router.post("/token/refresh", response_model=Token)

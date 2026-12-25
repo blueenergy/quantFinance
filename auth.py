@@ -4,8 +4,11 @@
 """
 
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Optional, Tuple
+import hashlib
 import hmac
+import secrets
+from bson import ObjectId
 from fastapi import Depends, HTTPException, status, Header
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, EmailStr
@@ -26,6 +29,8 @@ SECRET_KEY = os.getenv("JWT_SECRET_KEY", "your-secret-key-change-in-production")
 ALGORITHM = "HS256"
 # 默认 8 小时，可通过环境变量 JWT_ACCESS_EXPIRE_MINUTES 调整
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("JWT_ACCESS_EXPIRE_MINUTES", "480"))
+# Refresh token 有效期（天），每次轮换后重新计时（滑动会话）
+REFRESH_TOKEN_EXPIRE_DAYS = int(os.getenv("JWT_REFRESH_EXPIRE_DAYS", "30"))
 # 邮箱验证 / 自助激活等邮件链接的 JWT 密钥（与 user_config 中邮件令牌共用此变量）
 EMAIL_VERIFICATION_SECRET = os.getenv(
     "EMAIL_VERIFICATION_SECRET", "email-verification-secret-change-in-production"
@@ -47,6 +52,7 @@ db = client[os.getenv("MONGO_DB", "finance")]
 users_collection = db.users
 login_logs_collection = db.login_logs
 admin_logs_collection = db.admin_logs
+refresh_tokens_collection = db.refresh_tokens
 
 class UserBase(BaseModel):
     username: str
@@ -79,6 +85,7 @@ class Token(BaseModel):
     access_token: str
     token_type: str
     user: UserResponse
+    refresh_token: Optional[str] = None
 
 class TokenData(BaseModel):
     username: Optional[str] = None
@@ -144,6 +151,118 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
     to_encode.update({"exp": expire})
     encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
     return encoded_jwt
+
+# ── Refresh tokens（不透明随机串，只存 SHA-256 哈希）────────────────────────
+# 文档：finance.refresh_tokens
+#   {token_hash, user_id, username, created_at, expires_at, revoked, revoked_at,
+#    last_used_at, user_agent}
+# 每次 /api/auth/refresh 轮换（旧 token 原子置 revoked）；过期靠 TTL 索引清理。
+
+_refresh_index_ready = False
+
+
+def _hash_refresh_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def ensure_refresh_token_indexes() -> None:
+    """幂等建索引（生产并发安全；测试里 FakeCollection 可 no-op）。"""
+    global _refresh_index_ready
+    if _refresh_index_ready:
+        return
+    try:
+        refresh_tokens_collection.create_index(
+            "token_hash", unique=True, name="uniq_refresh_token_hash"
+        )
+        refresh_tokens_collection.create_index("user_id", name="idx_refresh_token_user")
+        refresh_tokens_collection.create_index(
+            "expires_at", expireAfterSeconds=0, name="ttl_refresh_token_expires"
+        )
+        _refresh_index_ready = True
+    except Exception:
+        _log.warning("refresh token index setup failed", exc_info=True)
+
+
+def issue_refresh_token(user: dict, user_agent: Optional[str] = None) -> str:
+    """为用户签发一个新的 refresh token，返回原始串（只落库哈希）。"""
+    ensure_refresh_token_indexes()
+    now = datetime.utcnow()
+    raw = secrets.token_urlsafe(48)
+    user_id = str(user.get("id") or user.get("_id") or "")
+    doc = {
+        "token_hash": _hash_refresh_token(raw),
+        "user_id": user_id,
+        "username": user.get("username"),
+        "created_at": now,
+        "expires_at": now + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS),
+        "revoked": False,
+        "revoked_at": None,
+        "last_used_at": now,
+        "user_agent": (user_agent or "")[:200] or None,
+    }
+    refresh_tokens_collection.insert_one(doc)
+    return raw
+
+
+def consume_refresh_token(raw_token: str) -> Optional[dict]:
+    """原子消费一个 refresh token：有效则置 revoked 并返回用户 dict，否则 None。"""
+    if not raw_token:
+        return None
+    ensure_refresh_token_indexes()
+    now = datetime.utcnow()
+    doc = refresh_tokens_collection.find_one_and_update(
+        {
+            "token_hash": _hash_refresh_token(raw_token),
+            "revoked": False,
+            "expires_at": {"$gt": now},
+        },
+        {"$set": {"revoked": True, "revoked_at": now, "last_used_at": now}},
+    )
+    if not doc:
+        return None
+    user = None
+    try:
+        oid = ObjectId(doc.get("user_id"))
+        raw_user = users_collection.find_one({"_id": oid})
+        if raw_user:
+            user = dict(raw_user)
+            user["id"] = str(user["_id"])
+    except Exception:
+        user = None
+    if not user or not user.get("is_active", False):
+        return None
+    return user
+
+
+def revoke_refresh_token(raw_token: str) -> bool:
+    """撤销指定 refresh token（登出）。不存在/已撤销也返回 False，不报错。"""
+    if not raw_token:
+        return False
+    ensure_refresh_token_indexes()
+    result = refresh_tokens_collection.update_one(
+        {"token_hash": _hash_refresh_token(raw_token), "revoked": False},
+        {"$set": {"revoked": True, "revoked_at": datetime.utcnow()}},
+    )
+    return bool(getattr(result, "modified_count", 0))
+
+
+def revoke_all_refresh_tokens(
+    user_id: Optional[str] = None, username: Optional[str] = None
+) -> int:
+    """撤销某用户全部未撤销 refresh token（改密/停用/拒绝等）。"""
+    query = {"revoked": False}
+    if user_id:
+        query["user_id"] = str(user_id)
+    elif username:
+        query["username"] = username
+    else:
+        return 0
+    result = refresh_tokens_collection.update_many(
+        query,
+        {"$set": {"revoked": True, "revoked_at": datetime.utcnow()}},
+    )
+    return int(getattr(result, "modified_count", 0))
+
 
 async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
     """获取当前用户"""

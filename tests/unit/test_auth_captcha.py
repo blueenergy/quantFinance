@@ -74,6 +74,7 @@ def _patch_successful_auth(monkeypatch):
     monkeypatch.setattr(auth_routes, "authenticate_user", _authenticate)
     monkeypatch.setattr(auth_routes, "log_login_attempt", lambda **kwargs: None)
     monkeypatch.setattr(auth_routes, "create_access_token", lambda **kwargs: "test-token")
+    monkeypatch.setattr(auth_routes, "issue_refresh_token", lambda *args, **kwargs: "test-refresh-token")
     return calls
 
 

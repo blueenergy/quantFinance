@@ -3,7 +3,12 @@ from bson import ObjectId
 from fastapi import APIRouter, Depends, Query, HTTPException, Body
 from typing import List, Optional
 from pathlib import Path
-from auth import get_current_admin_user, log_admin_action, create_admin_user
+from auth import (
+    get_current_admin_user,
+    log_admin_action,
+    create_admin_user,
+    revoke_all_refresh_tokens,
+)
 from db import get_db_collections, get_analyzer_db, get_data_db
 from datetime import timedelta, datetime, timezone
 from utils.stock_utils import serialize_doc
@@ -386,7 +391,13 @@ def reject_user(
         
         if update_result.modified_count == 0:
             raise HTTPException(status_code=500, detail="更新用户状态失败")
-        
+
+        # 拒绝后撤销其 refresh token
+        try:
+            revoke_all_refresh_tokens(user_id=user_id)
+        except Exception:
+            pass
+
         # 记录管理员操作
         log_admin_action(
             admin_user=admin_user,
@@ -1012,7 +1023,14 @@ def update_user_status(
             raise HTTPException(status_code=404, detail="用户不存在")
         if result.modified_count == 0:
             raise HTTPException(status_code=400, detail="更新失败")
-        
+
+        # 禁用用户时撤销其全部 refresh token
+        if not is_active:
+            try:
+                revoke_all_refresh_tokens(user_id=user_id)
+            except Exception:
+                pass
+
         # 记录管理员操作
         action_detail = f"Set user active status to {is_active}"
         if is_active and target_user.get("approval_status") == "pending":

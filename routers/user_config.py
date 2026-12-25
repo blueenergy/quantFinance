@@ -15,6 +15,7 @@ from auth import (
     SECRET_KEY,
     ALGORITHM,
     EMAIL_VERIFICATION_SECRET,
+    revoke_all_refresh_tokens,
 )
 from models.all_models import UpdateLLMConfigRequest
 from bson.objectid import ObjectId
@@ -499,6 +500,10 @@ def reset_password(request: ResetPasswordRequest):
         )
         
         if result.modified_count > 0:
+            try:
+                revoke_all_refresh_tokens(username=username)
+            except Exception:
+                _log.warning("revoke refresh tokens after reset-password failed", exc_info=True)
             return {"success": True, "message": "密码重置成功，请使用新密码登录"}
         else:
             raise HTTPException(status_code=400, detail="密码重置失败，用户信息不匹配")
@@ -532,6 +537,10 @@ def change_user_password(
     )
     
     if result.modified_count > 0:
+        try:
+            revoke_all_refresh_tokens(user_id=current_user.get("id"), username=current_user.get("username"))
+        except Exception:
+            _log.warning("revoke refresh tokens after change-password failed", exc_info=True)
         return {"success": True, "message": "密码修改成功"}
     else:
         raise HTTPException(status_code=400, detail="密码修改失败")
