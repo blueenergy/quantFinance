@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from auth import get_current_active_user
 from db import data_db
+from services.module_registry import require_module
 from services.etf_national_team import (
     compute_curve,
     compute_entry_ladder,
@@ -16,6 +17,7 @@ from services.etf_national_team import (
 )
 
 router = APIRouter(prefix="/etf/national-team", tags=["etf-national-team"])
+MODULE_KEY = "national-team"
 
 
 @router.get("/dates", summary="国家队 ETF 可回放的交易日")
@@ -23,6 +25,7 @@ def get_national_team_dates(
     limit: int = Query(60, ge=1, le=240),
     current_user: dict = Depends(get_current_active_user),
 ):
+    require_module(current_user, MODULE_KEY)
     try:
         return {"success": True, "dates": list_trade_dates(data_db, limit=limit)}
     except Exception as exc:  # pragma: no cover
@@ -37,6 +40,7 @@ def get_national_team_history(
     limit: int = Query(60, ge=1, le=240),
     current_user: dict = Depends(get_current_active_user),
 ):
+    require_module(current_user, MODULE_KEY)
     try:
         return compute_history(data_db, as_of=as_of, limit=limit)
     except ValueError as exc:
@@ -56,6 +60,7 @@ def get_national_team_snapshot(
     current_user: dict = Depends(get_current_active_user),
 ):
     """Same-time volume ratio, breadth, tail concentration and share confirmation."""
+    require_module(current_user, MODULE_KEY)
     try:
         return compute_snapshot(data_db, trade_date=trade_date, as_of=as_of)
     except ValueError as exc:
@@ -79,6 +84,7 @@ def get_national_team_entry_ladder(
     current_user: dict = Depends(get_current_active_user),
 ):
     """Probability-based sizing ladder from the 2015+ accumulation episodes."""
+    require_module(current_user, MODULE_KEY)
     try:
         return compute_entry_ladder(data_db, trade_date=trade_date, index=index)
     except ValueError as exc:
@@ -96,6 +102,7 @@ def get_national_team_curve(
     as_of: Optional[str] = Query(None, description="HHMM; default latest bar"),
     current_user: dict = Depends(get_current_active_user),
 ):
+    require_module(current_user, MODULE_KEY)
     try:
         return compute_curve(data_db, code=code, trade_date=trade_date, as_of=as_of)
     except ValueError as exc:

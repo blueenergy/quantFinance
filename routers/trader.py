@@ -29,6 +29,7 @@ from services.live_equity import (
     list_account_equity,
     load_account_cash_flows,
 )
+from services.module_registry import require_module
 from services.trade_latency_metrics import build_trade_latency_rollup
 from services.trader_execution_upload import upsert_trader_execution
 from services.portfolio_live_snapshot import rebuild_live_snapshot_for_plan_guarded
@@ -894,6 +895,7 @@ def get_positions(
     current_user: dict = Depends(get_current_active_user)
 ):
     """Get current positions synced from quantTrader."""
+    require_module(current_user, "securities")
     try:
         collections = get_db_collections()
         data_collections = get_data_db()
@@ -1168,6 +1170,7 @@ def get_account(
     current_user: dict = Depends(get_current_active_user)
 ):
     """Get account balance and cash information."""
+    require_module(current_user, "securities")
     try:
         collections = get_db_collections()
         accounts_coll = collections["trader_accounts"]
@@ -1259,6 +1262,7 @@ def get_account_equity(
     built from the latest ``trader_accounts`` snapshot, so the dashboard can
     extend the curve intraday instead of waiting for the 16:00/21:30 EOD frames.
     """
+    require_module(current_user, "securities")
     try:
         collections = get_db_collections()
         user_id = current_user["id"]

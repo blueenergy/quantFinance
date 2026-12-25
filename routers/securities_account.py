@@ -10,6 +10,7 @@ from models.all_models import (
 )
 from auth import get_current_active_user
 from db import get_db_collections
+from services.module_registry import require_module
 from services.trading_readiness import account_trading_readiness, require_trading_ready
 
 router = APIRouter()
@@ -139,6 +140,7 @@ def _require_live_capable_broker(collections, broker: str) -> None:
 
 @router.get("/securities_accounts", response_model=list[SecuritiesAccountResponse])
 def list_accounts(current_user: dict = Depends(get_current_active_user)):
+    require_module(current_user, "securities")
     collections = get_db_collections()
     col: Collection = collections["securities_accounts"]
     docs = col.find({"user_id": str(current_user["id"])})

@@ -204,7 +204,7 @@ class TestCleanupPositionsEndpoint:
         monkeypatch.setattr(trader, "get_db_collections", mock_get_db_collections)
         
         # Override dependency
-        app.dependency_overrides[get_current_active_user] = lambda: {"id": "user_123"}
+        app.dependency_overrides[get_current_active_user] = lambda: {"id": "user_123", "entitlements": ["securities"]}
         
         yield
         
@@ -378,7 +378,7 @@ class TestSyncPositionsEndpoint:
         monkeypatch.setattr(trader, "get_db_collections", mock_get_db_collections)
         
         # Override dependency
-        app.dependency_overrides[get_current_active_user] = lambda: {"id": "user_123"}
+        app.dependency_overrides[get_current_active_user] = lambda: {"id": "user_123", "entitlements": ["securities"]}
         
         yield
         
@@ -499,7 +499,7 @@ class TestGetPositionsEndpoint:
         monkeypatch.setattr(trader, "get_data_db", mock_get_data_db)
         
         # Override dependency
-        app.dependency_overrides[get_current_active_user] = lambda: {"id": "user_123"}
+        app.dependency_overrides[get_current_active_user] = lambda: {"id": "user_123", "entitlements": ["securities"]}
         
         yield
         
@@ -568,7 +568,7 @@ def test_get_pending_signals_stamps_first_seen(monkeypatch):
         limit=50,
         include_submitted=False,
         x_quanttrader_worker_id="quantTrader:worker-1",
-        current_user={"id": "user_123"},
+        current_user={"id": "user_123", "entitlements": ["securities"]},
     )
 
     assert response["success"] is True
@@ -605,7 +605,7 @@ class TestCreateExecutionEndpoint:
             return fake_collections
 
         monkeypatch.setattr(trader, "get_db_collections", mock_get_db_collections)
-        app.dependency_overrides[get_current_active_user] = lambda: {"id": "user_123"}
+        app.dependency_overrides[get_current_active_user] = lambda: {"id": "user_123", "entitlements": ["securities"]}
 
         self.rebuild_calls = []
 
@@ -666,7 +666,7 @@ class TestCreateExecutionEndpoint:
                 "status": "filled",
                 "timestamp": 1_700_000_000,
             },
-            current_user={"id": "user_123"},
+            current_user={"id": "user_123", "entitlements": ["securities"]},
         )
 
         assert response["success"] is True
@@ -703,7 +703,7 @@ class TestCreateExecutionEndpoint:
                 "status": "submitted",
                 "timestamp": 1_700_000_000,
             },
-            current_user={"id": "user_123"},
+            current_user={"id": "user_123", "entitlements": ["securities"]},
         )
 
         assert response["success"] is True
@@ -732,7 +732,7 @@ def test_get_trade_latency_rollup_endpoint_passes_filters(monkeypatch):
         until=200.0,
         limit=100,
         include_orders=False,
-        current_user={"id": "user_123"},
+        current_user={"id": "user_123", "entitlements": ["securities"]},
     )
 
     assert response["success"] is True
@@ -791,7 +791,7 @@ def test_cleanup_positions_endpoint_integration(monkeypatch):
     monkeypatch.setattr(trader, "get_db_collections", mock_get_db_collections)
     
     # Override dependency
-    app.dependency_overrides[get_current_active_user] = lambda: {"id": "user_123"}
+    app.dependency_overrides[get_current_active_user] = lambda: {"id": "user_123", "entitlements": ["securities"]}
     
     try:
         client = TestClient(app)
@@ -855,7 +855,7 @@ class TestMultiAccountScoping:
         }
         monkeypatch.setattr(trader, "get_db_collections", lambda: fake_collections)
         monkeypatch.setattr(trader, "get_data_db", lambda: {"stock_info": self.stock_info_coll})
-        app.dependency_overrides[get_current_active_user] = lambda: {"id": "user_123"}
+        app.dependency_overrides[get_current_active_user] = lambda: {"id": "user_123", "entitlements": ["securities"]}
         yield
         app.dependency_overrides = {}
 
@@ -932,7 +932,7 @@ def test_positions_use_market_quote_for_manual_book(monkeypatch):
         trader, "get_db_collections", lambda: {"trader_positions": positions_coll}
     )
     monkeypatch.setattr(trader, "get_data_db", lambda: data)
-    app.dependency_overrides[get_current_active_user] = lambda: {"id": "user_123"}
+    app.dependency_overrides[get_current_active_user] = lambda: {"id": "user_123", "entitlements": ["securities"]}
     try:
         response = TestClient(app).get(
             "/api/trader/positions",
@@ -1008,7 +1008,7 @@ def test_manual_account_overview_is_revalued_with_market_quote(monkeypatch):
         lambda: {"trader_accounts": accounts_coll, "trader_positions": positions_coll},
     )
     monkeypatch.setattr(trader, "get_data_db", lambda: data)
-    app.dependency_overrides[get_current_active_user] = lambda: {"id": "user_123"}
+    app.dependency_overrides[get_current_active_user] = lambda: {"id": "user_123", "entitlements": ["securities"]}
     try:
         response = TestClient(app).get(
             "/api/trader/account",

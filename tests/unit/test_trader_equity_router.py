@@ -76,7 +76,7 @@ def test_get_account_equity_filters_account_and_dates(monkeypatch):
         securities_account_id="acct-1",
         start_date="2025-06-04",
         end_date=None,
-        current_user={"id": "user-1"},
+        current_user={"id": "user-1", "entitlements": ["securities"]},
     )
 
     assert response["success"] is True
@@ -131,7 +131,7 @@ def test_get_account_equity_appends_live_intraday_point(monkeypatch):
         securities_account_id="acct-1",
         start_date=None,
         end_date=None,
-        current_user={"id": "user-1"},
+        current_user={"id": "user-1", "entitlements": ["securities"]},
     )
 
     assert response["success"] is True
@@ -151,7 +151,7 @@ def test_get_account_equity_skips_live_point_outside_date_range(monkeypatch):
         securities_account_id="acct-1",
         start_date=None,
         end_date="2026-11-06",
-        current_user={"id": "user-1"},
+        current_user={"id": "user-1", "entitlements": ["securities"]},
     )
 
     assert all(row.get("is_intraday") is not True for row in response["data"])
@@ -174,7 +174,7 @@ def test_create_list_delete_cash_flow(monkeypatch):
             amount=30000,
             note="入金",
         ),
-        current_user={"id": "user-1"},
+        current_user={"id": "user-1", "entitlements": ["securities"]},
     )
     assert created["success"] is True
     assert created["data"]["date"] == "20261112"
@@ -185,14 +185,14 @@ def test_create_list_delete_cash_flow(monkeypatch):
         securities_account_id="acct-1",
         start_date=None,
         end_date=None,
-        current_user={"id": "user-1"},
+        current_user={"id": "user-1", "entitlements": ["securities"]},
     )
     assert len(listed["data"]) == 1
     assert listed["data"][0]["note"] == "入金"
 
     deleted = trader.delete_cash_flow(
         flow_id=created["data"]["_id"],
-        current_user={"id": "user-1"},
+        current_user={"id": "user-1", "entitlements": ["securities"]},
     )
     assert deleted["success"] is True
     assert collections["trader_cash_flows"].docs == []
