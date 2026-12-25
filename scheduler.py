@@ -936,11 +936,26 @@ def national_team_alert_task():
             )
             return
 
-        evaluate_snapshot(
+        result = evaluate_snapshot(
             snapshot,
             db["national_team_alert_state"],
             close=close,
         )
+        if result.get("sent"):
+            try:
+                from db import get_db_collections
+                from services.event_notifications import notify_national_team_signal
+
+                notify_result = notify_national_team_signal(
+                    get_db_collections(), snapshot, close=close
+                )
+                log.info("[NationalTeamAlert] user notifications: %s", notify_result)
+            except Exception as notify_exc:  # noqa: BLE001 - DingTalk already sent
+                log.error(
+                    "[NationalTeamAlert] user notification failed: %s",
+                    notify_exc,
+                    exc_info=True,
+                )
     except Exception as exc:
         log.error("[NationalTeamAlert] failed: %s", exc, exc_info=True)
     finally:
@@ -983,6 +998,92 @@ def market_stress_alert_task():
         log.info("[MarketStressAlert] %s", result)
     except Exception as exc:  # noqa: BLE001 - never kill the scheduler thread
         log.error("[MarketStressAlert] failed: %s", exc, exc_info=True)
+    finally:
+        _release_scheduler_job_lock(job_id)
+
+
+def watchlist_mover_alert_task():
+    """Push watchlist intraday movers to users' mobile notification center."""
+    from db import data_db, db, get_db_collections, realtime_db
+    from services.event_notifications import (
+        WATCHLIST_ALERT_STATE,
+        scan_watchlist_movers,
+    )
+
+    job_id = "watchlist_mover_alert"
+    if not _acquire_scheduler_job_lock(job_id, ttl_seconds=120):
+        return
+    try:
+        now = datetime.now()
+        if now.weekday() >= 5:
+            return
+        result = scan_watchlist_movers(
+            get_db_collections(),
+            data_db,
+            realtime_db,
+            db[WATCHLIST_ALERT_STATE],
+            now=now,
+        )
+        if result.get("notified") or result.get("skipped") != "outside_session":
+            log.info("[WatchlistMover] %s", result)
+    except Exception as exc:  # noqa: BLE001 - never kill the scheduler thread
+        log.error("[WatchlistMover] failed: %s", exc, exc_info=True)
+    finally:
+        _release_scheduler_job_lock(job_id)
+
+
+def portfolio_risk_alert_task():
+    """Push holdings unrealized-loss threshold alerts to users."""
+    from db import data_db, db, get_db_collections
+    from services.event_notifications import (
+        PORTFOLIO_RISK_ALERT_STATE,
+        scan_portfolio_risks,
+    )
+
+    job_id = "portfolio_risk_alert"
+    if not _acquire_scheduler_job_lock(job_id, ttl_seconds=240):
+        return
+    try:
+        now = datetime.now()
+        if now.weekday() >= 5:
+            return
+        result = scan_portfolio_risks(
+            get_db_collections(),
+            db[PORTFOLIO_RISK_ALERT_STATE],
+            data_db=data_db,
+            now=now,
+        )
+        if result.get("notified") or result.get("skipped") != "outside_session":
+            log.info("[PortfolioRisk] %s", result)
+    except Exception as exc:  # noqa: BLE001 - never kill the scheduler thread
+        log.error("[PortfolioRisk] failed: %s", exc, exc_info=True)
+    finally:
+        _release_scheduler_job_lock(job_id)
+
+
+def daily_report_push_task():
+    """Send the daily close report to users whose configured time arrived."""
+    from db import analyzer_db, data_db, db, get_db_collections
+    from services.event_notifications import DAILY_REPORT_STATE, send_daily_reports
+
+    job_id = "daily_report_push"
+    if not _acquire_scheduler_job_lock(job_id, ttl_seconds=240):
+        return
+    try:
+        now = datetime.now()
+        if now.weekday() >= 5:
+            return
+        result = send_daily_reports(
+            get_db_collections(),
+            data_db,
+            analyzer_db,
+            db[DAILY_REPORT_STATE],
+            now=now,
+        )
+        if result.get("sent") or result.get("skipped") not in (None, "outside_window"):
+            log.info("[DailyReportPush] %s", result)
+    except Exception as exc:  # noqa: BLE001 - never kill the scheduler thread
+        log.error("[DailyReportPush] failed: %s", exc, exc_info=True)
     finally:
         _release_scheduler_job_lock(job_id)
 
@@ -1107,6 +1208,9 @@ TASK_MAP = {
     'trade_fill_notify': trade_fill_notify_task,
     'national_team_alert': national_team_alert_task,
     'market_stress_alert': market_stress_alert_task,
+    'watchlist_mover_alert': watchlist_mover_alert_task,
+    'portfolio_risk_alert': portfolio_risk_alert_task,
+    'daily_report_push': daily_report_push_task,
     'live_plan_auto_publish': live_plan_auto_publish_task,
     'data_catalog_snapshot': data_catalog_snapshot_task,
 }
@@ -1324,6 +1428,30 @@ DEFAULT_SCHEDULES = {
         'type': "cron",
         'hour': '9-15',
         'minute': '*',
+        'day_of_week': 'mon-fri',
+        'is_active': True,
+    },
+    'watchlist_mover_alert': {
+        'name': "自选异动提醒 (交易时段每1分钟)",
+        'type': "cron",
+        'hour': '9-15',
+        'minute': '*',
+        'day_of_week': 'mon-fri',
+        'is_active': True,
+    },
+    'portfolio_risk_alert': {
+        'name': "持仓风险提醒 (交易时段每5分钟)",
+        'type': "cron",
+        'hour': '9-15',
+        'minute': '*/5',
+        'day_of_week': 'mon-fri',
+        'is_active': True,
+    },
+    'daily_report_push': {
+        'name': "收盘日报推送 (16-23点每5分钟)",
+        'type': "cron",
+        'hour': '16-23',
+        'minute': '*/5',
         'day_of_week': 'mon-fri',
         'is_active': True,
     },

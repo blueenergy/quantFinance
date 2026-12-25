@@ -90,6 +90,15 @@ def test_build_payload_maps_type_to_tab_and_truncates():
     assert len(payload["body"]) == web_push.MAX_BODY_CHARS
 
 
+def test_event_notification_types_map_to_categories_and_tabs():
+    assert web_push.category_for_type("national_team") == "signal"
+    assert web_push.category_for_type("watchlist_mover") == "signal"
+    assert web_push.category_for_type("portfolio_risk") == "signal"
+    assert web_push.build_push_payload({"type": "national_team"})["url"] == "/m/?tab=national-team"
+    assert web_push.build_push_payload({"type": "watchlist_mover"})["url"] == "/m/?tab=watchlist"
+    assert web_push.build_push_payload({"type": "portfolio_risk"})["url"] == "/m/?tab=portfolio"
+
+
 def test_build_payload_unknown_type_opens_notification_center():
     payload = web_push.build_push_payload({"type": "system_alert", "title": "告警", "message": "m"})
     assert payload["url"] == "/m/?tab=me&view=notifications"
