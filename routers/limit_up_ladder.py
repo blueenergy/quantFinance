@@ -13,8 +13,13 @@ from db import get_db_collections, get_analyzer_db, get_data_db
 from bson import ObjectId
 from services.ladder_daily import build_daily_ladder_payload
 from services.analysis_tasks import build_task_doc
+from services.module_registry import require_module
 
 router = APIRouter(prefix="/ladder", tags=["Limit-Up Ladder"])
+
+
+def _require_ladder_access(user: dict) -> None:
+    require_module(user, "limit-up-ladder")
 
 class FeedbackRequest(BaseModel):
     date: str
@@ -56,6 +61,7 @@ def serialize_doc(doc: dict) -> dict:
 @router.get("/daily", summary="获取每日连板天梯")
 async def get_daily_ladder(
     date: str = Query(None, description="日期 YYYYMMDD，默认今天"),
+    lite: bool = Query(False, description="精简模式：省略逐股 AI 归因等大字段"),
     current_user: dict = Depends(get_current_active_user)
 ):
     """获取指定日期的连板天梯数据
@@ -63,7 +69,8 @@ async def get_daily_ladder(
     返回按梯队分类的涨停股票，以及情绪指标
     如果指定日期无数据，自动回退到最近有数据的交易日
     """
-    return build_daily_ladder_payload(date)
+    _require_ladder_access(current_user)
+    return build_daily_ladder_payload(date, lite=lite)
 
 
 @router.get("/compare", summary="历史对比")
@@ -76,6 +83,7 @@ async def compare_ladder(
     
     追踪晋级、断板和新进首板
     """
+    _require_ladder_access(current_user)
     data_collections = get_data_db()
     daily_col = data_collections["daily_limit_up"]
     
@@ -175,6 +183,7 @@ async def get_sector_ranking(
     
     返回主线板块和板块详细统计
     """
+    _require_ladder_access(current_user)
     data_collections = get_data_db()
     sector_col = data_collections["sector_flow"]
     ladder_col = data_collections["limit_up_ladder"]
@@ -243,6 +252,7 @@ async def get_indicators(
     
     返回情绪得分、晋级率、炸板率等
     """
+    _require_ladder_access(current_user)
     data_collections = get_data_db()
     ladder_col = data_collections["limit_up_ladder"]
     
@@ -331,6 +341,7 @@ async def get_history(
     
     用于分析趋势
     """
+    _require_ladder_access(current_user)
     data_collections = get_data_db()
     ladder_col = data_collections["limit_up_ladder"]
     
@@ -354,6 +365,7 @@ async def get_reasoning_detail(
     current_user: dict = Depends(get_current_active_user)
 ):
     """获取指定股票的 AI 归因详情和新闻上下文"""
+    _require_ladder_access(current_user)
     if not date:
         date = datetime.now().strftime("%Y%m%d")
         
@@ -381,6 +393,7 @@ async def submit_reasoning_feedback(
     current_user: dict = Depends(get_current_active_user)
 ):
     """提取用户的反馈，创建高优先级的分析任务"""
+    _require_ladder_access(current_user)
     collections = get_db_collections()
     tasks_col = collections["analysis_tasks"]
     
@@ -424,6 +437,7 @@ async def get_limit_up_narrative(
     数据来源：``quant_analyzer.limit_up_daily_narrative``，由
     ``run_limit_up_narrative`` 任务入队、quantAnalyzer 消费后写入。
     """
+    _require_ladder_access(current_user)
     _analyzer_cols = get_analyzer_db()
     data_db = get_data_db()
     narrative_col = _analyzer_cols["limit_up_daily_narrative"]

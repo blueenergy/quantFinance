@@ -15,6 +15,7 @@ from utils.stock_utils import serialize_doc
 from bson import ObjectId
 from services.analysis_tasks import build_task_doc
 from services.global_market_info import fetch_symbol_info
+from services.module_registry import require_module
 import logging
 
 router = APIRouter()
@@ -961,6 +962,7 @@ async def get_global_analysis(
     默认可显著减小响应体：``market_data`` 中仅保留 GlobalMarketBrief 模板用到的代码，
     以降低 ``serialize_doc`` / JSON 与网络耗时（Mongo 仍读取整文档；若需全量请传 ``full=true``）。
     """
+    require_module(current_user, "global-market-brief")
     try:
         # Primary-only source: quant_analyzer.global_analysis.
         # Intentionally do NOT fallback to finance.analysis_tasks so data issues surface early.
@@ -992,7 +994,7 @@ async def get_global_analysis(
 
 @router.get("/global-analysis/summary")
 async def get_global_analysis_summary(current_user: dict = Depends(get_current_active_user)):
-    _ = current_user
+    require_module(current_user, "global-market-brief")
     try:
         doc = get_analyzer_db()["global_analysis"].find_one(sort=[("_id", -1)])
         if not doc:
@@ -1040,7 +1042,7 @@ async def get_global_analysis_summary(current_user: dict = Depends(get_current_a
 @router.get("/global-market-dashboard")
 async def get_global_market_dashboard(current_user: dict = Depends(get_current_active_user)):
     """GlobalMarketBrief 仪表盘：返回 MongoDB 中最新同步的全球行情（与 AI 分析报告解耦）。"""
-    _ = current_user
+    require_module(current_user, "global-market-brief")
     payload = read_global_market_dashboard_from_db()
     if payload.get("success"):
         return {"success": True, "data": payload}
@@ -1454,12 +1456,80 @@ def fetch_spectrum_minute_rows(
     return list(collection.find(query, projection).sort('trade_date', 1))
 
 
+def _sample_spectrum_rows(rows: List[Dict[str, Any]], max_points: int) -> List[Dict[str, Any]]:
+    if len(rows) <= max_points or max_points <= 1:
+        return rows
+    step = (len(rows) - 1) / float(max_points - 1)
+    positions = sorted({int(round(i * step)) for i in range(max_points)} | {len(rows) - 1})
+    return [rows[i] for i in positions]
+
+
+def _compact_spectrum_minute_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    raw_time = str(row.get("trade_date") or row.get("snapshot_time") or "")
+    return {
+        "time": raw_time,
+        "yang": _num_or_none(row.get("yang_spectrum")),
+        "above": _num_or_none(row.get("above_ma_count")),
+        "below": _num_or_none(row.get("below_ma_count")),
+        "total": _num_or_none(row.get("total_stocks")),
+    }
+
+
+def _latest_spectrum_minute_payload(rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not rows:
+        return None
+    row = rows[-1]
+    raw_time = str(row.get("trade_date") or row.get("snapshot_time") or "")
+    return {
+        "time": raw_time,
+        "snapshot_time": row.get("snapshot_time"),
+        "yang_spectrum": _num_or_none(row.get("yang_spectrum")),
+        "yin_spectrum": _num_or_none(row.get("yin_spectrum")),
+        "above_ma_count": int(row.get("above_ma_count") or 0),
+        "below_ma_count": int(row.get("below_ma_count") or 0),
+        "total_stocks": int(row.get("total_stocks") or 0),
+        "distribution": row.get("distribution") or {},
+        "ma_period": row.get("ma_period"),
+        "granularity": row.get("granularity"),
+        "source_mode": row.get("source_mode"),
+        "quality_passed": row.get("quality_passed"),
+        "coverage_ratio": _num_or_none(row.get("coverage_ratio")),
+    }
+
+
+def fetch_spectrum_minute_compact(
+    start_time: str,
+    end_time: str,
+    ma_period: int = 5,
+    max_points: int = 48,
+) -> Dict[str, Any]:
+    """Compact intraday spectrum payload: sampled series + latest full snapshot."""
+    rows = fetch_spectrum_minute_rows(
+        start_time, end_time, ma_period, include_extended=True
+    )
+    rows = sorted(
+        rows,
+        key=lambda row: str(row.get("trade_date") or row.get("snapshot_time") or ""),
+    )
+    sampled = _sample_spectrum_rows(rows, max_points)
+    return {
+        "data": [_compact_spectrum_minute_row(row) for row in sampled],
+        "latest": _latest_spectrum_minute_payload(rows),
+        "count": len(rows),
+        "ma_period": ma_period,
+        "start_time": start_time,
+        "end_time": end_time,
+    }
+
+
 @router.get('/market-spectrum', summary="获取市场阴阳谱数据", tags=["Market"])
 def get_market_spectrum(
     start_date: str = Query(..., description="开始日期,格式YYYYMMDD"),
     end_date: str = Query(..., description="结束日期,格式YYYYMMDD"),
-    ma_period: int = Query(5, ge=2, le=30, description="均线周期,默认5")
+    ma_period: int = Query(5, ge=2, le=30, description="均线周期,默认5"),
+    current_user: dict = Depends(get_current_active_user),
 ):
+    require_module(current_user, "spectrum")
     return {
         "data": fetch_spectrum_rows(
             start_date, end_date, ma_period, include_distribution=True
@@ -2231,6 +2301,8 @@ def get_market_spectrum_minute(
     start_time: str = Query(..., description="开始时间,格式YYYYMMDDHHMM"),
     end_time: str = Query(..., description="结束时间,格式YYYYMMDDHHMM"),
     ma_period: int = Query(5, description="均线周期,默认5"),
+    compact: bool = Query(False, description="精简模式：降采样序列 + 最新快照"),
+    current_user: dict = Depends(get_current_active_user),
 ):
     """获取实时日K阴阳谱数据.
 
@@ -2243,6 +2315,9 @@ def get_market_spectrum_minute(
       - above_ma_count / below_ma_count
       - ma_period, granularity
     """
+    require_module(current_user, "realtime-spectrum")
+    if compact:
+        return fetch_spectrum_minute_compact(start_time, end_time, ma_period)
     data = fetch_spectrum_minute_rows(
         start_time, end_time, ma_period, include_extended=True
     )

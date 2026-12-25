@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -18,9 +19,14 @@ import numpy as np
 import pandas as pd
 from fastapi import APIRouter, Depends, Query
 from pymongo import DESCENDING
+from pymongo.collection import Collection as PyMongoCollection
 
 from auth import get_current_active_user
-from db import realtime_db
+from db import get_data_db, realtime_db
+from services.module_registry import require_module
+from services.trading_calendar import OPEN_FLAG_VALUES
+
+log = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -107,14 +113,68 @@ def _latest_date(level: str) -> str:
     return raw[:8] if len(raw) >= 8 else ""
 
 
+def _pick_existing_dates(level: str, dates: Sequence[str]) -> List[str]:
+    """Keep candidate trade dates that actually have snapshots for ``level``.
+
+    One ``find_one`` per date uses the ``trade_date + level`` index prefix and is
+    far cheaper than ``distinct("trade_date")`` over the 10M+ row collection.
+    """
+    found: List[str] = []
+    for raw in dates:
+        day = str(raw or "")[:8]
+        if len(day) != 8:
+            continue
+        doc = _SECTOR_STRENGTH.find_one(
+            {"trade_date": day, "level": level}, {"_id": 1}
+        )
+        if doc:
+            found.append(day)
+    return sorted(set(found))
+
+
+def _calendar_trade_dates(latest: str) -> List[str]:
+    """Open SSE trade dates <= latest (descending), read from trade_calendar."""
+    if not isinstance(_SECTOR_STRENGTH, PyMongoCollection):
+        return []
+    if not latest:
+        return []
+    try:
+        calendar = get_data_db().get("trade_calendar")
+        if calendar is None:
+            return []
+        values = calendar.distinct(
+            "trade_date",
+            {
+                "exchange": "SSE",
+                "is_open": {"$in": list(OPEN_FLAG_VALUES)},
+                "trade_date": {"$lte": latest},
+            },
+        )
+        return sorted(
+            {str(v)[:8] for v in values if v and len(str(v)) >= 8},
+            reverse=True,
+        )
+    except Exception as exc:  # noqa: BLE001 - fall back to the legacy distinct path
+        log.warning("market_intraday calendar lookup failed: %s", exc)
+        return []
+
+
 def _available_dates(level: str) -> List[str]:
     now = time.monotonic()
     hit = _DATES_CACHE.get(level)
     if hit and now - hit[0] < DATES_TTL_SECONDS:
         return hit[1]
-    values = _SECTOR_STRENGTH.distinct("trade_date", {"level": level})
-    clean = sorted({str(v)[:8] for v in values if v and len(str(v)) >= 8})
-    clean = clean[-MAX_DAYS:]
+
+    latest = _latest_date(level)
+    clean: List[str] = []
+    candidates = _calendar_trade_dates(latest)
+    if candidates:
+        # Only inspect the most recent rows; MAX_DAYS capped to protect latency.
+        clean = _pick_existing_dates(level, candidates[: MAX_DAYS * 2])[-MAX_DAYS:]
+    if not clean:
+        values = _SECTOR_STRENGTH.distinct("trade_date", {"level": level})
+        clean = sorted({str(v)[:8] for v in values if v and len(str(v)) >= 8})
+        clean = clean[-MAX_DAYS:]
     _DATES_CACHE[level] = (now, clean)
     return clean
 
@@ -247,6 +307,36 @@ def _series_or_empty(
         return [None] * len(times)
     values = frame.reindex(times)[column].tolist()
     return [_round_or_none(v, digits) for v in values]
+
+
+def _sample_positions(length: int, max_points: int) -> List[int]:
+    if length <= 0:
+        return []
+    if max_points <= 1 or length <= max_points:
+        return list(range(length))
+    step = (length - 1) / float(max_points - 1)
+    picked = sorted({int(round(i * step)) for i in range(max_points)} | {length - 1})
+    return picked
+
+
+def _compact_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(summary)
+    out["top"] = list(summary.get("top") or [])[:3]
+    out["bottom"] = list(summary.get("bottom") or [])[:3]
+    out["weak_to_strong"] = list(summary.get("weak_to_strong") or [])[:5]
+    out["strong_to_weak"] = list(summary.get("strong_to_weak") or [])[:5]
+    return out
+
+
+def _compact_breadth(breadth: Dict[str, Any], max_points: int = 40) -> Dict[str, Any]:
+    times = list(breadth.get("times") or [])
+    positions = _sample_positions(len(times), max_points)
+    out: Dict[str, Any] = {"times": [times[i] for i in positions]}
+    for key in ("yang5", "yang30"):
+        values = breadth.get(key)
+        if isinstance(values, list):
+            out[key] = [values[i] if i < len(values) else None for i in positions]
+    return out
 
 
 def _sector_payload(
@@ -394,10 +484,17 @@ def _summary(
     }
 
 
-def _build_payload(date: str, level: str, ma_period: int) -> Dict[str, Any]:
-    available = _available_dates(level)
-    if not date:
-        date = _latest_date(level)
+def _build_payload(date: str, level: str, ma_period: int, compact: bool = False) -> Dict[str, Any]:
+    if compact:
+        # Compact callers never use available_dates; skipping it avoids the
+        # expensive distinct() on the huge realtime_sector_strength collection.
+        available: List[str] = []
+        if not date:
+            date = _latest_date(level)
+    else:
+        available = _available_dates(level)
+        if not date:
+            date = _latest_date(level)
     if not date:
         return {
             "success": True,
@@ -482,15 +579,39 @@ def _build_payload(date: str, level: str, ma_period: int) -> Dict[str, Any]:
             "total30": breadth_series(30, "total_stocks"),
         }
 
-    sectors_payload = [
-        _sector_payload(code, names.get(code, code), times, score, chg30, positive, above_ma, avg_pct)
-        for code in sectors
-    ]
     # 宽基盘中：独立 9 个指数之间的横截面分；数据未接入时为空数组
     indices_payload = _build_indices(_load_index_rows(date), times)
     # 前端默认按最新分排序；这里保留代码顺序作为「固定顺序」
     summary = _summary(df, score, chg30, names, times)
 
+    if compact:
+        compact_breadth = _compact_breadth(breadth)
+        return {
+            "success": True,
+            "date": date,
+            "as_of": times[-1],
+            "times": compact_breadth.get("times", []),
+            "sectors": [],
+            "indices": [
+                {
+                    "code": item["code"],
+                    "name": item["name"],
+                    "latest": item.get("latest"),
+                    "latest_pct_chg": item.get("latest_pct_chg"),
+                }
+                for item in indices_payload
+            ],
+            "breadth": compact_breadth,
+            "summary": _compact_summary(summary),
+            "available_dates": [],
+            "meta": _meta(level, ma_period),
+            "compact": True,
+        }
+
+    sectors_payload = [
+        _sector_payload(code, names.get(code, code), times, score, chg30, positive, above_ma, avg_pct)
+        for code in sectors
+    ]
     return {
         "success": True,
         "date": date,
@@ -520,23 +641,30 @@ def _meta(level: str, ma_period: int) -> Dict[str, Any]:
     }
 
 
-def _cached_payload(date: str, level: str, ma_period: int) -> Dict[str, Any]:
+def _cached_payload(date: str, level: str, ma_period: int, compact: bool = False) -> Dict[str, Any]:
     resolved = date or _latest_date(level)
-    key = f"{resolved}:{level}:{ma_period}"
+    key = f"{resolved}:{level}:{ma_period}" + (":compact" if compact else "")
     now = time.monotonic()
     hit = _CACHE.get(key)
     if hit and now - hit[0] < CACHE_TTL_SECONDS:
         return hit[1]
-    payload = _build_payload(resolved, level, ma_period)
+    payload = _build_payload(resolved, level, ma_period, compact=compact)
     _CACHE[key] = (now, payload)
     return payload
 
 
+def get_compact_intraday(date: str = "", level: str = "L1", ma_period: int = 5) -> Dict[str, Any]:
+    """Compact intraday payload for the mobile aggregate endpoints."""
+    return _cached_payload(date, level, ma_period, compact=True)
+
+
 @router.get("/intraday")
 def get_intraday(
-    current_user: Dict = Depends(get_current_active_user),  # noqa: ARG001
+    current_user: Dict = Depends(get_current_active_user),
     date: str = Query("", max_length=8, description="YYYYMMDD；留空取最新有快照的交易日"),
     level: str = Query("L1", pattern="^L[12]$", description="申万层级"),
     ma_period: int = Query(5, ge=2, le=30, description="均线周期；当前数据有 5 / 30"),
+    compact: bool = Query(False, description="精简模式：仅摘要 + 降采样广度 + 指数最新值"),
 ):
-    return _cached_payload(date, level, ma_period)
+    require_module(current_user, "market-intraday")
+    return _cached_payload(date, level, ma_period, compact=compact)

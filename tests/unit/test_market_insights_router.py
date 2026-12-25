@@ -9,7 +9,7 @@ from auth import get_current_active_user
 def _client() -> TestClient:
     app = FastAPI()
     app.include_router(market_insights.router, prefix="/api")
-    app.dependency_overrides[get_current_active_user] = lambda: {"id": "u1", "is_active": True}
+    app.dependency_overrides[get_current_active_user] = lambda: {"id": "u1", "is_active": True, "entitlements": ["market-insights"]}
     return TestClient(app)
 
 

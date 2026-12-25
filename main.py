@@ -107,6 +107,7 @@ from routers.analysis_tasks import router as analysis_tasks_router
 from routers.shenwan_index import router as shenwan_index_router
 from routers.market_trend import router as market_trend_router
 from routers.market_intraday import router as market_intraday_router
+from routers.mobile import router as mobile_router
 from routers.assistant_bff import router as assistant_bff_router
 from routers.hermes_quant_tools import (
     MCP_ACTION_TAG,
@@ -345,6 +346,7 @@ app.include_router(analysis_tasks_router, prefix="/api", tags=["分析任务中�
 app.include_router(shenwan_index_router, prefix="/api/shenwan-index", tags=["申万行业指数"])
 app.include_router(market_trend_router, prefix="/api/market-trend", tags=["市场趋势全景"])
 app.include_router(market_intraday_router, prefix="/api/market-trend", tags=["盘中强弱"])
+app.include_router(mobile_router, prefix="/api", tags=["移动端"])
 app.include_router(assistant_bff_router, prefix="/api/assistant", tags=["助手BFF"])
 def _include_hermes_routers(target: FastAPI, mode: str) -> None:
     """Mount only the hermes-tools surface for this process mode.

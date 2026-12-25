@@ -8,6 +8,7 @@ from pydantic import BaseModel
 
 from auth import get_current_active_user, require_hermes_quant_internal_key
 from db import get_db_collections
+from services.module_registry import require_module
 from services.market_insight_engine import (
     EVENT_TYPES,
     generate_market_insight_events,
@@ -29,6 +30,10 @@ from utils.stock_utils import serialize_doc
 router = APIRouter(prefix="/market-insights", tags=["火眼金睛"])
 
 
+def _require_insights_access(user: dict) -> None:
+    require_module(user, "market-insights")
+
+
 class GenerateInsightPayload(BaseModel):
     trade_date: Optional[str] = None
     snapshot_time: Optional[str] = None
@@ -46,15 +51,17 @@ class FocusFeedbackPayload(BaseModel):
 @router.get("/overview")
 def overview(
     trade_date: Optional[str] = Query(None, description="YYYYMMDD or YYYY-MM-DD"),
-    current_user: dict = Depends(get_current_active_user),  # noqa: ARG001
+    current_user: dict = Depends(get_current_active_user),
 ):
+    _require_insights_access(current_user)
     return get_market_insight_overview(trade_date)
 
 
 @router.get("/event-types")
 def event_types(
-    current_user: dict = Depends(get_current_active_user),  # noqa: ARG001
+    current_user: dict = Depends(get_current_active_user),
 ):
+    _require_insights_access(current_user)
     metadata = get_event_type_metadata()
     return {"success": True, "count": len(metadata), "data": metadata}
 
@@ -65,6 +72,7 @@ def focus(
     limit: int = Query(5, ge=1, le=10),
     current_user: dict = Depends(get_current_active_user),
 ):
+    _require_insights_access(current_user)
     return get_market_insight_focus(trade_date=trade_date, limit=limit, user_id=str(current_user["id"]))
 
 
@@ -73,6 +81,7 @@ def focus_feedback(
     payload: FocusFeedbackPayload,
     current_user: dict = Depends(get_current_active_user),
 ):
+    _require_insights_access(current_user)
     try:
         return save_market_insight_focus_feedback(
             user_id=str(current_user["id"]),
@@ -89,8 +98,9 @@ def focus_feedback(
 def focus_review(
     trade_date: Optional[str] = Query(None, description="YYYYMMDD or YYYY-MM-DD"),
     horizon_minutes: int = Query(60, ge=15, le=240),
-    current_user: dict = Depends(get_current_active_user),  # noqa: ARG001
+    current_user: dict = Depends(get_current_active_user),
 ):
+    _require_insights_access(current_user)
     return review_market_insight_focus(trade_date=trade_date, horizon_minutes=horizon_minutes)
 
 
@@ -98,15 +108,17 @@ def focus_review(
 def quality(
     dimension: Optional[str] = Query(None, pattern="^(event_type|category|subject_type)$"),
     limit: int = Query(100, ge=1, le=500),
-    current_user: dict = Depends(get_current_active_user),  # noqa: ARG001
+    current_user: dict = Depends(get_current_active_user),
 ):
+    _require_insights_access(current_user)
     return list_market_insight_global_quality(dimension=dimension, limit=limit)
 
 
 @router.post("/quality/refresh")
 def quality_refresh(
-    current_user: dict = Depends(get_current_active_user),  # noqa: ARG001
+    current_user: dict = Depends(get_current_active_user),
 ):
+    _require_insights_access(current_user)
     return rebuild_market_insight_global_quality()
 
 
@@ -119,8 +131,9 @@ def events(
     min_confidence: Optional[float] = Query(None, ge=0, le=100),
     level: Optional[str] = Query(None),
     limit: int = Query(100, ge=1, le=500),
-    current_user: dict = Depends(get_current_active_user),  # noqa: ARG001
+    current_user: dict = Depends(get_current_active_user),
 ):
+    _require_insights_access(current_user)
     if event_type and event_type not in EVENT_TYPES:
         raise HTTPException(status_code=400, detail="unsupported event_type")
     if category and category not in get_event_categories():
@@ -140,8 +153,9 @@ def events(
 @router.get("/events/{event_id}")
 def event_detail(
     event_id: str,
-    current_user: dict = Depends(get_current_active_user),  # noqa: ARG001
+    current_user: dict = Depends(get_current_active_user),
 ):
+    _require_insights_access(current_user)
     try:
         oid = ObjectId(event_id)
     except Exception:
@@ -158,8 +172,9 @@ def sector_strength(
     level: str = Query("L2", pattern="^L[123]$"),
     window: int = Query(15, ge=5, le=60),
     limit: int = Query(50, ge=1, le=200),
-    current_user: dict = Depends(get_current_active_user),  # noqa: ARG001
+    current_user: dict = Depends(get_current_active_user),
 ):
+    _require_insights_access(current_user)
     return get_sector_strength(level=level, trade_date=trade_date, window=window, limit=limit)
 
 
@@ -170,8 +185,9 @@ def sector_strength_series(
     level: str = Query("L2", pattern="^L[123]$"),
     limit: int = Query(120, ge=1, le=500),
     simulate_if_sparse: bool = Query(False),
-    current_user: dict = Depends(get_current_active_user),  # noqa: ARG001
+    current_user: dict = Depends(get_current_active_user),
 ):
+    _require_insights_access(current_user)
     return get_sector_strength_series(
         level=level,
         sector_code=sector_code,
@@ -184,8 +200,9 @@ def sector_strength_series(
 @router.post("/generate")
 def generate(
     trade_date: Optional[str] = Query(None, description="YYYYMMDD or YYYY-MM-DD"),
-    current_user: dict = Depends(get_current_active_user),  # noqa: ARG001
+    current_user: dict = Depends(get_current_active_user),
 ):
+    _require_insights_access(current_user)
     return generate_market_insight_events(trade_date)
 
 

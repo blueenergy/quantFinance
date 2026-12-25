@@ -152,7 +152,7 @@ def _seed(monkeypatch):
 def _client():
     app = FastAPI()
     app.include_router(mi.router, prefix="/api/market-trend")
-    app.dependency_overrides[get_current_active_user] = lambda: {"id": "u1"}
+    app.dependency_overrides[get_current_active_user] = lambda: {"id": "u1", "entitlements": ["market-intraday"]}
     return TestClient(app)
 
 

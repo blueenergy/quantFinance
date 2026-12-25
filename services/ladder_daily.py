@@ -6,8 +6,12 @@ from typing import Optional
 from db import get_data_db
 
 
-def build_daily_ladder_payload(date: Optional[str] = None) -> dict:
-    """连板天梯 JSON，供 /api/ladder/daily 与 Hermes 内部工具共用。"""
+def build_daily_ladder_payload(date: Optional[str] = None, *, lite: bool = False) -> dict:
+    """连板天梯 JSON，供 /api/ladder/daily 与 Hermes 内部工具共用。
+
+    ``lite=True`` omits per-stock long-form AI analysis / sector lists so the
+    mobile client can load a compact ladder (detail reasoning is a separate API).
+    """
     data_collections = get_data_db()
     ladder_col = data_collections["limit_up_ladder"]
     daily_col = data_collections["daily_limit_up"]
@@ -53,20 +57,20 @@ def build_daily_ladder_payload(date: Optional[str] = None) -> dict:
     for stock in stocks:
         streak = stock["streak"]
         tier_key = "4+" if streak >= 4 else str(streak)
-        tiers[tier_key].append(
-            {
-                "symbol": stock["symbol"],
-                "name": stock["name"],
-                "streak": streak,
-                "sector": stock.get("primary_sector", ""),
-                "sectors": stock.get("sectors", []),
-                "seal_amount": stock.get("seal_amount", 0),
-                "limit_up_time": stock.get("limit_up_time", ""),
-                "open_count": stock.get("open_count", 0),
-                "turnover_ratio": stock.get("turnover_ratio", 0),
-                "analysis": stock.get("analysis", None),
-            }
-        )
+        item = {
+            "symbol": stock["symbol"],
+            "name": stock["name"],
+            "streak": streak,
+            "sector": stock.get("primary_sector", ""),
+            "seal_amount": stock.get("seal_amount", 0),
+            "limit_up_time": stock.get("limit_up_time", ""),
+            "open_count": stock.get("open_count", 0),
+        }
+        if not lite:
+            item["sectors"] = stock.get("sectors", [])
+            item["turnover_ratio"] = stock.get("turnover_ratio", 0)
+            item["analysis"] = stock.get("analysis", None)
+        tiers[tier_key].append(item)
 
     broken_stocks_cursor = daily_col.find(
         {"date": actual_date, "status": "broken"}
@@ -74,22 +78,22 @@ def build_daily_ladder_payload(date: Optional[str] = None) -> dict:
 
     broken_limit_ups = []
     for stock in broken_stocks_cursor:
-        broken_limit_ups.append(
-            {
-                "symbol": stock["symbol"],
-                "name": stock["name"],
-                "streak": stock["streak"],
-                "sector": stock.get("primary_sector", ""),
-                "sectors": stock.get("sectors", []),
-                "limit_up_time": stock.get("limit_up_time", ""),
-                "last_seal_time": stock.get("last_seal_time", ""),
-                "broken_time": stock.get("updated_at", "").isoformat()
-                if isinstance(stock.get("updated_at"), datetime)
-                else "",
-                "limit_reason": stock.get("limit_reason", ""),
-                "analysis": stock.get("analysis", None),
-            }
-        )
+        item = {
+            "symbol": stock["symbol"],
+            "name": stock["name"],
+            "streak": stock["streak"],
+            "sector": stock.get("primary_sector", ""),
+            "limit_up_time": stock.get("limit_up_time", ""),
+            "last_seal_time": stock.get("last_seal_time", ""),
+            "broken_time": stock.get("updated_at", "").isoformat()
+            if isinstance(stock.get("updated_at"), datetime)
+            else "",
+            "limit_reason": stock.get("limit_reason", ""),
+        }
+        if not lite:
+            item["sectors"] = stock.get("sectors", [])
+            item["analysis"] = stock.get("analysis", None)
+        broken_limit_ups.append(item)
 
     sector_aggregation = {}
     for tier_key, tier_data in ladder.get("tiers", {}).items():

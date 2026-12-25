@@ -45,7 +45,7 @@ class _Coll:
 def _client() -> TestClient:
     app = FastAPI()
     app.include_router(market_stats.router, prefix="/api")
-    app.dependency_overrides[get_current_active_user] = lambda: {"id": "u1", "is_active": True}
+    app.dependency_overrides[get_current_active_user] = lambda: {"id": "u1", "is_active": True, "entitlements": ["market-stats"]}
     return TestClient(app)
 
 

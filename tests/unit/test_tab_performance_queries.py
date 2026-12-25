@@ -91,7 +91,7 @@ def test_market_spectrum_query_pins_ma_period_and_granularity(monkeypatch):
     collection.find.side_effect = _capture_find
     monkeypatch.setattr(market_router, "get_data_db", lambda: {"market_spectrum": collection})
 
-    market_router.get_market_spectrum(start_date="20050101", end_date="20260731", ma_period=5)
+    market_router.get_market_spectrum(start_date="20050101", end_date="20260731", ma_period=5, current_user={"id": "u1", "entitlements": ["spectrum"]})
 
     assert captured["query"]["ma_period"] == 5
     assert captured["query"]["granularity"] == "daily"

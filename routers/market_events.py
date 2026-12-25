@@ -13,9 +13,10 @@ from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 from zoneinfo import ZoneInfo
 
-from auth import get_current_user
+from auth import get_current_active_user, get_current_user
 from db import db, get_data_db
 from services.analysis_tasks import build_task_doc
+from services.module_registry import require_module
 
 router = APIRouter(prefix="/market", tags=["market-events"])
 
@@ -83,6 +84,63 @@ def _serialize_event(doc: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+_COMPACT_EVENT_PROJECTION = {
+    "_id": 1,
+    "title": 1,
+    "importance": 1,
+    "region": 1,
+    "category": 1,
+    "event_time": 1,
+    "status": 1,
+    "metric_code": 1,
+    "metrics": 1,
+    "symbol": 1,
+    "llm_brief": 1,
+    "llm_brief_post": 1,
+}
+
+
+def _event_brief_text(doc: Dict[str, Any]) -> Optional[str]:
+    for key in ("llm_brief", "llm_brief_post"):
+        raw = doc.get(key)
+        text = ""
+        if isinstance(raw, str):
+            text = raw.strip()
+        elif isinstance(raw, dict):
+            text = str(
+                raw.get("summary")
+                or raw.get("text")
+                or raw.get("brief")
+                or raw.get("content")
+                or ""
+            ).strip()
+        if text:
+            return text[:180] if len(text) > 180 else text
+    return None
+
+
+def _compact_event(doc: Dict[str, Any]) -> Dict[str, Any]:
+    out = _serialize_event(doc)
+    item = {
+        "id": out.get("id"),
+        "title": out.get("title"),
+        "importance": out.get("importance"),
+        "region": out.get("region"),
+        "category": out.get("category"),
+        "event_time": out.get("event_time"),
+        "status": out.get("status"),
+        "metric_code": out.get("metric_code"),
+        "metrics": out.get("metrics") or {},
+        "symbol": out.get("symbol"),
+        "is_placeholder": out.get("is_placeholder"),
+        "time_is_default": out.get("time_is_default"),
+    }
+    brief = _event_brief_text(doc)
+    if brief:
+        item["brief"] = brief
+    return item
+
+
 def _default_from_to() -> tuple[str, str]:
     now = datetime.now(_SH_TZ)
     start = now.strftime("%Y%m%d")
@@ -108,7 +166,10 @@ async def list_market_events(
     symbol: Optional[str] = Query(None),
     include_cancelled: bool = Query(False),
     limit: int = Query(500, ge=1, le=2000),
+    compact: bool = Query(False, description="精简模式：仅保留展示字段"),
+    current_user: dict = Depends(get_current_active_user),
 ) -> Dict[str, Any]:
+    require_module(current_user, "market-events")
     return query_market_events(
         from_date=from_date,
         to_date=to_date,
@@ -118,6 +179,7 @@ async def list_market_events(
         symbol=symbol,
         include_cancelled=include_cancelled,
         limit=limit,
+        compact=compact,
     )
 
 
@@ -131,6 +193,7 @@ def query_market_events(
     symbol: Optional[str] = None,
     include_cancelled: bool = False,
     limit: int = 500,
+    compact: bool = False,
 ) -> Dict[str, Any]:
     default_from, default_to = _default_from_to()
     from_s = from_date or default_from
@@ -155,8 +218,12 @@ def query_market_events(
         query["symbol"] = symbol.upper()
 
     col = get_data_db()["market_events"]
-    cursor = col.find(query).sort("event_time", 1).limit(limit)
-    events = [_serialize_event(doc) for doc in cursor]
+    if compact:
+        cursor = col.find(query, _COMPACT_EVENT_PROJECTION).sort("event_time", 1).limit(limit)
+        events = [_compact_event(doc) for doc in cursor]
+    else:
+        cursor = col.find(query).sort("event_time", 1).limit(limit)
+        events = [_serialize_event(doc) for doc in cursor]
     return {
         "from": from_s,
         "to": to_s,
@@ -278,7 +345,10 @@ async def market_event_outcome_audit(
 
 
 @router.get("/events/status")
-async def market_events_status() -> Dict[str, Any]:
+async def market_events_status(
+    current_user: dict = Depends(get_current_active_user),
+) -> Dict[str, Any]:
+    require_module(current_user, "market-events")
     latest = db["job_status"].find_one(
         {"job_type": "market_events"},
         sort=[("updated_at", -1)],
@@ -483,7 +553,11 @@ async def list_corporate_events(
 
 
 @router.get("/macro-fear")
-async def get_macro_fear(history_days: int = Query(60, ge=1, le=252)) -> Dict[str, Any]:
+async def get_macro_fear(
+    history_days: int = Query(60, ge=1, le=252),
+    current_user: dict = Depends(get_current_active_user),
+) -> Dict[str, Any]:
+    require_module(current_user, "global-market-brief")
     return query_macro_fear(history_days=history_days)
 
 

@@ -23,6 +23,7 @@ from services.market_turnover import (
     serialize_daily_row,
     to_float,
 )
+from services.module_registry import require_module
 from services.market_stats import (
     ALLA_CODE,
     MARGIN_ALL_EXCHANGE,
@@ -56,12 +57,11 @@ def _empty_overview() -> Dict[str, Any]:
     }
 
 
-@router.get("/overview", summary="市场统计图数据（两融 + 指数市盈率）")
-async def get_market_stats_overview(
-    days: int = Query(750, ge=60, le=2500, description="返回最近 N 个交易日"),
-    pe_index: Optional[str] = Query(None, description="指数代码，如 ALLA.WI / 000001.SH；缺省按全A自算→上证→沪深300→创业板 回退"),
-    current_user: dict = Depends(get_current_active_user),
-):
+def build_market_stats_overview(
+    days: int = 750,
+    pe_index: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Sync builder shared by the HTTP route and mobile aggregate endpoints."""
     data = get_data_db()
     today = datetime.today().strftime("%Y%m%d")
     start = lookback_start(today, days + MARGIN_DELTA_WINDOW)
@@ -138,6 +138,16 @@ async def get_market_stats_overview(
     return payload
 
 
+@router.get("/overview", summary="市场统计图数据（两融 + 指数市盈率）")
+async def get_market_stats_overview(
+    days: int = Query(750, ge=60, le=2500, description="返回最近 N 个交易日"),
+    pe_index: Optional[str] = Query(None, description="指数代码，如 ALLA.WI / 000001.SH；缺省按全A自算→上证→沪深300→创业板 回退"),
+    current_user: dict = Depends(get_current_active_user),
+):
+    require_module(current_user, "market-stats")
+    return build_market_stats_overview(days=days, pe_index=pe_index)
+
+
 @router.get("/etf-penetration", summary="头部宽基 ETF 渗透率（ETF 规模 / 指数流通市值）")
 async def get_etf_penetration(
     index: str = Query(
@@ -159,6 +169,7 @@ async def get_etf_penetration(
     curated head pool has shares and a close are emitted; the latest point is
     labelled by its own trade date (share data is T+1).
     """
+    require_module(current_user, "market-stats")
     try:
         payload = compute_penetration(get_data_db(), index_key=index, days=days)
     except ValueError as exc:
@@ -186,6 +197,7 @@ async def get_market_turnover(
     创业板. ETF is a separate instrument family and is never folded into the
     stock total — it is carried in its own fields so the two can be compared.
     """
+    require_module(current_user, "market-stats")
     data = get_data_db()
     query: Dict[str, Any] = {}
     cursor = data["market_turnover_daily"].find(query, {"_id": 0}).sort("trade_date", 1)
@@ -215,6 +227,7 @@ async def get_market_turnover_intraday(
     each clock time, so a 10:00 reading is compared with what 10:00 normally
     shows — not with a full-day mean.
     """
+    require_module(current_user, "market-stats")
     data = get_data_db()
     intraday_coll = data["market_turnover_intraday"]
     daily_coll = data["market_turnover_daily"]
@@ -344,6 +357,7 @@ async def get_turnover_outlook(
     carried by a handful of bear-market bottoms and must not be read as a
     probability.
     """
+    require_module(current_user, "market-stats")
     spec = next((item for item in OUTLOOK_INDICES if item["key"] == index), None)
     if spec is None:
         raise HTTPException(status_code=400, detail=f"unknown index {index!r}")
