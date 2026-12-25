@@ -1039,3 +1039,131 @@ def test_get_pool_stocks_attaches_sw_l1_industry(client, monkeypatch):
     stocks = res.json()['stocks']
     assert stocks[0]['industry'] == '银行'
     client.app.dependency_overrides.clear()
+
+
+@pytest.mark.unit
+def test_v2_pool_collection_is_preferred_over_legacy(client, monkeypatch):
+    from auth import get_current_user
+
+    client.app.dependency_overrides[get_current_user] = lambda: {'id': 'user1'}
+    legacy = FakeCollection([
+        {'date': '20260101', 'strategy': 'hidden_dragon', 'preset': 'legacy_preset', 'symbol': 'OLD.SZ'},
+    ])
+    v2 = FakeCollection([
+        {
+            'date': '20260109', 'strategy': 'hidden_dragon', 'preset': 'dragon_default',
+            'symbol': 'NEW.SZ', 'entry_date': '20260112', 'action': 'BUY',
+        },
+    ])
+    monkeypatch.setattr(
+        'routers.strategy_pool.get_db_collections',
+        lambda: {'strategy_stock_pool': legacy, 'strategy_stock_pool_v2': v2},
+    )
+    dates = client.get('/api/strategy-pool/dates?strategy=hidden_dragon').json()['dates']
+    assert dates == ['20260109']
+    presets = client.get('/api/strategy-pool/presets?strategy=hidden_dragon').json()['presets']
+    assert presets == ['dragon_default']
+    stocks = client.get('/api/strategy-pool/stocks?date=20260109&strategy=hidden_dragon').json()
+    assert [s['symbol'] for s in stocks['stocks']] == ['NEW.SZ']
+    assert stocks['stocks'][0]['entry_date'] == '20260112'
+    client.app.dependency_overrides.clear()
+
+
+@pytest.mark.unit
+def test_backtest_result_prefers_frozen_v2_prior_metrics(client, monkeypatch):
+    from auth import get_current_user
+
+    client.app.dependency_overrides[get_current_user] = lambda: {'id': 'user1'}
+    docs = [
+        {
+            'date': '20260108', 'strategy': 'hidden_dragon', 'preset': 'dragon_default',
+            'symbol': '000001.SZ', 'datetime': '2026-01-09 09:30:00', 'action': 'BUY',
+            'price': 10.0, 'quantity': 100, 'pnl': 0, 'cumulative_pnl': 0,
+            'hist_return': 0.99, 'hist_sharpe_ratio': 9.9, 'hist_max_drawdown': -0.99,
+            'hist_win_rate': 0.99, 'hist_total_trades': 99,
+            'params_used': {'legacy': True},
+        },
+    ]
+    v2 = FakeCollection([
+        {
+            'date': '20260108', 'signal_date': '20260108', 'strategy': 'hidden_dragon',
+            'preset': 'dragon_default', 'symbol': '000001.SZ', 'entry_date': '20260109',
+            'prior_return': 0.12, 'prior_sharpe_ratio': 1.5, 'prior_max_drawdown': -0.04,
+            'prior_win_rate': 0.6, 'prior_total_trades': 5, 'prior_calmar_ratio': 0.8,
+            'metrics_scope': 'prior_to_signal', 'params_used': {'v2': True},
+        }
+    ])
+    monkeypatch.setattr(
+        'routers.strategy_pool.get_db_collections',
+        lambda: {
+            'strategy_trade_history': _TradeHistoryCollection(docs),
+            'strategy_stock_pool_v2': v2,
+        },
+    )
+    res = client.get(
+        '/api/strategy-pool/backtest-result'
+        '?symbol=000001&strategy=hidden_dragon&preset=dragon_default'
+        '&end_date=20260108&days_back=30'
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body['metrics']['total_return'] == pytest.approx(0.12)
+    assert body['metrics']['sharpe_ratio'] == pytest.approx(1.5)
+    assert body['metrics']['max_drawdown'] == pytest.approx(-0.04)
+    assert body['metrics']['win_rate'] == pytest.approx(0.6)
+    assert body['metrics']['total_trades'] == 5
+    assert body['metrics']['calmar_ratio'] == pytest.approx(0.8)
+    assert body['strategy_params'] == {'v2': True}
+    assert body['metrics_scope'] == 'prior_to_signal'
+    client.app.dependency_overrides.clear()
+
+
+@pytest.mark.unit
+def test_chart_context_uses_v2_entry_date_and_price(client, monkeypatch):
+    from auth import get_current_user
+
+    client.app.dependency_overrides[get_current_user] = lambda: {'id': 'user1'}
+    docs = [
+        {
+            'date': '20260109', 'strategy': 'hidden_dragon', 'preset': 'dragon_default',
+            'symbol': '000001.SZ', 'datetime': '2026-01-09 09:30:00', 'action': 'BUY',
+            'price': 10.1, 'quantity': 100, 'pnl': 0,
+        },
+    ]
+    v2 = FakeCollection([
+        {
+            'date': '20260108', 'signal_date': '20260108', 'strategy': 'hidden_dragon',
+            'preset': 'dragon_default', 'symbol': '000001.SZ', 'entry_date': '20260109',
+            'entry_price': 10.1, 'signal_close': 10.0, 'entry_status': 'filled',
+            'signal_status': 'open', 'prior_return': 0.05, 'qualified': False,
+        }
+    ])
+
+    def fake_kline(symbol, start_date, end_date, adjust='qfq'):
+        return [
+            {'trade_date': '20260108', 'open': 9.8, 'high': 10.2, 'low': 9.7, 'close': 10.0, 'volume': 2},
+            {'trade_date': '20260109', 'open': 10.1, 'high': 10.6, 'low': 10.0, 'close': 10.4, 'volume': 3},
+            {'trade_date': '20260112', 'open': 10.5, 'high': 11.0, 'low': 10.4, 'close': 10.8, 'volume': 3},
+        ]
+
+    monkeypatch.setattr('services.strategy_pool_chart.load_adjusted_kline', fake_kline)
+    monkeypatch.setattr(
+        'routers.strategy_pool.get_db_collections',
+        lambda: {
+            'strategy_trade_history': _TradeHistoryCollection(docs),
+            'strategy_stock_pool_v2': v2,
+        },
+    )
+    res = client.get(
+        '/api/strategy-pool/chart-context'
+        '?symbol=000001&strategy=hidden_dragon&preset=dragon_default&signal_date=20260108'
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body['entry_date'] == '20260109'
+    assert body['entry_price'] == pytest.approx(10.1)
+    assert body['signal_snapshot']['entry_date'] == '20260109'
+    assert body['forward_returns']['entry_date'] == '20260109'
+    assert body['forward_returns']['base_price'] == pytest.approx(10.1)
+    assert any(m['highlighted'] and m['trade_date'] == '20260109' for m in body['markers'])
+    client.app.dependency_overrides.clear()

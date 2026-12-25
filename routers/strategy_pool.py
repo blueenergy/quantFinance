@@ -169,6 +169,38 @@ def _normalize_symbol(symbol: str) -> str:
         return s + ".BJ"
     return s
 
+
+def _pool_collection(collections: Dict[str, Any]):
+    """Prefer the frozen v2 pool; fall back to legacy for old fixtures."""
+    coll = collections.get("strategy_stock_pool_v2")
+    if coll is not None:
+        return coll
+    return collections.get("strategy_stock_pool")
+
+
+def _find_signal_doc(
+    collections: Dict[str, Any],
+    symbol: str,
+    strategy: str,
+    preset: Optional[str],
+    signal_date: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    pool_coll = collections.get("strategy_stock_pool_v2")
+    date_stamp = yyyymmdd(signal_date)
+    if pool_coll is None or not date_stamp:
+        return None
+    query: Dict[str, Any] = {"date": date_stamp, "strategy": strategy}
+    if preset:
+        query["preset"] = preset
+    try:
+        for candidate in symbol_candidates(symbol) or [symbol]:
+            doc = pool_coll.find_one({**query, "symbol": candidate})
+            if doc:
+                return doc
+    except Exception:
+        return None
+    return None
+
 @router.get("/dates")
 def get_available_dates(
     strategy: Optional[str] = Query(None, description="Filter by strategy key"),
@@ -178,7 +210,7 @@ def get_available_dates(
     """Get available dates in the strategy stock pool."""
     try:
         collections = get_db_collections()
-        pool_coll = collections.get("strategy_stock_pool")
+        pool_coll = _pool_collection(collections)
         if pool_coll is None:
             return {"success": True, "dates": []}
         
@@ -204,7 +236,7 @@ def get_available_presets(
     """Get available presets for a specific strategy from database."""
     try:
         collections = get_db_collections()
-        pool_coll = collections.get("strategy_stock_pool")
+        pool_coll = _pool_collection(collections)
         if pool_coll is None:
             return {"success": True, "presets": []}
         
@@ -270,7 +302,7 @@ def get_pool_stocks(
             raise HTTPException(status_code=400, detail="start_date must be on or before end_date")
 
         collections = get_db_collections()
-        pool_coll = collections.get("strategy_stock_pool")
+        pool_coll = _pool_collection(collections)
         if pool_coll is None:
             return {"success": True, "stocks": [], "count": 0}
 
@@ -317,28 +349,20 @@ def get_trade_history(
     try:
         collections = get_db_collections()
         trade_history_coll = collections.get("strategy_trade_history")
-        print(trade_history_coll)
         if trade_history_coll is None:
-            print(f"[DEBUG] strategy_trade_history collection not found for symbol {symbol}")
             return {"success": True, "trades": []}
-        
+
         query = {"symbol": symbol}
         if strategy:
             query["strategy"] = strategy
         if preset:
             query["preset"] = preset
-        
-        print(f"[DEBUG] Querying trade history with query: {query}")
-        
+
         # Get all trades sorted by datetime
         cursor = trade_history_coll.find(query, {"_id": 0}).sort("datetime", 1)
         trades = list(cursor)
-        
-        print(f"[DEBUG] Found {len(trades)} trades for query {query}")
-        if trades:
-            print(f"[DEBUG] Sample trade: {trades[0] if trades else 'None'}")
-        
-        response = {
+
+        return {
             "success": True,
             "data": {
                 "symbol": symbol,
@@ -348,10 +372,6 @@ def get_trade_history(
                 "trades": trades
             }
         }
-        
-        print(f"[DEBUG] Returning response: {response}")
-        
-        return response
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -445,6 +465,13 @@ def get_strategy_pool_chart_context(
         raise HTTPException(status_code=404, detail="strategy_trade_history collection not found")
 
     try:
+        signal_doc = _find_signal_doc(
+            collections,
+            symbol=symbol,
+            strategy=strategy,
+            preset=preset,
+            signal_date=signal,
+        )
         return assemble_chart_context(
             trade_coll=trade_coll,
             symbol=symbol,
@@ -454,6 +481,7 @@ def get_strategy_pool_chart_context(
             max_rounds=max_rounds,
             lookback_days=lookback_days,
             lookahead_days=lookahead_days,
+            signal_doc=signal_doc,
         )
     except HTTPException:
         raise
@@ -523,19 +551,36 @@ def get_strategy_pool_backtest_result(
         if not docs:
             raise HTTPException(status_code=404, detail="No trade history found for given symbol/strategy/preset")
 
-        # Metrics are duplicated on each trade doc by the worker; use the last doc.
+        # Prefer frozen as-of prior metrics from v2 snapshot; legacy hist_* is fallback.
         last_doc = docs[-1]
-        params_used = last_doc.get("params_used")
+        pool_doc = _find_signal_doc(
+            collections, norm_symbol, strategy, preset, end_date
+        )
+        if pool_doc is not None:
+            params_used = pool_doc.get("params_used") or last_doc.get("params_used")
+            metrics = {
+                "total_return": float(pool_doc.get("prior_return", 0) or 0),
+                "sharpe_ratio": float(pool_doc.get("prior_sharpe_ratio", 0) or 0),
+                "max_drawdown": float(pool_doc.get("prior_max_drawdown", 0) or 0),
+                "win_rate": float(pool_doc.get("prior_win_rate", 0) or 0),
+                "total_trades": int(pool_doc.get("prior_total_trades", 0) or 0),
+            }
+            if pool_doc.get("prior_calmar_ratio") is not None:
+                metrics["calmar_ratio"] = float(pool_doc.get("prior_calmar_ratio") or 0)
+            metrics_scope = pool_doc.get("metrics_scope") or "prior_to_signal"
+        else:
+            params_used = last_doc.get("params_used")
+            metrics = {
+                "total_return": float(last_doc.get("hist_return", 0) or 0),
+                "sharpe_ratio": float(last_doc.get("hist_sharpe_ratio", 0) or 0),
+                "max_drawdown": float(last_doc.get("hist_max_drawdown", 0) or 0),
+                "win_rate": float(last_doc.get("hist_win_rate", 0) or 0),
+                "total_trades": int(last_doc.get("hist_total_trades", 0) or 0),
+            }
+            if last_doc.get("hist_calmar_ratio") is not None:
+                metrics["calmar_ratio"] = float(last_doc.get("hist_calmar_ratio") or 0)
+            metrics_scope = "legacy_hist"
         strategy_params = params_used if isinstance(params_used, dict) and params_used else None
-        metrics = {
-            "total_return": float(last_doc.get("hist_return", 0) or 0),
-            "sharpe_ratio": float(last_doc.get("hist_sharpe_ratio", 0) or 0),
-            "max_drawdown": float(last_doc.get("hist_max_drawdown", 0) or 0),
-            "win_rate": float(last_doc.get("hist_win_rate", 0) or 0),
-            "total_trades": int(last_doc.get("hist_total_trades", 0) or 0),
-        }
-        if last_doc.get("hist_calmar_ratio") is not None:
-            metrics["calmar_ratio"] = float(last_doc.get("hist_calmar_ratio") or 0)
 
         trades: List[Dict[str, Any]] = []
         equity_by_date: Dict[str, float] = {}
@@ -581,6 +626,7 @@ def get_strategy_pool_backtest_result(
             "strategy_key": strategy,
             "strategy_params": strategy_params,
             "metrics": metrics,
+            "metrics_scope": metrics_scope,
             "trades": trades,
             "equity_curve": equity_curve,
             "created_at": datetime.utcnow().isoformat(),

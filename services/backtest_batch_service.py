@@ -172,7 +172,9 @@ def resolve_batch_symbols(collections: Dict[str, Any], task: BacktestBatchCreate
         )
         symbols = dedupe_symbols((doc or {}).get("symbols", []), asset_type)
     elif universe_type == "strategy_pool":
-        pool_col = collections.get("strategy_stock_pool")
+        pool_col = collections.get("strategy_stock_pool_v2")
+        if pool_col is None:
+            pool_col = collections.get("strategy_stock_pool")
         query: Dict[str, Any] = {}
         if task.universe_value:
             query["preset"] = task.universe_value

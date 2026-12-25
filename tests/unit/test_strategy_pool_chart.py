@@ -152,3 +152,44 @@ def test_build_kline_records_pct_change_is_none_without_any_base():
     records = _build_kline_records(rows)
     assert records[0]["pct_change"] is None
     assert records[1]["pct_change"] == pytest.approx(10.0)
+
+
+def test_forward_returns_anchors_on_entry_date_and_entry_price():
+    records = [
+        {"trade_date": "20260108", "open": 9.8, "close": 10.0},
+        {"trade_date": "20260109", "open": 10.1, "close": 10.2},
+        {"trade_date": "20260112", "open": 10.5, "close": 11.0},
+    ]
+    result = forward_returns(
+        records,
+        "20260108",
+        entry_price=10.1,
+        entry_date="20260109",
+        horizons=(1,),
+    )
+    assert result["entry_date"] == "20260109"
+    assert result["base_price"] == pytest.approx(10.1)
+    assert result["horizons"][0]["trade_date"] == "20260112"
+    assert result["horizons"][0]["return"] == pytest.approx(11.0 / 10.1 - 1.0)
+
+    # Without explicit entry_price, the entry-day open is the base.
+    fallback = forward_returns(records, "20260108", entry_date="20260109", horizons=(1,))
+    assert fallback["base_price"] == pytest.approx(10.1)
+
+
+def test_select_recent_rounds_and_markers_include_t_plus_one_entry():
+    rounds = [
+        {"buy": {"date": "20260108"}, "sell": {"date": "20260109"}},
+        {"buy": {"date": "20260109"}, "sell": None},
+    ]
+    chosen = select_recent_rounds(rounds, "20260108", max_rounds=1, entry_date="20260109")
+    assert chosen[0]["buy"]["date"] == "20260109"
+    records = [
+        {"trade_date": "20260108", "high": 10.1, "low": 9.9, "close": 10.0},
+        {"trade_date": "20260109", "high": 10.6, "low": 10.0, "close": 10.4},
+    ]
+    markers = build_markers(chosen, records, "20260108", entry_date="20260109")
+    buys = [m for m in markers if m["kind"] == "buy"]
+    assert len(buys) == 1
+    assert buys[0]["trade_date"] == "20260109"
+    assert buys[0]["highlighted"] is True

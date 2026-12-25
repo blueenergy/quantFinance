@@ -83,7 +83,8 @@ def get_db_collections() -> Dict[str, Collection]:
         # Strategy
         "strategy_template": db["strategy_template"],  # 策略参数模板
         "strategy_metadata": db["strategy_metadata"],  # 策略元数据（key和name）
-        "strategy_stock_pool": db["strategy_stock_pool"],  # 策略选股池结果
+        "strategy_stock_pool": db["strategy_stock_pool"],  # 策略选股池结果（legacy）
+        "strategy_stock_pool_v2": db["strategy_stock_pool_v2"],  # 策略选股池快照（T 信号 / T+1 开盘入场）
         "strategy_trade_history": db["strategy_trade_history"],  # 策略选股池结果
         # Worker monitoring
         "worker_status": db["worker_status"],  # Worker 状态和心跳

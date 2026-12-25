@@ -10,7 +10,7 @@ import math
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-FORWARD_HORIZONS: Tuple[int, ...] = (1, 5, 20)
+FORWARD_HORIZONS: Tuple[int, ...] = (1, 3, 5, 10, 20)
 DEFAULT_MAX_ROUNDS = 20
 DEFAULT_LOOKBACK_DAYS = 1200
 DEFAULT_LOOKAHEAD_DAYS = 90
@@ -116,16 +116,21 @@ def select_recent_rounds(
     rounds: Sequence[Dict[str, Any]],
     signal_date: str,
     max_rounds: int = DEFAULT_MAX_ROUNDS,
+    entry_date: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Keep the last ``max_rounds`` whose buy date is on or before the signal."""
+    """Keep the last ``max_rounds`` whose buy date is on or before the anchor.
+
+    ``entry_date`` (T+1) is included so the signal's own buy round is shown.
+    """
     if max_rounds <= 0:
         return []
     signal = yyyymmdd(signal_date)
+    cutoff = yyyymmdd(entry_date) or signal
     eligible: List[Dict[str, Any]] = []
     for round_ in rounds:
         buy = round_.get("buy") or {}
         buy_date = yyyymmdd(buy.get("date"))
-        if not signal or not buy_date or buy_date <= signal:
+        if not cutoff or not buy_date or buy_date <= cutoff:
             eligible.append(round_)
     if not eligible:
         return list(rounds[:max_rounds])
@@ -145,9 +150,12 @@ def build_markers(
     rounds: Sequence[Dict[str, Any]],
     records: Sequence[Dict[str, Any]],
     signal_date: str,
+    entry_date: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     index = bars_by_date(records)
     signal = yyyymmdd(signal_date)
+    entry = yyyymmdd(entry_date)
+    highlight_dates = {date for date in (entry, signal) if date}
     markers: List[Dict[str, Any]] = []
     for round_ in rounds:
         for kind in ("buy", "sell"):
@@ -165,7 +173,7 @@ def build_markers(
                     "low": bar.get("low"),
                     "close": bar.get("close"),
                     "pnl": trade.get("pnl"),
-                    "highlighted": bool(kind == "buy" and date == signal),
+                    "highlighted": bool(kind == "buy" and date in highlight_dates),
                     "label": "买" if kind == "buy" else "卖",
                 }
             )
@@ -177,10 +185,12 @@ def forward_returns(
     signal_date: str,
     entry_price: Optional[float] = None,
     horizons: Sequence[int] = FORWARD_HORIZONS,
+    entry_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     signal = yyyymmdd(signal_date)
+    anchor = yyyymmdd(entry_date) or signal
     empty = {
-        "entry_date": signal or None,
+        "entry_date": anchor or None,
         "entry_close": None,
         "entry_price": entry_price,
         "base_price": entry_price,
@@ -189,12 +199,12 @@ def forward_returns(
             for h in horizons
         ],
     }
-    if not records or not signal:
+    if not records or not anchor:
         return empty
 
     ordered = sorted(records, key=lambda row: yyyymmdd(row.get("trade_date")))
     dates = [yyyymmdd(row.get("trade_date")) for row in ordered]
-    index = next((i for i, date in enumerate(dates) if date >= signal), None)
+    index = next((i for i, date in enumerate(dates) if date >= anchor), None)
     if index is None:
         return empty
 
@@ -203,8 +213,18 @@ def forward_returns(
         entry_close_f = float(entry_close) if entry_close is not None else None
     except (TypeError, ValueError):
         entry_close_f = None
+    entry_open = ordered[index].get("open")
     try:
-        base = float(entry_price) if entry_price is not None else entry_close_f
+        entry_open_f = float(entry_open) if entry_open is not None else None
+    except (TypeError, ValueError):
+        entry_open_f = None
+    try:
+        if entry_price is not None:
+            base = float(entry_price)
+        elif entry_date and entry_open_f is not None:
+            base = entry_open_f
+        else:
+            base = entry_close_f
     except (TypeError, ValueError):
         base = entry_close_f
 
@@ -364,25 +384,49 @@ def build_chart_context(
     kline_start: Optional[str] = None,
     kline_end: Optional[str] = None,
     adjust: str = "qfq",
+    entry_date: Optional[str] = None,
+    entry_price: Optional[float] = None,
+    signal_doc: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     normalized = [item for item in (normalize_trade(doc) for doc in trades) if item]
     normalized.sort(key=lambda item: (item["date"], item["datetime"], item["action"]))
     signal = yyyymmdd(signal_date)
-    rounds = select_recent_rounds(pair_rounds(normalized), signal, max_rounds=max_rounds)
-    markers = build_markers(rounds, records, signal)
+    snapshot = dict(signal_doc or {})
+    resolved_entry_date = yyyymmdd(snapshot.get("entry_date")) or yyyymmdd(entry_date)
+    resolved_entry_price = entry_price
+    if resolved_entry_price is None and snapshot.get("entry_price") is not None:
+        resolved_entry_price = snapshot.get("entry_price")
+    rounds = select_recent_rounds(
+        pair_rounds(normalized), signal, max_rounds=max_rounds, entry_date=resolved_entry_date
+    )
+    markers = build_markers(rounds, records, signal, entry_date=resolved_entry_date)
+    anchor = resolved_entry_date or signal
     signal_buy = next(
-        (round_.get("buy") for round_ in rounds if (round_.get("buy") or {}).get("date") == signal),
+        (round_.get("buy") for round_ in rounds if yyyymmdd((round_.get("buy") or {}).get("date")) == anchor),
         None,
     )
-    entry_price = (signal_buy or {}).get("price") if signal_buy else None
-    returns = forward_returns(records, signal, entry_price=entry_price)
+    if signal_buy is None and resolved_entry_date:
+        signal_buy = next(
+            (round_.get("buy") for round_ in rounds if yyyymmdd((round_.get("buy") or {}).get("date")) == signal),
+            None,
+        )
+    if resolved_entry_price is None:
+        resolved_entry_price = (signal_buy or {}).get("price")
+    returns = forward_returns(
+        records,
+        signal,
+        entry_price=resolved_entry_price,
+        entry_date=resolved_entry_date,
+    )
 
-    return {
+    payload = {
         "success": True,
         "symbol": symbol,
         "strategy": strategy,
         "preset": preset,
         "signal_date": signal,
+        "entry_date": resolved_entry_date or None,
+        "entry_price": resolved_entry_price,
         "disclaimer": HINDSIGHT_DISCLAIMER,
         "kline": {
             "records": list(records),
@@ -396,6 +440,36 @@ def build_chart_context(
         "forward_returns": returns,
         "signal_buy": signal_buy,
     }
+    if snapshot:
+        payload["signal_snapshot"] = {
+            key: snapshot.get(key)
+            for key in (
+                "date",
+                "signal_date",
+                "entry_date",
+                "entry_price",
+                "signal_close",
+                "entry_status",
+                "signal_status",
+                "signal_exit_date",
+                "signal_exit_price",
+                "signal_return",
+                "signal_return_net",
+                "forward_returns",
+                "prior_return",
+                "prior_win_rate",
+                "prior_total_trades",
+                "prior_sharpe_ratio",
+                "prior_max_drawdown",
+                "prior_calmar_ratio",
+                "prior_window_start",
+                "prior_window_end",
+                "metrics_scope",
+                "qualified",
+            )
+            if key in snapshot
+        }
+    return payload
 
 
 def fetch_trade_docs(
@@ -435,6 +509,7 @@ def assemble_chart_context(
     adjust: str = "qfq",
     load_kline: Optional[Callable[[str, str, str, str], List[Dict[str, Any]]]] = None,
     as_of: Optional[str] = None,
+    signal_doc: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     start, end = kline_window(
         signal_date,
@@ -450,6 +525,8 @@ def assemble_chart_context(
     )
     loader = load_kline or load_adjusted_kline
     records = loader(matched_symbol, start, end, adjust)
+    entry_date = yyyymmdd((signal_doc or {}).get("entry_date"))
+    entry_price = (signal_doc or {}).get("entry_price")
     return build_chart_context(
         trades=docs,
         records=records,
@@ -461,4 +538,7 @@ def assemble_chart_context(
         kline_start=start,
         kline_end=end,
         adjust=adjust,
+        entry_date=entry_date,
+        entry_price=entry_price,
+        signal_doc=signal_doc,
     )
