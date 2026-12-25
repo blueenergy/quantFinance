@@ -122,23 +122,30 @@ def _notify_admins(collections: Dict[str, Any], doc: Dict[str, Any], feedback_id
             lines.append(f"联系方式：{doc['contact']}")
         now = datetime.now(timezone.utc)
         for admin in admins:
-            notifications.insert_one(
-                {
-                    "user_id": str(admin.get("_id")),
-                    "type": "article_feedback",
-                    "title": "新的文章留言",
-                    "message": "\n".join(lines),
-                    "data": {
-                        "feedback_id": feedback_id,
-                        "slug": doc["slug"],
-                        "name": doc.get("name"),
-                        "contact": doc.get("contact"),
-                    },
-                    "is_read": False,
-                    "created_at": now,
-                    "read_at": None,
-                }
-            )
+            notification = {
+                "user_id": str(admin.get("_id")),
+                "type": "article_feedback",
+                "title": "新的文章留言",
+                "message": "\n".join(lines),
+                "data": {
+                    "feedback_id": feedback_id,
+                    "slug": doc["slug"],
+                    "name": doc.get("name"),
+                    "contact": doc.get("contact"),
+                },
+                "is_read": False,
+                "created_at": now,
+                "read_at": None,
+            }
+            inserted = notifications.insert_one(notification)
+            try:
+                from services.web_push import dispatch_push_for_notification
+
+                dispatch_push_for_notification(
+                    collections, notification, getattr(inserted, "inserted_id", None)
+                )
+            except Exception:  # noqa: BLE001 - push is best-effort
+                logger.exception("article feedback: Web Push dispatch failed")
     except Exception:  # noqa: BLE001 - notification must never fail the submission
         logger.exception("article feedback: failed to notify admins")
 

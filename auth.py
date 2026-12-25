@@ -208,7 +208,16 @@ def notify_admins_new_user(user_doc: dict):
                 "created_at": now,
                 "read_at": None
             }
-            notifications_coll.insert_one(notification)
+            inserted = notifications_coll.insert_one(notification)
+            try:
+                from db import get_db_collections
+                from services.web_push import dispatch_push_for_notification
+
+                dispatch_push_for_notification(
+                    get_db_collections(), notification, getattr(inserted, "inserted_id", None)
+                )
+            except Exception:
+                _log.exception("auth: Web Push dispatch failed for admin notification")
             print(f"DEBUG: 已为管理员 {admin.get('username')} 创建通知")
             
     except Exception as e:

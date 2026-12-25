@@ -161,7 +161,15 @@ def run_theme_lag_validation_subscription_scan(job_id: str) -> None:
                 "created_at": now_ts,
                 "read_at": None,
             }
-            notifications_coll.insert_one(notification)
+            inserted = notifications_coll.insert_one(notification)
+            try:
+                from services.web_push import dispatch_push_for_notification
+
+                dispatch_push_for_notification(
+                    collections, notification, getattr(inserted, "inserted_id", None)
+                )
+            except Exception:
+                log.exception("theme_lag_validation: Web Push dispatch failed")
 
             subject = f"[悟空量化] {title} · {sk} {anchor}"
             text_body = f"{message}\n\n指数: {sk}\n锚定日: {anchor}\n"

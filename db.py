@@ -91,6 +91,7 @@ def get_db_collections() -> Dict[str, Collection]:
         # 通知系统
         "notifications": db["notifications"],  # 通知记录
         "notification_settings": db["notification_settings"],  # 通知设置
+        "push_subscriptions": db["push_subscriptions"],  # Web Push 设备订阅
         # 公开文章读者留言（只收集不公开展示；见 routers/article_feedback.py）
         "article_feedback": db["article_feedback"],
         # 站内 AI 助手会话（见 services/assistant_chat.py）

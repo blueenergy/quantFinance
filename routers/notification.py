@@ -9,12 +9,25 @@ Provides notification services:
 from fastapi import APIRouter, Depends, Query, HTTPException, BackgroundTasks
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timedelta
+from bson import ObjectId
 from auth import get_current_active_user
 from db import get_db_collections
+from services.web_push import (
+    PUSH_DEFAULTS,
+    PUSH_SETTING_FIELDS,
+    dispatch_push_for_notification,
+    parse_hhmm,
+)
 from utils.stock_utils import serialize_doc
 import time
 
 router = APIRouter()
+
+
+def _notification_object_id(notification_id: str) -> ObjectId:
+    if not ObjectId.is_valid(str(notification_id)):
+        raise HTTPException(status_code=404, detail="通知不存在")
+    return ObjectId(str(notification_id))
 
 
 @router.get("/notifications", summary="获取用户通知")
@@ -77,9 +90,9 @@ def mark_notification_read(
         notifications_coll = collections["notifications"]
         
         user_id = current_user["id"]
-        
+
         result = notifications_coll.update_one(
-            {"_id": notification_id, "user_id": user_id},
+            {"_id": _notification_object_id(notification_id), "user_id": user_id},
             {"$set": {"is_read": True, "read_at": time.time()}}
         )
         
@@ -131,7 +144,7 @@ def delete_notification(
         user_id = current_user["id"]
         
         result = notifications_coll.delete_one({
-            "_id": notification_id,
+            "_id": _notification_object_id(notification_id),
             "user_id": user_id
         })
         
@@ -168,13 +181,17 @@ def get_notification_settings(current_user: dict = Depends(get_current_active_us
                     "daily_report_enabled": True,
                     "daily_report_time": "17:00",  # 5 PM
                     "email_notifications_enabled": True,
-                    "email": current_user.get("email")
+                    "email": current_user.get("email"),
+                    **PUSH_DEFAULTS,
                 }
             }
-        
+
+        data = serialize_doc(settings)
+        for key, value in PUSH_DEFAULTS.items():
+            data.setdefault(key, value)
         return {
             "success": True,
-            "data": serialize_doc(settings)
+            "data": data
         }
         
     except Exception as e:
@@ -200,20 +217,27 @@ def update_notification_settings(
             "signal_notification_enabled",
             "daily_report_enabled",
             "daily_report_time",
-            "email_notifications_enabled"
+            "email_notifications_enabled",
+            *PUSH_SETTING_FIELDS,
         }
-        
+
         update_doc = {k: v for k, v in settings.items() if k in allowed_fields}
+        for key in ("push_quiet_start", "push_quiet_end"):
+            if key in update_doc and update_doc[key] not in (None, ""):
+                if parse_hhmm(update_doc[key]) is None:
+                    raise HTTPException(status_code=400, detail=f"{key} 格式应为 HH:MM")
         update_doc["updated_at"] = time.time()
-        
+
         settings_coll.update_one(
             {"user_id": user_id},
             {"$set": update_doc},
             upsert=True
         )
-        
+
         return {"success": True, "data": update_doc}
-        
+
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"更新设置失败: {str(e)}")
 
@@ -253,6 +277,7 @@ def send_test_email(
 @router.post("/notifications/create", summary="创建通知（内部使用）")
 def create_notification(
     payload: Dict[str, Any],
+    background_tasks: BackgroundTasks,
     current_user: dict = Depends(get_current_active_user)
 ):
     """Create a notification (internal use).
@@ -284,7 +309,10 @@ def create_notification(
         }
         
         result = notifications_coll.insert_one(notification)
-        
+        background_tasks.add_task(
+            dispatch_push_for_notification, collections, notification, result.inserted_id
+        )
+
         return {
             "success": True,
             "notification_id": str(result.inserted_id)
