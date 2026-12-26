@@ -170,6 +170,7 @@ class QmtClientCreate(BaseModel):
     # mailbox (file) or a shared-memory gateway endpoint (trade / quote).
     endpoint_kind: Optional[str] = None  # mailbox | trade_gateway | quote_gateway
     transport: Optional[str] = None  # file | shm
+    node_id: Optional[str] = None  # Windows node hosting this endpoint (shm required)
     qmt_account_id: Optional[str] = None
     tag_prefix: Optional[str] = None
     config_path: Optional[str] = None
@@ -186,6 +187,7 @@ class QmtClientUpdate(BaseModel):
     sort_order: Optional[int] = None
     endpoint_kind: Optional[str] = None
     transport: Optional[str] = None
+    node_id: Optional[str] = None
     qmt_account_id: Optional[str] = None
     tag_prefix: Optional[str] = None
     config_path: Optional[str] = None
@@ -201,8 +203,10 @@ class TraderExecutorConfig(BaseModel):
     trader_container_name: Optional[str] = None
     auto_manage: Optional[bool] = None
     executor_transport: Optional[str] = None  # qmt_bridge_file | qmt_shm
+    executor_node_id: Optional[str] = None  # Windows node owning shm executor
     qmt_shm_tag: Optional[str] = None
     qmt_shm_config: Optional[str] = None
+    qmt_shm_allow_orders: Optional[bool] = None
 
 
 class SecuritiesAccountUpdate(BaseModel):
@@ -228,7 +232,10 @@ class SecuritiesAccountResponse(SecuritiesAccountBase):
     trading_status_reason: Optional[str] = None
     mapping_complete: Optional[bool] = None
     executor_transport: Optional[str] = None
+    executor_node_id: Optional[str] = None
     qmt_shm_tag: Optional[str] = None
+    qmt_shm_allow_orders: Optional[bool] = None
+    node_online: Optional[bool] = None
     instance_state: Optional[str] = None
     worker_seen_at: Optional[float] = None
     broker_ok_at: Optional[float] = None

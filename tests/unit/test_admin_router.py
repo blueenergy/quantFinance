@@ -1,4 +1,5 @@
 import re
+import time
 import pytest
 from fastapi.testclient import TestClient
 from routers import admin
@@ -136,6 +137,7 @@ def test_list_qmt_clients_exposes_shm_endpoint_and_joined_status(monkeypatch):
             "broker": "国金证券",
             "transport": "shm",
             "endpoint_kind": "quote_gateway",
+            "node_id": "quantworks",
             "tag_prefix": "QMTQ_GJ_",
             "qmt_account_id": "8885156549",
             "config_path": "D:\\trading\\quantTrader\\config.qmt_shm.json",
@@ -154,6 +156,7 @@ def test_list_qmt_clients_exposes_shm_endpoint_and_joined_status(monkeypatch):
     ]
     status = [
         {
+            "node_id": "quantworks",
             "tag_prefix": "QMTQ_GJ_",
             "gateway_ok": True,
             "model_ok": True,
@@ -181,6 +184,7 @@ def test_list_qmt_clients_exposes_shm_endpoint_and_joined_status(monkeypatch):
     assert shm["transport"] == "shm"
     assert shm["endpoint_kind"] == "quote_gateway"
     assert shm["tag_prefix"] == "QMTQ_GJ_"
+    assert shm["node_id"] == "quantworks"
     assert shm["status"]["gateway_ok"] is True
     assert shm["status"]["hb_age_seconds"] == 5.0
     legacy = by_name["旧 Mailbox"]
@@ -194,3 +198,119 @@ def test_validate_qmt_endpoint_requires_tag_for_shm():
     with pytest.raises(Exception) as exc:
         admin._validate_qmt_endpoint({"transport": "shm", "endpoint_kind": "trade_gateway"})
     assert "tag_prefix" in str(exc.value)
+
+
+@pytest.mark.unit
+def test_qmt_clients_status_join_uses_node_and_tag(monkeypatch):
+    clients = [
+        {
+            "_id": "000000000000000000000001",
+            "name": "节点A",
+            "broker": "国信证券",
+            "transport": "shm",
+            "endpoint_kind": "trade_gateway",
+            "node_id": "node-a",
+            "tag_prefix": "QMTEV_GS_",
+            "enabled": True,
+        },
+        {
+            "_id": "000000000000000000000002",
+            "name": "节点B",
+            "broker": "国信证券",
+            "transport": "shm",
+            "endpoint_kind": "trade_gateway",
+            "node_id": "node-b",
+            "tag_prefix": "QMTEV_GS_",
+            "enabled": True,
+        },
+    ]
+    status = [
+        {"node_id": "node-a", "tag_prefix": "QMTEV_GS_", "gateway_ok": True, "hb_age_seconds": 5.0},
+        {"node_id": "node-b", "tag_prefix": "QMTEV_GS_", "gateway_ok": False, "hb_age_seconds": 300.0},
+    ]
+    fake_collections = {
+        "qmt_clients": FakeCollection(clients),
+        "qmt_endpoint_status": FakeCollection(status),
+    }
+    monkeypatch.setattr(admin, "get_db_collections", lambda: fake_collections)
+    client = TestClient(app)
+    client.app.dependency_overrides[admin.get_current_admin_user] = lambda: {"id": "a", "username": "admin"}
+    resp = client.get("/api/admin/qmt-clients")
+    client.app.dependency_overrides.pop(admin.get_current_admin_user, None)
+    assert resp.status_code == 200, resp.text
+    by_name = {row["name"]: row for row in resp.json()["data"]}
+    assert by_name["节点A"]["status"]["gateway_ok"] is True
+    assert by_name["节点B"]["status"]["gateway_ok"] is False
+
+
+@pytest.mark.unit
+def test_list_qmt_nodes_reports_online_and_stale(monkeypatch):
+    now = time.time()
+    nodes = [
+        {"_id": "n1", "node_id": "quantworks", "hostname": "QUANTWORKS", "last_seen_at": now - 10},
+        {"_id": "n2", "node_id": "lan-2", "hostname": "LAN2", "last_seen_at": now - 600},
+        {"_id": "n3", "node_id": "lan-3", "hostname": "LAN3"},
+    ]
+    fake_collections = {"qmt_nodes": FakeCollection(nodes)}
+    monkeypatch.setattr(admin, "get_db_collections", lambda: fake_collections)
+    client = TestClient(app)
+    client.app.dependency_overrides[admin.get_current_admin_user] = lambda: {"id": "a", "username": "admin"}
+    resp = client.get("/api/admin/qmt-nodes")
+    client.app.dependency_overrides.pop(admin.get_current_admin_user, None)
+    assert resp.status_code == 200, resp.text
+    by_id = {row["node_id"]: row for row in resp.json()["data"]}
+    assert by_id["quantworks"]["online"] is True
+    assert by_id["lan-2"]["online"] is False
+    assert by_id["lan-3"]["online"] is None
+
+
+@pytest.mark.unit
+def test_validate_qmt_endpoint_requires_node_for_shm():
+    with pytest.raises(Exception) as exc:
+        admin._validate_qmt_endpoint(
+            {"transport": "shm", "endpoint_kind": "trade_gateway", "tag_prefix": "QMTEV_X_"}
+        )
+    assert "node_id" in str(exc.value)
+
+
+@pytest.mark.unit
+def test_validate_executor_mapping_requires_node_for_shm():
+    with pytest.raises(Exception) as exc:
+        admin._validate_executor_mapping(
+            {
+                "executor_transport": "qmt_shm",
+                "qmt_account_id": "330030210437",
+                "qmt_shm_tag": "QMTEV_GS_",
+            }
+        )
+    assert "executor_node_id" in str(exc.value)
+    admin._validate_executor_mapping(
+        {
+            "executor_transport": "qmt_shm",
+            "qmt_account_id": "330030210437",
+            "qmt_shm_tag": "QMTEV_GS_",
+            "executor_node_id": "quantworks",
+        }
+    )
+
+
+@pytest.mark.unit
+def test_qmt_shm_tag_is_unique_per_node():
+    existing = {
+        "_id": "000000000000000000000001",
+        "transport": "shm",
+        "node_id": "node-a",
+        "tag_prefix": "QMTEV_GS_",
+    }
+    col = FakeCollection([existing])
+    # same tag on another node is fine
+    admin._check_qmt_shm_tag_unique(
+        col,
+        {"transport": "shm", "node_id": "node-b", "tag_prefix": "QMTEV_GS_"},
+    )
+    with pytest.raises(Exception) as exc:
+        admin._check_qmt_shm_tag_unique(
+            col,
+            {"transport": "shm", "node_id": "node-a", "tag_prefix": "QMTEV_GS_"},
+        )
+    assert "已存在" in str(exc.value)

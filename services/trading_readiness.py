@@ -12,11 +12,15 @@ Two executor transports exist (2026-12-26):
   talks to QMT over a bqbox file mailbox -> mapping needs QMT account id,
   mailbox root and trader client id.
 * ``qmt_shm`` (Windows-native): quantTrader runs as a Windows process next to
-  the QMT terminal and talks over named shared memory (tag prefix) -> mapping
-  needs QMT account id and the shm tag prefix.  Channel health is judged from
-  the broker's last successful snapshot (``last_broker_ok_at``), not from the
-  process heartbeat alone (the loop keeps heartbeating while broker calls
-  time out).
+  the QMT terminal on a specific Windows node and talks over named shared
+  memory (tag prefix) -> mapping needs QMT account id, the shm tag prefix and
+  the owning node (``executor_node_id``).  When the node has reported a
+  heartbeat to ``finance.qmt_nodes`` and it is stale, readiness becomes
+  ``node_down``.  A node doc without a heartbeat yet (rollout / before first
+  supervisor run) is treated as unknown, never as down.  Channel health is
+  judged from the broker's last successful snapshot
+  (``last_broker_ok_at``), not from the process heartbeat alone (the loop keeps
+  heartbeating while broker calls time out).
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ from typing import Any, Dict, Optional
 from fastapi import HTTPException
 
 READY_STALE_SECONDS = 180
+NODE_STALE_SECONDS = 120
 
 EXECUTOR_TRANSPORT_FILE = "qmt_bridge_file"
 EXECUTOR_TRANSPORT_SHM = "qmt_shm"
@@ -51,7 +56,11 @@ def executor_transport(account: Dict[str, Any]) -> str:
 
 def mapping_complete(account: Dict[str, Any]) -> bool:
     if executor_transport(account) == EXECUTOR_TRANSPORT_SHM:
-        return bool(account.get("qmt_account_id") and account.get("qmt_shm_tag"))
+        return bool(
+            account.get("qmt_account_id")
+            and account.get("qmt_shm_tag")
+            and account.get("executor_node_id")
+        )
     return bool(
         account.get("qmt_account_id")
         and account.get("qmt_mailbox_root")
@@ -61,7 +70,7 @@ def mapping_complete(account: Dict[str, Any]) -> bool:
 
 def mapping_reason(account: Dict[str, Any]) -> str:
     if executor_transport(account) == EXECUTOR_TRANSPORT_SHM:
-        return "执行端点映射不完整（QMT 账户号 / shm tag）"
+        return "执行端点映射不完整（QMT 账户号 / shm tag / 节点）"
     return "执行端点映射不完整（QMT 账户号 / mailbox / client_id）"
 
 
@@ -96,6 +105,7 @@ def account_trading_readiness(
 
     live = bool(account.get("live_trading_enabled"))
     mapped = mapping_complete(account)
+    executor_node_id = str(account.get("executor_node_id") or "").strip()
 
     worker_coll = collections.get("worker_status")
     account_coll = collections.get("trader_accounts")
@@ -107,6 +117,9 @@ def account_trading_readiness(
             "trading_status_reason": "",
             "mapping_complete": mapped,
             "executor_transport": transport,
+            "executor_node_id": executor_node_id or None,
+            "node_seen_at": None,
+            "node_online": None,
             "instance_state": "unknown",
             "worker_seen_at": None,
             "broker_ok_at": None,
@@ -128,6 +141,21 @@ def account_trading_readiness(
     instance_ok = worker_age is not None and worker_age <= stale_seconds
     sync_ok = sync_age is not None and sync_age <= stale_seconds
 
+    node_online = None
+    node_seen_at = None
+    node_down = False
+    node_coll = collections.get("qmt_nodes")
+    if is_shm and executor_node_id and node_coll is not None:
+        try:
+            node_doc = node_coll.find_one({"node_id": executor_node_id}) or {}
+        except Exception:  # noqa: BLE001 - limited fakes must not break readiness
+            node_doc = {}
+        node_seen_at = node_doc.get("last_seen_at")
+        node_age = _age_seconds(node_seen_at, now)
+        if node_age is not None:
+            node_online = node_age <= NODE_STALE_SECONDS
+            node_down = not node_online
+
     broker_ok_at = worker.get("last_broker_ok_at")
     broker_age = _age_seconds(broker_ok_at, now)
     # Older traders do not report broker health; then heartbeat is all we have.
@@ -147,6 +175,9 @@ def account_trading_readiness(
     elif not mapped:
         status = "no_mapping"
         reason = mapping_reason(account)
+    elif node_down:
+        status = "node_down"
+        reason = f"Windows QMT 节点 {executor_node_id} 心跳过期"
     elif not instance_ok:
         status = "instance_down"
         reason = "执行实例未运行或心跳过期"
@@ -167,6 +198,9 @@ def account_trading_readiness(
         "trading_status_reason": reason,
         "mapping_complete": mapped,
         "executor_transport": transport,
+        "executor_node_id": executor_node_id or None,
+        "node_seen_at": node_seen_at,
+        "node_online": node_online,
         "instance_state": "running" if instance_ok else ("stale" if worker_age is not None else "missing"),
         "worker_seen_at": worker.get("last_seen_at"),
         "broker_ok_at": broker_ok_at,

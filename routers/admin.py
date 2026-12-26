@@ -1243,15 +1243,35 @@ def delete_broker(broker_id: str, admin_user: dict = Depends(get_current_admin_u
 # 交易实例（executor 映射 + 实例状态）
 # ---------------------------------------------------------------------------
 
+QMT_NODE_STALE_SECONDS = 120
+
 _EXECUTOR_FIELDS = (
     "qmt_account_id",
     "qmt_mailbox_root",
     "trader_client_id",
     "trader_container_name",
     "executor_transport",
+    "executor_node_id",
     "qmt_shm_tag",
     "qmt_shm_config",
 )
+
+
+def _validate_executor_mapping(merged: dict) -> None:
+    if executor_transport(merged) != EXECUTOR_TRANSPORT_SHM:
+        return
+    if not _opt_str(merged.get("qmt_shm_tag")):
+        raise HTTPException(status_code=400, detail="qmt_shm 端点必须填写 qmt_shm_tag")
+    if not _opt_str(merged.get("executor_node_id")):
+        raise HTTPException(status_code=400, detail="qmt_shm 端点必须填写 executor_node_id")
+
+
+def _node_online(doc: dict, now_ts: float):
+    last_seen = doc.get("last_seen_at")
+    if not isinstance(last_seen, (int, float)):
+        return None, None
+    age = max(0.0, now_ts - float(last_seen))
+    return age <= QMT_NODE_STALE_SECONDS, age
 
 
 @router.put("/securities-accounts/{account_id}/executor")
@@ -1281,13 +1301,11 @@ def update_trader_executor(
             detail="executor_transport 必须是 qmt_bridge_file 或 qmt_shm",
         )
     merged = {**doc, **updates}
-    if (
-        executor_transport(merged) == EXECUTOR_TRANSPORT_SHM
-        and not merged.get("qmt_shm_tag")
-    ):
-        raise HTTPException(status_code=400, detail="qmt_shm 端点必须填写 qmt_shm_tag")
+    _validate_executor_mapping(merged)
     if payload.auto_manage is not None:
         updates["auto_manage"] = bool(payload.auto_manage)
+    if payload.qmt_shm_allow_orders is not None:
+        updates["qmt_shm_allow_orders"] = bool(payload.qmt_shm_allow_orders)
     updates["updated_at"] = datetime.now(timezone.utc)
     col.update_one({"_id": oid}, {"$set": updates})
     log_admin_action(
@@ -1317,10 +1335,23 @@ def list_trader_instances(admin_user: dict = Depends(get_current_admin_user)):
         str(row["_id"]): row.get("username")
         for row in collections["users"].find({}, {"username": 1})
     }
+    nodes_by_id = {}
+    node_coll = collections.get("qmt_nodes")
+    if node_coll is not None:
+        try:
+            for row in node_coll.find({}):
+                if row.get("node_id"):
+                    nodes_by_id[str(row["node_id"])] = row
+        except Exception:  # noqa: BLE001
+            nodes_by_id = {}
+    now_ts = time.time()
     data = []
     for account in accounts:
         sec_id = str(account["_id"])
         status = status_docs.get(sec_id) or {}
+        executor_node_id = account.get("executor_node_id")
+        node_doc = nodes_by_id.get(str(executor_node_id or "")) or {}
+        node_online, node_age = _node_online(node_doc, now_ts)
         data.append(
             {
                 "id": sec_id,
@@ -1335,8 +1366,12 @@ def list_trader_instances(admin_user: dict = Depends(get_current_admin_user)):
                 "trader_client_id": account.get("trader_client_id"),
                 "trader_container_name": account.get("trader_container_name"),
                 "executor_transport": executor_transport(account),
+                "executor_node_id": executor_node_id,
                 "qmt_shm_tag": account.get("qmt_shm_tag"),
                 "qmt_shm_config": account.get("qmt_shm_config"),
+                "qmt_shm_allow_orders": bool(account.get("qmt_shm_allow_orders", False)),
+                "node_online": node_online,
+                "node_last_seen_at": node_doc.get("last_seen_at"),
                 "mapping_complete": _mapping_complete(account),
                 "desired_running": bool(
                     account.get("live_trading_enabled")
@@ -1365,6 +1400,7 @@ _QMT_ENDPOINT_KINDS = ("mailbox", "trade_gateway", "quote_gateway")
 _QMT_TRANSPORTS = ("file", "shm")
 _QMT_ENDPOINT_OPTIONAL_FIELDS = (
     "mailbox_root",
+    "node_id",
     "qmt_account_id",
     "tag_prefix",
     "config_path",
@@ -1393,6 +1429,7 @@ def _qmt_client_payload(doc: dict) -> dict:
         "sort_order": int(doc.get("sort_order") or 0),
         "transport": transport,
         "endpoint_kind": endpoint_kind,
+        "node_id": doc.get("node_id"),
         "qmt_account_id": doc.get("qmt_account_id"),
         "tag_prefix": doc.get("tag_prefix"),
         "config_path": doc.get("config_path"),
@@ -1428,20 +1465,54 @@ def _validate_qmt_endpoint(merged: dict) -> None:
             raise HTTPException(
                 status_code=400, detail=f"mailbox_root 在 host 上不存在：{mailbox_root}"
             )
-    if transport == "shm" and not _opt_str(merged.get("tag_prefix")):
-        raise HTTPException(status_code=400, detail="shm 型端点必须填写 tag_prefix")
+    if transport == "shm":
+        if not _opt_str(merged.get("tag_prefix")):
+            raise HTTPException(status_code=400, detail="shm 型端点必须填写 tag_prefix")
+        if not _opt_str(merged.get("node_id")):
+            raise HTTPException(status_code=400, detail="shm 型端点必须填写 node_id")
+
+
+def _check_qmt_shm_tag_unique(col, candidate: dict, exclude_id: str | None = None) -> None:
+    """A shm tag prefix is unique per Windows node (shared memory is node-local)."""
+    if candidate.get("transport") != "shm":
+        return
+    node_id = _opt_str(candidate.get("node_id"))
+    tag_prefix = _opt_str(candidate.get("tag_prefix"))
+    if not node_id or not tag_prefix:
+        return
+    try:
+        rows = col.find({"transport": "shm"})
+    except Exception:  # noqa: BLE001
+        return
+    for row in rows:
+        if row.get("transport") != "shm":
+            continue
+        if exclude_id and str(row.get("_id")) == str(exclude_id):
+            continue
+        if _opt_str(row.get("node_id")) != node_id:
+            continue
+        if _opt_str(row.get("tag_prefix")) == tag_prefix:
+            raise HTTPException(
+                status_code=409,
+                detail=f"节点 {node_id} 下 shm tag_prefix 已存在：{tag_prefix}",
+            )
 
 
 @router.get("/qmt-clients")
 def list_qmt_clients(
     broker: Optional[str] = Query(None),
+    node_id: Optional[str] = Query(None),
     admin_user: dict = Depends(get_current_admin_user),
 ):
     cols = get_db_collections()
     col = cols["qmt_clients"]
-    query = {"broker": broker} if broker else {}
+    query = {}
+    if broker:
+        query["broker"] = broker
+    if node_id:
+        query["node_id"] = node_id
     docs = list(col.find(query).sort([("sort_order", 1), ("name", 1)]))
-    status_by_tag: dict = {}
+    status_by_key: dict = {}
     status_coll = cols.get("qmt_endpoint_status")
     if status_coll is not None:
         try:
@@ -1449,7 +1520,7 @@ def list_qmt_clients(
                 tag = row.get("tag_prefix")
                 if not tag:
                     continue
-                status_by_tag[str(tag)] = {
+                status_by_key[(str(row.get("node_id") or ""), str(tag))] = {
                     "gateway_ok": row.get("gateway_ok"),
                     "model_ok": row.get("model_ok"),
                     "map_ok": row.get("map_ok"),
@@ -1460,12 +1531,14 @@ def list_qmt_clients(
                     "detail": row.get("detail"),
                 }
         except Exception:  # noqa: BLE001 - status join must never break the registry
-            status_by_tag = {}
+            status_by_key = {}
     data = [
         _qmt_client_payload(
             {
                 **d,
-                "_status": status_by_tag.get(str(d.get("tag_prefix") or "")),
+                "_status": status_by_key.get(
+                    (str(d.get("node_id") or ""), str(d.get("tag_prefix") or ""))
+                ),
             }
         )
         for d in docs
@@ -1497,6 +1570,7 @@ def create_qmt_client(payload: QmtClientCreate, admin_user: dict = Depends(get_c
     col = get_db_collections()["qmt_clients"]
     if col.find_one({"name": name}):
         raise HTTPException(status_code=409, detail=f"QMT 客户端已存在：{name}")
+    _check_qmt_shm_tag_unique(col, doc)
     order = payload.sort_order
     if order is None:
         last = col.find_one({}, sort=[("sort_order", -1)])
@@ -1553,8 +1627,33 @@ def update_qmt_client(
     merged.setdefault("transport", "file")
     merged.setdefault("endpoint_kind", "mailbox")
     _validate_qmt_endpoint(merged)
+    _check_qmt_shm_tag_unique(col, merged, exclude_id=str(oid))
     col.update_one({"_id": oid}, {"$set": updates})
     return {"success": True, "data": _qmt_client_payload({**doc, **updates})}
+
+
+@router.get("/qmt-nodes")
+def list_qmt_nodes(admin_user: dict = Depends(get_current_admin_user)):
+    """Windows QMT nodes (heartbeat written by supervisor/collector)."""
+    coll = get_db_collections().get("qmt_nodes")
+    rows = []
+    if coll is not None:
+        try:
+            rows = list(coll.find({}).sort([("node_id", 1)]))
+        except Exception:  # noqa: BLE001
+            rows = []
+    now_ts = time.time()
+    data = []
+    for row in rows:
+        online, age = _node_online(row, now_ts)
+        data.append(
+            {
+                **serialize_doc(row),
+                "online": online,
+                "last_seen_age_seconds": None if age is None else round(age, 1),
+            }
+        )
+    return {"success": True, "data": data}
 
 
 @router.get("/qmt-endpoint-status")
