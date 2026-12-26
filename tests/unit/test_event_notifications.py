@@ -415,6 +415,216 @@ def test_daily_report_catches_up_within_window_and_skips_when_missing():
     )["sent"] == 2
 
 
+# ── trade execution ─────────────────────────────────────────────────────
+def test_trade_execution_notifies_owner_and_respects_guards(pushes):
+    collections = _db()
+    owner = _user(collections["users"], "owner", entitlements=["securities"])
+    other = _user(collections["users"], "other")
+    disabled = _user(collections["users"], "disabled", entitlements=["securities"])
+    collections["notification_settings"].insert_one(
+        {"user_id": str(disabled["_id"]), "signal_notification_enabled": False}
+    )
+    base = {
+        "symbol": "600519.SH",
+        "name": "贵州茅台",
+        "action": "buy",
+        "filled_qty": 100,
+        "avg_price": 1500.0,
+        "strategy": "momentum",
+        "account_id": "acc-1",
+        "mode": "live",
+    }
+
+    result = en.notify_trade_execution(
+        collections,
+        {**base, "user_id": str(owner["_id"]), "order_id": "order-1"},
+    )
+    assert result["notified"] == 1
+    doc = collections["notifications"].find_one({})
+    assert doc["type"] == "trade_execution"
+    assert doc["data"]["tab"] == "portfolio"
+    assert "买入 贵州茅台 100股" in doc["title"]
+    assert "成交价 1500.00" in doc["message"]
+    assert "成交额 15 万" in doc["message"]
+    assert "order_id order-1" in doc["message"]
+    assert len(pushes) == 1
+
+    # Replaying the same fill is deduped by order_id.
+    again = en.notify_trade_execution(
+        collections,
+        {**base, "user_id": str(owner["_id"]), "order_id": "order-1"},
+    )
+    assert again["notified"] == 0
+    assert collections["notifications"].count_documents({}) == 1
+
+    assert en.notify_trade_execution(
+        collections,
+        {**base, "user_id": str(other["_id"]), "order_id": "order-2"},
+    )["skipped"] == "unentitled"
+    assert en.notify_trade_execution(
+        collections,
+        {**base, "user_id": str(disabled["_id"]), "order_id": "order-3"},
+    )["skipped"] == "disabled"
+    assert en.notify_trade_execution(
+        collections,
+        {**base, "user_id": str(owner["_id"]), "order_id": "order-4", "mode": "paper"},
+    )["skipped"] == "not_live"
+
+
+# ── market stress ───────────────────────────────────────────────────────
+def _stress_snapshot(level=2, as_of="202612261011", as_of_hm="10:11"):
+    return {
+        "trade_date": "20261226",
+        "as_of": as_of,
+        "as_of_hm": as_of_hm,
+        "level": level,
+        "key": {
+            "code": "399006.SZ",
+            "name": "创业板指",
+            "pct": -3.5,
+            "reason": "当日 ≤ P95",
+        },
+        "yin": 0.85,
+        "down5": 1081,
+        "limit_down": 21,
+        "turnover_yi": 14700.0,
+        "stale": False,
+    }
+
+
+def test_market_stress_notifies_entitled_users_and_dedupes(pushes):
+    collections = _db()
+    first = _user(collections["users"], "first", entitlements=["market-analysis"])
+    second = _user(collections["users"], "second", entitlements=["market-regime"])
+    disabled = _user(collections["users"], "disabled", entitlements=["market-analysis"])
+    _user(collections["users"], "plain")
+    _user(
+        collections["users"],
+        "inactive",
+        entitlements=["market-analysis"],
+        is_active=False,
+    )
+    collections["notification_settings"].insert_one(
+        {"user_id": str(disabled["_id"]), "signal_notification_enabled": False}
+    )
+
+    result = en.notify_market_stress(collections, _stress_snapshot(level=2))
+    assert result["users"] == 4
+    assert result["notified"] == 3
+    docs = list(collections["notifications"].find({}))
+    recipients = {doc["user_id"] for doc in docs}
+    assert {str(first["_id"]), str(second["_id"])} <= recipients
+    assert str(disabled["_id"]) not in recipients
+    doc = docs[0]
+    assert doc["type"] == "market_stress"
+    assert doc["data"]["tab"] == "market"
+    assert doc["data"]["level"] == 2
+    assert doc["data"]["url"] == "/m/?tab=market&view=briefing"
+    assert "L2 警报" in doc["title"]
+    assert "创业板指 -3.50%" in doc["message"]
+    assert "阴谱 85%" in doc["message"] and "跌超5% 1081只" in doc["message"]
+    assert len(pushes) == 3
+
+    # Replaying the exact snapshot does not duplicate.
+    again = en.notify_market_stress(collections, _stress_snapshot(level=2))
+    assert again["notified"] == 0
+    assert collections["notifications"].count_documents({}) == 3
+
+    # L3 alert is high priority so it can bypass quiet hours.
+    upgraded = en.notify_market_stress(
+        collections, _stress_snapshot(level=3, as_of="202612261110", as_of_hm="11:10")
+    )
+    assert upgraded["notified"] == 3
+    high_doc = collections["notifications"].find_one({"data.level": 3})
+    assert high_doc["priority"] == "high"
+    assert "L3 极端" in high_doc["title"]
+
+
+# ── market event reminders ──────────────────────────────────────────────
+def test_market_event_reminders_window_importance_and_dedupe(pushes):
+    collections = _db()
+    owner = _user(collections["users"], "owner", entitlements=["market-events"])
+    disabled = _user(collections["users"], "disabled", entitlements=["market-events"])
+    _user(collections["users"], "plain")
+    collections["notification_settings"].insert_one(
+        {"user_id": str(disabled["_id"]), "signal_notification_enabled": False}
+    )
+    data = mongomock.MongoClient()["data_test"]
+    events = data["market_events"]
+    # now = 21:00 Asia/Shanghai -> 13:00 UTC; 21:25 CST = 13:25 UTC.
+    events.insert_many(
+        [
+            {
+                "identity_key": "us-pce",
+                "title": "美国11月PCE物价指数",
+                "importance": 4,
+                "region": "US",
+                "category": "macro_data",
+                "event_time": datetime(2026, 12, 26, 13, 25),
+                "status": "scheduled",
+                "llm_brief": "关注美元与美债反应",
+            },
+            {
+                "identity_key": "low-importance",
+                "title": "低重要性事件",
+                "importance": 3,
+                "event_time": datetime(2026, 12, 26, 13, 25),
+                "status": "scheduled",
+            },
+            {
+                "identity_key": "outside-window",
+                "title": "超过30分钟",
+                "importance": 4,
+                "event_time": datetime(2026, 12, 26, 15, 25),
+                "status": "scheduled",
+            },
+            {
+                "identity_key": "cancelled",
+                "title": "已取消事件",
+                "importance": 4,
+                "event_time": datetime(2026, 12, 26, 13, 25),
+                "status": "cancelled",
+            },
+            {
+                "identity_key": "placeholder",
+                "title": "待定事件（预计）",
+                "importance": 4,
+                "event_time": datetime(2026, 12, 26, 13, 25),
+                "status": "scheduled",
+            },
+            {
+                "identity_key": "default-time",
+                "title": "时间待定事件",
+                "importance": 4,
+                "event_time": datetime(2026, 12, 26, 13, 25),
+                "status": "scheduled",
+                "time_is_default": True,
+            },
+        ]
+    )
+
+    result = en.scan_market_event_reminders(
+        collections, data, now=datetime(2026, 12, 26, 21, 0)
+    )
+    assert result == {"events": 1, "users": 3, "notified": 2}
+    doc = collections["notifications"].find_one({"user_id": str(owner["_id"])})
+    assert doc["type"] == "market_event"
+    assert "重要事件提醒 · 美国11月PCE物价指数" in doc["title"]
+    assert "12月26日 21:25" in doc["message"]
+    assert "US" in doc["message"] and "macro_data" in doc["message"]
+    assert "关注美元与美债反应" in doc["message"]
+    assert doc["data"]["tab"] == "market"
+    assert doc["data"]["url"] == "/m/?tab=market&view=briefing"
+    assert doc["data"]["identity_key"] == "us-pce"
+    assert len(pushes) == 2
+
+    replay = en.scan_market_event_reminders(
+        collections, data, now=datetime(2026, 12, 26, 21, 0)
+    )
+    assert replay["notified"] == 0
+    assert collections["notifications"].count_documents({}) == 2
+
+
 # ── scheduler wiring ────────────────────────────────────────────────────
 def test_scheduler_registers_event_notification_jobs():
     import scheduler
@@ -423,6 +633,7 @@ def test_scheduler_registers_event_notification_jobs():
         "watchlist_mover_alert",
         "portfolio_risk_alert",
         "daily_report_push",
+        "market_event_reminder",
     ):
         assert job_id in scheduler.TASK_MAP
         assert job_id in scheduler.DEFAULT_SCHEDULES

@@ -770,6 +770,7 @@ def trade_fill_notify_task():
     on the next tick.
     """
     from db import get_db_collections
+    from services.event_notifications import notify_trade_execution
     from services.ops_notify import send_ops_alert
 
     job_id = "trade_fill_notify"
@@ -802,6 +803,9 @@ def trade_fill_notify_task():
                     "updated_at": {"$gte": watermark},
                 },
                 {
+                    "user_id": 1,
+                    "name": 1,
+                    "mode": 1,
                     "symbol": 1,
                     "action": 1,
                     "size": 1,
@@ -820,6 +824,19 @@ def trade_fill_notify_task():
         )
 
         for doc in pending:
+            try:
+                user_result = notify_trade_execution(collections, doc)
+                if user_result.get("notified"):
+                    log.info(
+                        "[FillNotify] user notified %s",
+                        doc.get("order_id"),
+                    )
+            except Exception as notify_exc:  # noqa: BLE001 - DingTalk still runs
+                log.error(
+                    "[FillNotify] user notification failed: %s",
+                    notify_exc,
+                    exc_info=True,
+                )
             price = doc.get("avg_price") or doc.get("price")
             size = int(doc.get("filled_qty") or doc.get("size") or 0)
             amount = float(price) * size if price else 0.0
@@ -996,6 +1013,23 @@ def market_stress_alert_task():
             now=now,
         )
         log.info("[MarketStressAlert] %s", result)
+        if result.get("sent"):
+            try:
+                from db import get_db_collections
+                from services.event_notifications import notify_market_stress
+
+                notify_result = notify_market_stress(
+                    get_db_collections(), snapshot
+                )
+                log.info(
+                    "[MarketStressAlert] user notifications: %s", notify_result
+                )
+            except Exception as notify_exc:  # noqa: BLE001 - DingTalk already sent
+                log.error(
+                    "[MarketStressAlert] user notification failed: %s",
+                    notify_exc,
+                    exc_info=True,
+                )
     except Exception as exc:  # noqa: BLE001 - never kill the scheduler thread
         log.error("[MarketStressAlert] failed: %s", exc, exc_info=True)
     finally:
@@ -1084,6 +1118,27 @@ def daily_report_push_task():
             log.info("[DailyReportPush] %s", result)
     except Exception as exc:  # noqa: BLE001 - never kill the scheduler thread
         log.error("[DailyReportPush] failed: %s", exc, exc_info=True)
+    finally:
+        _release_scheduler_job_lock(job_id)
+
+
+def market_event_reminder_task():
+    """Remind users 30 minutes before ★4+ scheduled market events."""
+    from db import get_data_db, get_db_collections
+    from services.event_notifications import scan_market_event_reminders
+
+    job_id = "market_event_reminder"
+    if not _acquire_scheduler_job_lock(job_id, ttl_seconds=120):
+        return
+    try:
+        now = datetime.now().astimezone()
+        result = scan_market_event_reminders(
+            get_db_collections(), get_data_db(), now=now
+        )
+        if result.get("notified"):
+            log.info("[MarketEventReminder] %s", result)
+    except Exception as exc:  # noqa: BLE001 - never kill the scheduler thread
+        log.error("[MarketEventReminder] failed: %s", exc, exc_info=True)
     finally:
         _release_scheduler_job_lock(job_id)
 
@@ -1211,6 +1266,7 @@ TASK_MAP = {
     'watchlist_mover_alert': watchlist_mover_alert_task,
     'portfolio_risk_alert': portfolio_risk_alert_task,
     'daily_report_push': daily_report_push_task,
+    'market_event_reminder': market_event_reminder_task,
     'live_plan_auto_publish': live_plan_auto_publish_task,
     'data_catalog_snapshot': data_catalog_snapshot_task,
 }
@@ -1453,6 +1509,13 @@ DEFAULT_SCHEDULES = {
         'hour': '16-23',
         'minute': '*/5',
         'day_of_week': 'mon-fri',
+        'is_active': True,
+    },
+    'market_event_reminder': {
+        'name': "重要事件提前30分钟提醒 (每5分钟)",
+        'type': "cron",
+        'hour': '0-23',
+        'minute': '*/5',
         'is_active': True,
     },
     'data_catalog_snapshot': {

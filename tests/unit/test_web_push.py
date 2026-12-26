@@ -97,6 +97,10 @@ def test_event_notification_types_map_to_categories_and_tabs():
     assert web_push.build_push_payload({"type": "national_team"})["url"] == "/m/?tab=national-team"
     assert web_push.build_push_payload({"type": "watchlist_mover"})["url"] == "/m/?tab=watchlist"
     assert web_push.build_push_payload({"type": "portfolio_risk"})["url"] == "/m/?tab=portfolio"
+    assert web_push.category_for_type("market_stress") == "signal"
+    assert web_push.category_for_type("market_event") == "signal"
+    assert web_push.build_push_payload({"type": "market_stress"})["url"] == "/m/?tab=market"
+    assert web_push.build_push_payload({"type": "market_event"})["url"] == "/m/?tab=market"
 
 
 def test_build_payload_unknown_type_opens_notification_center():

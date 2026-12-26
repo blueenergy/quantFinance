@@ -1,11 +1,14 @@
 """User-facing event notifications (in-app notification center + Web Push).
 
-Four event sources are covered:
+Event sources covered:
 
 - national-team level upgrades (hooked after the DingTalk send in scheduler)
 - watchlist intraday movers (``watchlist_alert_scan``)
 - portfolio holding loss thresholds (``portfolio_risk_alert_scan``)
 - daily close report (``daily_report_push``)
+- strategy fills (hooked into ``trade_fill_notify``)
+- market-stress L2+ alerts (hooked after the DingTalk send in scheduler)
+- high-importance market events (``market_event_reminder``, 30 min ahead)
 
 All producers insert into ``finance.notifications`` first (source of truth) and
 then call ``dispatch_push_for_notification`` best-effort. Durable state lives in
@@ -14,9 +17,11 @@ small per-event collections so scheduler restarts do not replay alerts.
 from __future__ import annotations
 
 import logging
+import re
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from zoneinfo import ZoneInfo
 
 from services.module_registry import can_access_module
 from services.web_push import dispatch_push_for_notification, parse_hhmm
@@ -39,6 +44,31 @@ PORTFOLIO_SESSION_WINDOWS = ((9 * 60 + 35, 11 * 60 + 30), (13 * 60, 15 * 60))
 DAILY_REPORT_DEFAULT_TIME = "17:00"
 DAILY_REPORT_WINDOW_MINUTES = 120
 DAILY_REPORT_RECENT_LOGIN_DAYS = 30
+
+MARKET_EVENT_REMINDER_MINUTES = 30
+MARKET_EVENT_MIN_IMPORTANCE = 4
+_SH_TZ = ZoneInfo("Asia/Shanghai")
+_EVENT_PLACEHOLDER_RE = re.compile(
+    r"[（(]\s*(?:预计|拟于|拟定|拟于|暂定|待定|初步|预计于)[^）)]*[）)]"
+)
+_EVENT_SYNTHETIC_TIMES = {"00:00", "12:02"}
+_MARKET_EVENT_PROJECTION = {
+    "_id": 1,
+    "identity_key": 1,
+    "title": 1,
+    "importance": 1,
+    "region": 1,
+    "category": 1,
+    "event_time": 1,
+    "status": 1,
+    "metric_code": 1,
+    "metrics": 1,
+    "symbol": 1,
+    "is_placeholder": 1,
+    "time_is_default": 1,
+    "llm_brief": 1,
+    "llm_brief_post": 1,
+}
 
 LEVEL_LABELS = {"low": "低", "medium": "中", "high": "高", "extreme": "极高"}
 
@@ -225,6 +255,74 @@ def notify_user(
         except Exception:
             log.exception("notify_user: Web Push dispatch failed user_id=%s", uid)
     return inserted_id if inserted_id is not None else True
+
+
+def _notification_exists(
+    collections: Dict[str, Any], user_id: str, dedupe_key: str
+) -> bool:
+    notifications = collections.get("notifications")
+    if notifications is None or not dedupe_key:
+        return False
+    try:
+        return (
+            notifications.find_one(
+                {"user_id": str(user_id), "dedupe_key": dedupe_key}, {"_id": 1}
+            )
+            is not None
+        )
+    except Exception:
+        return False
+
+
+def _notify_once(
+    collections: Dict[str, Any],
+    user_id: str,
+    notification_type: str,
+    title: str,
+    message: str,
+    *,
+    data: Optional[Dict[str, Any]] = None,
+    priority: str = "medium",
+    dedupe_key: str,
+) -> bool:
+    """Insert a notification unless *dedupe_key* already exists for this user."""
+    if _notification_exists(collections, user_id, dedupe_key):
+        return False
+    return (
+        notify_user(
+            collections,
+            user_id,
+            notification_type,
+            title,
+            message,
+            data=data,
+            priority=priority,
+            dedupe_key=dedupe_key,
+        )
+        is not None
+    )
+
+
+def _find_user(collections: Dict[str, Any], uid: str) -> Optional[Dict[str, Any]]:
+    users = collections.get("users")
+    if users is None or not uid:
+        return None
+    candidates: List[Any] = [uid]
+    try:
+        from bson import ObjectId
+
+        if ObjectId.is_valid(uid):
+            candidates.append(ObjectId(uid))
+    except Exception:
+        pass
+    for candidate in candidates:
+        try:
+            doc = users.find_one({"_id": candidate})
+        except Exception:
+            doc = None
+        if doc:
+            return doc
+    return None
 
 
 # ── national team ───────────────────────────────────────────────────────
@@ -705,6 +803,325 @@ def scan_portfolio_risks(
         "users": len(grouped),
         "notified": notified,
     }
+
+
+# ── trade execution ─────────────────────────────────────────────────────
+def notify_trade_execution(
+    collections: Dict[str, Any], signal_doc: Mapping[str, Any]
+) -> Dict[str, Any]:
+    """Notify the signal owner once when a live order is filled."""
+    doc = signal_doc or {}
+    uid = str(doc.get("user_id") or "")
+    if not uid:
+        return {"notified": 0, "skipped": "no_user"}
+    mode = str(doc.get("mode") or "live").strip().lower()
+    if mode and mode != "live":
+        return {"notified": 0, "skipped": "not_live"}
+    user = _find_user(collections, uid)
+    if not user or not user.get("is_active"):
+        return {"notified": 0, "skipped": "inactive_user"}
+    if not can_access_module(user, "securities"):
+        return {"notified": 0, "skipped": "unentitled"}
+    settings = _settings_for(collections, uid)
+    if settings.get("signal_notification_enabled") is False:
+        return {"notified": 0, "skipped": "disabled"}
+
+    symbol = _normalise_symbol(doc.get("symbol")) or str(doc.get("symbol") or "").strip()
+    name = str(doc.get("name") or "").strip() or symbol or "-"
+    action = str(doc.get("action") or "").strip().lower()
+    action_label = {"buy": "买入", "sell": "卖出"}.get(action, action.upper() or "-")
+    raw_qty = doc.get("filled_qty")
+    if raw_qty in (None, ""):
+        raw_qty = doc.get("size")
+    try:
+        qty = int(raw_qty or 0)
+    except (TypeError, ValueError):
+        qty = 0
+    price = _to_float(doc.get("avg_price"))
+    if price is None:
+        price = _to_float(doc.get("price"))
+    amount = price * qty if price is not None and qty > 0 else None
+    strategy = str(doc.get("strategy") or "").strip()
+    order_id = str(doc.get("order_id") or "").strip()
+    ref = order_id or str(doc.get("_id") or "") or f"{symbol}:{doc.get('updated_at')}"
+    dedupe_key = f"trade_execution:{uid}:{ref}"
+    if _notification_exists(collections, uid, dedupe_key):
+        return {"notified": 0, "skipped": "duplicate"}
+
+    title = f"成交回报 · {action_label} {name} {qty}股"
+    parts: List[str] = []
+    if price is not None:
+        parts.append(f"成交价 {price:.2f}")
+    if amount is not None:
+        parts.append(f"成交额 {_fmt_amount(amount)}")
+    if strategy:
+        parts.append(f"策略 {strategy}")
+    if order_id:
+        parts.append(f"order_id {order_id}")
+    message = " · ".join(parts) or f"{symbol} {action_label}"
+    data = {
+        "tab": "portfolio",
+        "symbol": symbol,
+        "name": name,
+        "action": action,
+        "filled_qty": qty,
+        "price": price,
+        "amount": amount,
+        "order_id": order_id,
+        "strategy": strategy,
+        "account_id": str(doc.get("account_id") or ""),
+    }
+    inserted = notify_user(
+        collections,
+        uid,
+        "trade_execution",
+        title,
+        message,
+        data=data,
+        priority="medium",
+        dedupe_key=dedupe_key,
+    )
+    return {"notified": 1 if inserted is not None else 0}
+
+
+# ── market stress ───────────────────────────────────────────────────────
+def build_market_stress_notification(
+    snapshot: Mapping[str, Any]
+) -> Tuple[str, str, str]:
+    """Return ``(title, message, priority)`` for an L2+ stress alert."""
+    level = int(snapshot.get("level") or 0)
+    label = {2: "警报", 3: "极端"}.get(level, "")
+    head = f"L{level} {label}".strip()
+    trade_date = str(snapshot.get("trade_date") or "-")
+    as_of = str(snapshot.get("as_of_hm") or "").strip()
+    if not as_of:
+        raw = str(snapshot.get("as_of") or "").strip()
+        if len(raw) >= 12 and raw.isdigit():
+            as_of = f"{raw[8:10]}:{raw[10:12]}"
+        else:
+            as_of = raw or "-"
+    title = f"市场压力 {head} · {trade_date} {as_of}"
+
+    parts: List[str] = [f"数据截至 {as_of}"]
+    key = snapshot.get("key") or {}
+    if isinstance(key, Mapping) and key:
+        pct = _to_float(key.get("pct"))
+        if key.get("name") and pct is not None:
+            parts.append(f"{key.get('name')} {pct:+.2f}%")
+        elif key.get("reason"):
+            parts.append(str(key.get("reason")))
+    yin = _to_float(snapshot.get("yin"))
+    if yin is not None:
+        parts.append(f"阴谱 {yin * 100:.0f}%")
+    down5 = _to_float(snapshot.get("down5"))
+    if down5 is not None:
+        parts.append(f"跌超5% {int(down5)}只")
+    limit_down = _to_float(snapshot.get("limit_down"))
+    if limit_down is not None:
+        parts.append(f"跌停 {int(limit_down)}只")
+
+    priority = "high" if level >= 3 else "medium"
+    return title, " · ".join(parts), priority
+
+
+def notify_market_stress(
+    collections: Dict[str, Any], snapshot: Mapping[str, Any]
+) -> Dict[str, Any]:
+    """Fan an L2+ stress snapshot out to entitled active users."""
+    trade_date = str(snapshot.get("trade_date") or "")
+    level = int(snapshot.get("level") or 0)
+    if not trade_date or level < 2 or snapshot.get("stale"):
+        return {"users": 0, "notified": 0, "skipped": "not_alertable"}
+
+    title, message, priority = build_market_stress_notification(snapshot)
+    as_of = str(snapshot.get("as_of") or snapshot.get("as_of_hm") or "")
+    data = {
+        "tab": "market",
+        "url": "/m/?tab=market&view=briefing",
+        "trade_date": trade_date,
+        "level": level,
+        "as_of": as_of,
+        "key": snapshot.get("key") or {},
+    }
+    dedupe_key = f"market_stress:{trade_date}:{level}:{as_of}"
+    users = active_users_with_modules(
+        collections, ["market-analysis", "market-regime"]
+    )
+    notified = 0
+    for user in users:
+        uid = _user_id(user)
+        if not uid:
+            continue
+        settings = _settings_for(collections, uid)
+        if settings.get("signal_notification_enabled") is False:
+            continue
+        if _notify_once(
+            collections,
+            uid,
+            "market_stress",
+            title,
+            message,
+            data=data,
+            priority=priority,
+            dedupe_key=dedupe_key,
+        ):
+            notified += 1
+    return {"users": len(users), "notified": notified}
+
+
+# ── market event reminders ──────────────────────────────────────────────
+def _event_time_utc(value: Any) -> Optional[datetime]:
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    return None
+
+
+def _local_now_utc_naive(now: datetime) -> datetime:
+    if now.tzinfo is None:
+        local = now.replace(tzinfo=_SH_TZ)
+    else:
+        local = now.astimezone(_SH_TZ)
+    return local.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _event_brief_text(doc: Mapping[str, Any], max_chars: int = 120) -> str:
+    for key in ("llm_brief", "llm_brief_post"):
+        raw = doc.get(key)
+        text = ""
+        if isinstance(raw, str):
+            text = raw.strip()
+        elif isinstance(raw, Mapping):
+            text = str(
+                raw.get("summary")
+                or raw.get("text")
+                or raw.get("brief")
+                or raw.get("content")
+                or ""
+            ).strip()
+        if text:
+            return text[:max_chars]
+    return ""
+
+
+def scan_market_event_reminders(
+    collections: Dict[str, Any],
+    data_db: Any,
+    *,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Remind entitled users 30 minutes before ★4+ scheduled market events."""
+    now = now or datetime.now()
+    events_coll = _collection(data_db, "market_events")
+    if events_coll is None:
+        return {"events": 0, "users": 0, "notified": 0, "skipped": "no_event_store"}
+
+    now_utc = _local_now_utc_naive(now)
+    end_utc = now_utc + timedelta(minutes=MARKET_EVENT_REMINDER_MINUTES)
+    query = {
+        "event_time": {"$gte": now_utc, "$lte": end_utc},
+        "importance": {"$gte": MARKET_EVENT_MIN_IMPORTANCE},
+        "status": {"$ne": "cancelled"},
+    }
+    try:
+        docs = list(
+            events_coll.find(query, _MARKET_EVENT_PROJECTION)
+            .sort("event_time", 1)
+            .limit(50)
+        )
+    except Exception:
+        log.exception("market event reminders: query failed")
+        return {"events": 0, "users": 0, "notified": 0, "skipped": "query_failed"}
+
+    reminders: List[Dict[str, Any]] = []
+    for doc in docs:
+        title_text = str(doc.get("title") or "").strip()
+        if bool(doc.get("is_placeholder")) or _EVENT_PLACEHOLDER_RE.search(title_text):
+            continue
+        event_utc = _event_time_utc(doc.get("event_time"))
+        if event_utc is None:
+            continue
+        event_sh = event_utc.astimezone(_SH_TZ)
+        if bool(doc.get("time_is_default")) or event_sh.strftime("%H:%M") in _EVENT_SYNTHETIC_TIMES:
+            continue
+
+        event_id = str(doc.get("_id") or "")
+        event_ref = str(doc.get("identity_key") or event_id or title_text)
+        event_stamp = event_utc.strftime("%Y%m%dT%H%M")
+        event_title = title_text or "重要事件"
+        notif_title = f"重要事件提醒 · {event_title}"
+        if len(notif_title) > 80:
+            notif_title = notif_title[:79] + "…"
+
+        parts = [f"{event_sh.month}月{event_sh.day}日 {event_sh.strftime('%H:%M')}"]
+        region = str(doc.get("region") or "").strip()
+        category = str(doc.get("category") or "").strip()
+        if region:
+            parts.append(region)
+        if category:
+            parts.append(category)
+        brief = _event_brief_text(doc)
+        if brief:
+            parts.append(brief)
+        message = " · ".join(parts)
+
+        reminders.append(
+            {
+                "event_ref": event_ref,
+                "event_stamp": event_stamp,
+                "title": notif_title,
+                "message": message,
+                "data": {
+                    "tab": "market",
+                    "url": "/m/?tab=market&view=briefing",
+                    "event_id": event_id,
+                    "identity_key": str(doc.get("identity_key") or ""),
+                    "event_time": event_utc.isoformat(),
+                    "importance": doc.get("importance"),
+                    "region": region,
+                    "category": category,
+                    "metric_code": doc.get("metric_code"),
+                },
+            }
+        )
+
+    users = active_users_with_module(collections, "market-events")
+    notified = 0
+    for user in users:
+        uid = _user_id(user)
+        if not uid:
+            continue
+        settings = _settings_for(collections, uid)
+        if settings.get("signal_notification_enabled") is False:
+            continue
+        for reminder in reminders:
+            dedupe_key = (
+                f"market_event:{uid}:{reminder['event_ref']}:{reminder['event_stamp']}"
+            )
+            if _notify_once(
+                collections,
+                uid,
+                "market_event",
+                reminder["title"],
+                reminder["message"],
+                data=reminder["data"],
+                priority="medium",
+                dedupe_key=dedupe_key,
+            ):
+                notified += 1
+    return {"events": len(reminders), "users": len(users), "notified": notified}
 
 
 # ── daily report ────────────────────────────────────────────────────────
