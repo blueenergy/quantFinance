@@ -104,3 +104,82 @@ def test_require_raises_with_reason():
         require_trading_ready(_collections(), _account(qmt_account_id=None))
     assert exc.value.status_code == 400
     assert "未就绪" in exc.value.detail
+
+
+def _shm_account(**overrides):
+    row = {
+        "_id": "sec-a",
+        "user_id": "u1",
+        "live_trading_enabled": True,
+        "executor_transport": "qmt_shm",
+        "qmt_account_id": "330030210437",
+        "qmt_shm_tag": "QMTEV_GS_",
+    }
+    row.update(overrides)
+    return row
+
+
+def _shm_collections(*, broker_ok_at=None, include_broker_field=True, **kwargs):
+    cols = _collections(**kwargs)
+    rows = cols["worker_status"].rows
+    if rows:
+        rows[0]["broker"] = "QmtShmBroker"
+        if include_broker_field:
+            rows[0]["last_broker_ok_at"] = broker_ok_at
+    return cols
+
+
+@pytest.mark.unit
+def test_shm_mapping_needs_tag_not_mailbox():
+    result = account_trading_readiness(
+        _shm_collections(broker_ok_at=NOW - 10),
+        _shm_account(),
+        now_ts=NOW,
+    )
+    assert result["mapping_complete"] is True
+    assert result["executor_transport"] == "qmt_shm"
+    assert result["trading_status"] == "ready"
+    assert result["broker_ok_at"] == NOW - 10
+
+
+@pytest.mark.unit
+def test_shm_mapping_blocks_when_tag_missing():
+    result = account_trading_readiness(
+        _shm_collections(broker_ok_at=NOW - 10),
+        _shm_account(qmt_shm_tag=None),
+        now_ts=NOW,
+    )
+    assert result["trading_ready"] is False
+    assert result["trading_status"] == "no_mapping"
+
+
+@pytest.mark.unit
+def test_shm_gateway_down_when_last_broker_ok_stale():
+    result = account_trading_readiness(
+        _shm_collections(broker_ok_at=NOW - 600),
+        _shm_account(),
+        now_ts=NOW,
+    )
+    assert result["trading_ready"] is False
+    assert result["trading_status"] == "gateway_down"
+
+
+@pytest.mark.unit
+def test_shm_gateway_down_when_broker_never_answered():
+    result = account_trading_readiness(
+        _shm_collections(broker_ok_at=0),
+        _shm_account(),
+        now_ts=NOW,
+    )
+    assert result["trading_status"] == "gateway_down"
+
+
+@pytest.mark.unit
+def test_shm_legacy_worker_without_broker_field_falls_back_to_heartbeat():
+    result = account_trading_readiness(
+        _shm_collections(include_broker_field=False),
+        _shm_account(),
+        now_ts=NOW,
+    )
+    assert result["trading_ready"] is True
+    assert result["trading_status"] == "ready"

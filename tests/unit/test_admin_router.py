@@ -125,3 +125,72 @@ def test_get_user_detail(monkeypatch):
     assert j['data']['statistics']['watchlist_count'] == 2
 
     client.app.dependency_overrides.pop(admin.get_current_admin_user, None)
+
+
+@pytest.mark.unit
+def test_list_qmt_clients_exposes_shm_endpoint_and_joined_status(monkeypatch):
+    clients = [
+        {
+            "_id": "000000000000000000000001",
+            "name": "国金证券-行情网关",
+            "broker": "国金证券",
+            "transport": "shm",
+            "endpoint_kind": "quote_gateway",
+            "tag_prefix": "QMTQ_GJ_",
+            "qmt_account_id": "8885156549",
+            "config_path": "D:\\trading\\quantTrader\\config.qmt_shm.json",
+            "model_name": "QMT_QUOTE_SHM_GATEWAY_GJ.py",
+            "enabled": True,
+            "sort_order": 26,
+        },
+        {
+            "_id": "000000000000000000000002",
+            "name": "旧 Mailbox",
+            "broker": "国金证券",
+            "mailbox_root": "/mnt/d/bqbox",
+            "enabled": True,
+            "sort_order": 1,
+        },
+    ]
+    status = [
+        {
+            "tag_prefix": "QMTQ_GJ_",
+            "gateway_ok": True,
+            "model_ok": True,
+            "map_ok": True,
+            "orders_enabled": None,
+            "last_hb_at": 123.0,
+            "hb_age_seconds": 5.0,
+            "updated_at": "2026-12-26T00:00:00",
+            "detail": "hb 5s ago",
+        }
+    ]
+    fake_collections = {
+        "qmt_clients": FakeCollection(clients),
+        "qmt_endpoint_status": FakeCollection(status),
+    }
+    monkeypatch.setattr(admin, "get_db_collections", lambda: fake_collections)
+    client = TestClient(app)
+    client.app.dependency_overrides[admin.get_current_admin_user] = lambda: {"id": "a", "username": "admin"}
+    resp = client.get("/api/admin/qmt-clients")
+    client.app.dependency_overrides.pop(admin.get_current_admin_user, None)
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    by_name = {row["name"]: row for row in data}
+    shm = by_name["国金证券-行情网关"]
+    assert shm["transport"] == "shm"
+    assert shm["endpoint_kind"] == "quote_gateway"
+    assert shm["tag_prefix"] == "QMTQ_GJ_"
+    assert shm["status"]["gateway_ok"] is True
+    assert shm["status"]["hb_age_seconds"] == 5.0
+    legacy = by_name["旧 Mailbox"]
+    assert legacy["transport"] == "file"
+    assert legacy["endpoint_kind"] == "mailbox"
+    assert "status" not in legacy
+
+
+@pytest.mark.unit
+def test_validate_qmt_endpoint_requires_tag_for_shm():
+    with pytest.raises(Exception) as exc:
+        admin._validate_qmt_endpoint({"transport": "shm", "endpoint_kind": "trade_gateway"})
+    assert "tag_prefix" in str(exc.value)

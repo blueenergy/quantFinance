@@ -36,8 +36,11 @@ def _account_response(d: dict) -> SecuritiesAccountResponse:
         trading_status=d.get("trading_status"),
         trading_status_reason=d.get("trading_status_reason"),
         mapping_complete=d.get("mapping_complete"),
+        executor_transport=d.get("executor_transport"),
+        qmt_shm_tag=d.get("qmt_shm_tag"),
         instance_state=d.get("instance_state"),
         worker_seen_at=d.get("worker_seen_at"),
+        broker_ok_at=d.get("broker_ok_at"),
         account_synced_at=d.get("account_synced_at"),
     )
 
@@ -211,9 +214,18 @@ def create_account(payload: SecuritiesAccountCreate, current_user: dict = Depend
         doc["auto_manage"] = False
         qmt_clients = collections.get("qmt_clients")
         if qmt_clients is not None:
-            enabled_clients = list(
-                qmt_clients.find({"broker": broker, "enabled": {"$ne": False}}).limit(2)
-            )
+            # Only legacy bqbox (file mailbox) endpoints can be auto-filled;
+            # shm gateway endpoints carry a tag, not a mailbox path.
+            enabled_clients = []
+            for client in qmt_clients.find(
+                {"broker": broker, "enabled": {"$ne": False}}
+            ):
+                transport = client.get("transport") or "file"
+                kind = client.get("endpoint_kind") or "mailbox"
+                if transport == "file" and kind == "mailbox" and client.get("mailbox_root"):
+                    enabled_clients.append(client)
+                if len(enabled_clients) > 1:
+                    break
             if len(enabled_clients) == 1:
                 doc["qmt_mailbox_root"] = enabled_clients[0].get("mailbox_root")
     

@@ -163,9 +163,19 @@ class BrokerOptionUpdate(BaseModel):
 class QmtClientCreate(BaseModel):
     name: str
     broker: str
-    mailbox_root: str
+    mailbox_root: Optional[str] = None
     enabled: bool = True
     sort_order: Optional[int] = None
+    # Endpoint registry (2026-12-26): a QMT client may be a legacy bqbox
+    # mailbox (file) or a shared-memory gateway endpoint (trade / quote).
+    endpoint_kind: Optional[str] = None  # mailbox | trade_gateway | quote_gateway
+    transport: Optional[str] = None  # file | shm
+    qmt_account_id: Optional[str] = None
+    tag_prefix: Optional[str] = None
+    config_path: Optional[str] = None
+    terminal_name: Optional[str] = None
+    log_dir: Optional[str] = None
+    model_name: Optional[str] = None
 
 
 class QmtClientUpdate(BaseModel):
@@ -174,6 +184,14 @@ class QmtClientUpdate(BaseModel):
     mailbox_root: Optional[str] = None
     enabled: Optional[bool] = None
     sort_order: Optional[int] = None
+    endpoint_kind: Optional[str] = None
+    transport: Optional[str] = None
+    qmt_account_id: Optional[str] = None
+    tag_prefix: Optional[str] = None
+    config_path: Optional[str] = None
+    terminal_name: Optional[str] = None
+    log_dir: Optional[str] = None
+    model_name: Optional[str] = None
 
 
 class TraderExecutorConfig(BaseModel):
@@ -182,6 +200,9 @@ class TraderExecutorConfig(BaseModel):
     trader_client_id: Optional[str] = None
     trader_container_name: Optional[str] = None
     auto_manage: Optional[bool] = None
+    executor_transport: Optional[str] = None  # qmt_bridge_file | qmt_shm
+    qmt_shm_tag: Optional[str] = None
+    qmt_shm_config: Optional[str] = None
 
 
 class SecuritiesAccountUpdate(BaseModel):
@@ -206,8 +227,11 @@ class SecuritiesAccountResponse(SecuritiesAccountBase):
     trading_status: Optional[str] = None
     trading_status_reason: Optional[str] = None
     mapping_complete: Optional[bool] = None
+    executor_transport: Optional[str] = None
+    qmt_shm_tag: Optional[str] = None
     instance_state: Optional[str] = None
     worker_seen_at: Optional[float] = None
+    broker_ok_at: Optional[float] = None
     account_synced_at: Optional[float] = None
 
 

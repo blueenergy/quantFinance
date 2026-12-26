@@ -13,6 +13,12 @@ from db import get_db_collections, get_analyzer_db, get_data_db
 from datetime import timedelta, datetime, timezone
 from utils.stock_utils import serialize_doc
 from services.email_service import email_service
+from services.trading_readiness import (
+    EXECUTOR_TRANSPORT_SHM,
+    EXECUTOR_TRANSPORTS,
+    executor_transport,
+    mapping_complete as _account_mapping_complete,
+)
 import time
 from models.all_models import (
     BrokerOptionCreate,
@@ -1242,6 +1248,9 @@ _EXECUTOR_FIELDS = (
     "qmt_mailbox_root",
     "trader_client_id",
     "trader_container_name",
+    "executor_transport",
+    "qmt_shm_tag",
+    "qmt_shm_config",
 )
 
 
@@ -1266,6 +1275,17 @@ def update_trader_executor(
         value = getattr(payload, field)
         if value is not None:
             updates[field] = (value or "").strip() or None
+    if "executor_transport" in updates and updates["executor_transport"] not in EXECUTOR_TRANSPORTS:
+        raise HTTPException(
+            status_code=400,
+            detail="executor_transport 必须是 qmt_bridge_file 或 qmt_shm",
+        )
+    merged = {**doc, **updates}
+    if (
+        executor_transport(merged) == EXECUTOR_TRANSPORT_SHM
+        and not merged.get("qmt_shm_tag")
+    ):
+        raise HTTPException(status_code=400, detail="qmt_shm 端点必须填写 qmt_shm_tag")
     if payload.auto_manage is not None:
         updates["auto_manage"] = bool(payload.auto_manage)
     updates["updated_at"] = datetime.now(timezone.utc)
@@ -1279,11 +1299,7 @@ def update_trader_executor(
 
 
 def _mapping_complete(account: dict) -> bool:
-    return bool(
-        account.get("qmt_account_id")
-        and account.get("qmt_mailbox_root")
-        and account.get("trader_client_id")
-    )
+    return _account_mapping_complete(account)
 
 
 @router.get("/trader-instances")
@@ -1318,13 +1334,19 @@ def list_trader_instances(admin_user: dict = Depends(get_current_admin_user)):
                 "qmt_mailbox_root": account.get("qmt_mailbox_root"),
                 "trader_client_id": account.get("trader_client_id"),
                 "trader_container_name": account.get("trader_container_name"),
+                "executor_transport": executor_transport(account),
+                "qmt_shm_tag": account.get("qmt_shm_tag"),
+                "qmt_shm_config": account.get("qmt_shm_config"),
                 "mapping_complete": _mapping_complete(account),
                 "desired_running": bool(
                     account.get("live_trading_enabled")
                     and account.get("auto_manage", False)
                     and _mapping_complete(account)
                 ),
+                "runtime_kind": status.get("runtime_kind"),
                 "container_state": status.get("container_state"),
+                "gateway_ok": status.get("gateway_ok"),
+                "broker_ok_at": status.get("broker_ok_at"),
                 "account_synced_at": status.get("account_synced_at"),
                 "worker_seen_at": status.get("worker_seen_at"),
                 "health": status.get("health"),
@@ -1336,18 +1358,78 @@ def list_trader_instances(admin_user: dict = Depends(get_current_admin_user)):
 
 
 # ---------------------------------------------------------------------------
-# QMT 客户端注册表（邮箱路径）
+# QMT 端点注册表（file 信箱 / shm 网关）
 # ---------------------------------------------------------------------------
 
+_QMT_ENDPOINT_KINDS = ("mailbox", "trade_gateway", "quote_gateway")
+_QMT_TRANSPORTS = ("file", "shm")
+_QMT_ENDPOINT_OPTIONAL_FIELDS = (
+    "mailbox_root",
+    "qmt_account_id",
+    "tag_prefix",
+    "config_path",
+    "terminal_name",
+    "log_dir",
+    "model_name",
+)
+
+
+def _opt_str(value) -> Optional[str]:
+    text = str(value or "").strip()
+    return text or None
+
+
 def _qmt_client_payload(doc: dict) -> dict:
-    return {
+    transport = doc.get("transport") or ("file" if doc.get("mailbox_root") else "shm")
+    endpoint_kind = doc.get("endpoint_kind") or (
+        "mailbox" if transport == "file" else "trade_gateway"
+    )
+    payload = {
         "id": str(doc["_id"]),
         "name": doc.get("name"),
         "broker": doc.get("broker"),
         "mailbox_root": doc.get("mailbox_root"),
         "enabled": bool(doc.get("enabled", True)),
         "sort_order": int(doc.get("sort_order") or 0),
+        "transport": transport,
+        "endpoint_kind": endpoint_kind,
+        "qmt_account_id": doc.get("qmt_account_id"),
+        "tag_prefix": doc.get("tag_prefix"),
+        "config_path": doc.get("config_path"),
+        "terminal_name": doc.get("terminal_name"),
+        "log_dir": doc.get("log_dir"),
+        "model_name": doc.get("model_name"),
     }
+    status = doc.get("_status")
+    if status is not None:
+        payload["status"] = status
+    return payload
+
+
+def _validate_qmt_endpoint(merged: dict) -> None:
+    transport = merged.get("transport")
+    endpoint_kind = merged.get("endpoint_kind")
+    if transport not in _QMT_TRANSPORTS:
+        raise HTTPException(
+            status_code=400, detail="transport 必须是 file 或 shm"
+        )
+    if endpoint_kind not in _QMT_ENDPOINT_KINDS:
+        raise HTTPException(
+            status_code=400,
+            detail="endpoint_kind 必须是 mailbox / trade_gateway / quote_gateway",
+        )
+    if transport == "file" and endpoint_kind == "mailbox":
+        mailbox_root = _opt_str(merged.get("mailbox_root"))
+        if not mailbox_root:
+            raise HTTPException(
+                status_code=400, detail="file 型 mailbox 端点必须填写 mailbox_root"
+            )
+        if not Path(mailbox_root).is_dir():
+            raise HTTPException(
+                status_code=400, detail=f"mailbox_root 在 host 上不存在：{mailbox_root}"
+            )
+    if transport == "shm" and not _opt_str(merged.get("tag_prefix")):
+        raise HTTPException(status_code=400, detail="shm 型端点必须填写 tag_prefix")
 
 
 @router.get("/qmt-clients")
@@ -1355,24 +1437,66 @@ def list_qmt_clients(
     broker: Optional[str] = Query(None),
     admin_user: dict = Depends(get_current_admin_user),
 ):
-    col = get_db_collections()["qmt_clients"]
+    cols = get_db_collections()
+    col = cols["qmt_clients"]
     query = {"broker": broker} if broker else {}
     docs = list(col.find(query).sort([("sort_order", 1), ("name", 1)]))
-    return {"success": True, "data": [_qmt_client_payload(d) for d in docs]}
+    status_by_tag: dict = {}
+    status_coll = cols.get("qmt_endpoint_status")
+    if status_coll is not None:
+        try:
+            for row in status_coll.find({}):
+                tag = row.get("tag_prefix")
+                if not tag:
+                    continue
+                status_by_tag[str(tag)] = {
+                    "gateway_ok": row.get("gateway_ok"),
+                    "model_ok": row.get("model_ok"),
+                    "map_ok": row.get("map_ok"),
+                    "orders_enabled": row.get("orders_enabled"),
+                    "last_hb_at": row.get("last_hb_at"),
+                    "hb_age_seconds": row.get("hb_age_seconds"),
+                    "updated_at": row.get("updated_at"),
+                    "detail": row.get("detail"),
+                }
+        except Exception:  # noqa: BLE001 - status join must never break the registry
+            status_by_tag = {}
+    data = [
+        _qmt_client_payload(
+            {
+                **d,
+                "_status": status_by_tag.get(str(d.get("tag_prefix") or "")),
+            }
+        )
+        for d in docs
+    ]
+    return {"success": True, "data": data}
 
 
 @router.post("/qmt-clients")
 def create_qmt_client(payload: QmtClientCreate, admin_user: dict = Depends(get_current_admin_user)):
     name = (payload.name or "").strip()
     broker = (payload.broker or "").strip()
-    mailbox_root = (payload.mailbox_root or "").strip()
-    if not name or not broker or not mailbox_root:
-        raise HTTPException(status_code=400, detail="name / broker / mailbox_root 均不能为空")
+    if not name or not broker:
+        raise HTTPException(status_code=400, detail="name / broker 均不能为空")
+    transport = (payload.transport or "file").strip().lower()
+    endpoint_kind = (
+        payload.endpoint_kind
+        or ("mailbox" if transport == "file" else "trade_gateway")
+    ).strip().lower()
+    doc = {
+        "name": name,
+        "broker": broker,
+        "endpoint_kind": endpoint_kind,
+        "transport": transport,
+        "enabled": bool(payload.enabled),
+    }
+    for field in _QMT_ENDPOINT_OPTIONAL_FIELDS:
+        doc[field] = _opt_str(getattr(payload, field))
+    _validate_qmt_endpoint(doc)
     col = get_db_collections()["qmt_clients"]
     if col.find_one({"name": name}):
         raise HTTPException(status_code=409, detail=f"QMT 客户端已存在：{name}")
-    if not Path(mailbox_root).is_dir():
-        raise HTTPException(status_code=400, detail=f"mailbox_root 在 host 上不存在：{mailbox_root}")
     order = payload.sort_order
     if order is None:
         last = col.find_one({}, sort=[("sort_order", -1)])
@@ -1380,10 +1504,7 @@ def create_qmt_client(payload: QmtClientCreate, admin_user: dict = Depends(get_c
     now = datetime.now(timezone.utc)
     res = col.insert_one(
         {
-            "name": name,
-            "broker": broker,
-            "mailbox_root": mailbox_root,
-            "enabled": bool(payload.enabled),
+            **doc,
             "sort_order": order,
             "created_at": now,
             "updated_at": now,
@@ -1407,23 +1528,46 @@ def update_qmt_client(
     if not doc:
         raise HTTPException(status_code=404, detail="QMT 客户端不存在")
     updates: dict = {"updated_at": datetime.now(timezone.utc)}
-    for field in ("name", "broker", "mailbox_root"):
+    for field in ("name", "broker"):
         value = getattr(payload, field)
         if value is not None:
             text = value.strip()
             if not text:
                 raise HTTPException(status_code=400, detail=f"{field} 不能为空")
             updates[field] = text
-    if "mailbox_root" in updates and not Path(updates["mailbox_root"]).is_dir():
-        raise HTTPException(
-            status_code=400, detail=f"mailbox_root 在 host 上不存在：{updates['mailbox_root']}"
-        )
+    for field in ("endpoint_kind", "transport"):
+        value = getattr(payload, field)
+        if value is not None:
+            updates[field] = value.strip().lower() or None
+    for field in _QMT_ENDPOINT_OPTIONAL_FIELDS:
+        if field in ("endpoint_kind", "transport"):
+            continue
+        value = getattr(payload, field)
+        if value is not None:
+            updates[field] = _opt_str(value)
     if payload.enabled is not None:
         updates["enabled"] = bool(payload.enabled)
     if payload.sort_order is not None:
         updates["sort_order"] = int(payload.sort_order)
+    merged = {**doc, **updates}
+    merged.setdefault("transport", "file")
+    merged.setdefault("endpoint_kind", "mailbox")
+    _validate_qmt_endpoint(merged)
     col.update_one({"_id": oid}, {"$set": updates})
     return {"success": True, "data": _qmt_client_payload({**doc, **updates})}
+
+
+@router.get("/qmt-endpoint-status")
+def list_qmt_endpoint_status(admin_user: dict = Depends(get_current_admin_user)):
+    """Latest Windows-side collector status per QMT endpoint."""
+    coll = get_db_collections().get("qmt_endpoint_status")
+    rows = []
+    if coll is not None:
+        try:
+            rows = list(coll.find({}).sort([("endpoint_name", 1)]))
+        except Exception:  # noqa: BLE001
+            rows = []
+    return {"success": True, "data": [serialize_doc(row) for row in rows]}
 
 
 @router.delete("/qmt-clients/{client_id}")
