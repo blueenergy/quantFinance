@@ -115,6 +115,8 @@ FEATURE_SETS: Dict[str, List[str]] = {
         "momentum_20d",
         "momentum_60d",
         "volatility_20d",
+        "reversal_5d",
+        "low_vol_60d",
         "turnover_20d",
         "log_market_cap",
         "analyst_rev_60d",
