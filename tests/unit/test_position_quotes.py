@@ -2,6 +2,8 @@
 
 import datetime as dt
 
+import pytest
+
 from services.position_quotes import (
     QMT_SOURCE,
     REALTIME_SOURCE,
@@ -183,3 +185,45 @@ def test_previous_close_is_filled_for_fresh_qmt_quote():
         now_ts=1796960060.0,
     )
     assert quotes["000951.SZ"]["pre_close"] == 18.91
+
+
+def test_stale_hk_position_converts_hkd_quote_to_cny(monkeypatch):
+    import services.position_quotes as pq
+
+    monkeypatch.setitem(pq._HKD_CNY_CACHE, "rate", None)
+    monkeypatch.setitem(pq._HKD_CNY_CACHE, "expires_at", 0.0)
+    data = _data(
+        hk_volume_price=_Coll(
+            [
+                {"symbol": "00916.HK", "trade_date": "20261211", "close": 5.16, "pre_close": 5.0},
+                {"symbol": "00916.HK", "trade_date": "20261210", "close": 5.0},
+            ]
+        ),
+        global_market_daily=_Coll(
+            [
+                {"symbol": "USDCNH=X", "date": "20261210", "close": 6.68},
+                {"symbol": "USDHKD=X", "date": "20261210", "close": 7.84},
+            ]
+        ),
+    )
+    quotes = resolve_position_quotes(
+        data,
+        [
+            {
+                "symbol": "00916.HK",
+                # QMT row already in CNY: 5.16 HKD x 0.852 = 4.396.
+                "last_price": 4.396,
+                "synced_at": 1794415067.0,
+                "source": "qmt_bridge",
+            }
+        ],
+        today="20261211",
+        now_ts=1796960000.0,
+    )
+    quote = quotes["00916.HK"]
+    rate = 6.68 / 7.84
+    # The stale snapshot is re-priced from the HKD bar, so it must be scaled
+    # back to CNY instead of comparing 5.16 HKD against a CNY cost.
+    assert quote["source"] == "hk_daily"
+    assert quote["price"] == pytest.approx(5.16 * rate)
+    assert quote["pre_close"] == pytest.approx(5.0 * rate)

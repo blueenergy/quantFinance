@@ -23,6 +23,7 @@ from utils.stock_utils import serialize_doc
 from utils.time_display import add_display_time_fields
 from bson import ObjectId
 from services.live_equity import (
+    BROKER_TOTAL_EXCLUDES_CASH,
     SHANGHAI_TZ,
     build_account_equity_live_point,
     enrich_account_equity_with_flows,
@@ -1213,6 +1214,17 @@ def get_account(
             "securities_account_id": account.get("securities_account_id"),
             "synced_at": account.get("synced_at")
         }
+
+        # Some brokers' QMT account total leaves out the day's cash (see
+        # BROKER_TOTAL_EXCLUDES_CASH).  live_equity adds it back for the
+        # equity curve, so the account card must use the same definition or
+        # it reads ~cash lower than the curve and below cash + market value.
+        if str(account.get("broker") or "").strip() in BROKER_TOTAL_EXCLUDES_CASH:
+            transformed_account["total_assets"] = round(
+                float(transformed_account["total_assets"] or 0)
+                + float(account.get("cash") or 0),
+                2,
+            )
 
         if sec_id:
             synced_at = float(account.get("synced_at") or 0)

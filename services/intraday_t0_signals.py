@@ -336,7 +336,16 @@ def get_user_positions(
         real_positions = [normalize_real_position(doc) for doc in real_docs]
         for position in real_positions:
             position["securities_account_id"] = str(securities_account_id) if securities_account_id else None
-        real_positions = [p for p in real_positions if p.get("symbol") and p.get("quantity", 0) > 0]
+        # This pipeline is A-share only (volume_price quotes, T+1 rules, A-share
+        # execution).  HK/US rows synced into trader_positions must not become
+        # T0 candidates: their prices come from another currency/feed and the
+        # auto-execute path cannot trade them through the A-share channel.
+        real_positions = [
+            p for p in real_positions
+            if p.get("symbol")
+            and p.get("quantity", 0) > 0
+            and not str(p["symbol"]).upper().endswith((".HK", ".US"))
+        ]
         if source == "real" or real_positions:
             return "real", [enrich_position(p, trade_date) for p in real_positions]
 

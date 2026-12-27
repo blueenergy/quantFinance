@@ -37,6 +37,43 @@ HK_SOURCE = "hk_daily"
 US_SOURCE = "us_daily"
 SNAPSHOT_SOURCE = "snapshot"
 
+# HK rows in finance.trader_positions are stored in CNY (the QMT adapter
+# scales price/cost/value by the broker's HKD->CNY settlement rate), while the
+# HK market-data collections quote in HKD.  A stale snapshot re-priced from
+# hk_volume_price has to be converted too, otherwise a HKD price is compared
+# with a CNY cost.
+HK_SYMBOL_SUFFIX = ".HK"
+HKD_CNY_TTL_SECONDS = 3600.0
+_HKD_CNY_CACHE: Dict[str, Any] = {"rate": None, "expires_at": 0.0}
+
+
+def hkd_cny_rate(
+    data_collections: Dict[str, Any],
+    now_ts: Optional[float] = None,
+) -> Optional[float]:
+    """HKD->CNY from the latest USDCNH / USDHKD daily closes (None if unknown)."""
+    now = time.time() if now_ts is None else now_ts
+    cached = _HKD_CNY_CACHE.get("rate")
+    if cached and now < float(_HKD_CNY_CACHE.get("expires_at") or 0.0):
+        return float(cached)
+    coll = data_collections.get("global_market_daily")
+    if coll is None:
+        return None
+    closes: Dict[str, float] = {}
+    for symbol in ("USDCNH=X", "USDHKD=X"):
+        doc = _safe_find_one(coll, {"symbol": symbol}, sort_key="date")
+        value = _num((doc or {}).get("close"))
+        if value > 0:
+            closes[symbol] = value
+    usdcnh = closes.get("USDCNH=X") or 0.0
+    usdhkd = closes.get("USDHKD=X") or 0.0
+    if usdcnh <= 0 or usdhkd <= 0:
+        return None
+    rate = usdcnh / usdhkd
+    _HKD_CNY_CACHE["rate"] = rate
+    _HKD_CNY_CACHE["expires_at"] = now + HKD_CNY_TTL_SECONDS
+    return rate
+
 
 def today_key(now: Optional[datetime] = None) -> str:
     return (now or datetime.now(SHANGHAI_TZ)).strftime("%Y%m%d")
@@ -147,6 +184,10 @@ def previous_daily_close(data_collections: Dict[str, Any], symbol: str, today: s
         doc = _safe_find_one(collection, {key: symbol, "trade_date": {"$lt": today}})
         price = _num((doc or {}).get("close"))
         if price > 0:
+            if symbol.upper().endswith(HK_SYMBOL_SUFFIX):
+                rate = hkd_cny_rate(data_collections)
+                if rate:
+                    price *= rate
             return price
     return None
 
@@ -303,6 +344,16 @@ def _fetch_market_candidates(
                     priority=2,
                 ),
             )
+    if any(symbol.upper().endswith(HK_SYMBOL_SUFFIX) for symbol in best):
+        hk_rate = hkd_cny_rate(data_collections)
+        if hk_rate:
+            for symbol, candidate in best.items():
+                if not symbol.upper().endswith(HK_SYMBOL_SUFFIX):
+                    continue
+                candidate["price"] = candidate["price"] * hk_rate
+                pre_close = _num(candidate.get("pre_close"))
+                if pre_close > 0:
+                    candidate["pre_close"] = pre_close * hk_rate
     return best
 
 

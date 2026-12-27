@@ -15,6 +15,8 @@ from zoneinfo import ZoneInfo
 
 from bson import ObjectId
 
+from services.live_equity import BROKER_TOTAL_EXCLUDES_CASH
+
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 ACCOUNT_SNAPSHOT_STALE_SECONDS = 6 * 60 * 60
 
@@ -233,6 +235,14 @@ def build_portfolio_snapshot(
     market_value = _numeric(account.get("market_value"))
     cash = _numeric(account.get("cash"))
     total_asset_source = _numeric(account.get("total_asset", account.get("total_assets")))
+    if (
+        total_asset_source > 0
+        and str(account.get("broker") or "").strip() in BROKER_TOTAL_EXCLUDES_CASH
+    ):
+        # Their QMT account total leaves out the day's cash (same rule as
+        # live_equity); add it back so the snapshot total sits above the
+        # position market value and matches the equity curve.
+        total_asset_source += cash
     total_asset = total_asset_source or (market_value + cash)
     total_asset_basis = "source" if total_asset_source else "market_value_plus_cash"
 

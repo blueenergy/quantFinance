@@ -877,3 +877,35 @@ def test_acceptance_window_limits_dates(monkeypatch):
     assert result["window_count"] == 10
     row = next(r for r in result["data"] if r["horizon"] == "15m")
     assert row["rows"] == 10 and row["days"] == 10
+
+
+@pytest.mark.unit
+def test_get_user_positions_skips_hk_and_us_rows(monkeypatch):
+    """T0 信号只做 A 股：同步进来的 .HK/.US 持仓不能成为 T0 候选。"""
+    import services.intraday_t0_signals as t0
+
+    class _FakeColl:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def find(self, query):
+            return self.rows
+
+    rows = [
+        {"symbol": "600048.SH", "qty": 15000, "can_use_volume": 15000, "avg_price": 18.8},
+        {"symbol": "00916.HK", "qty": 25000, "can_use_volume": 25000, "avg_price": 4.99},
+        {"symbol": "AAPL.US", "qty": 10, "can_use_volume": 10, "avg_price": 200.0},
+    ]
+    monkeypatch.setattr(t0, "_INDEXES_READY", True)
+    monkeypatch.setattr(
+        t0,
+        "get_db_collections",
+        lambda: {"trader_positions": _FakeColl(rows)},
+    )
+    monkeypatch.setattr(t0, "resolve_stock_info", lambda symbol: {})
+    monkeypatch.setattr(t0, "lookup_sw_industry", lambda symbol: {})
+    monkeypatch.setattr(t0, "enrich_position", lambda position, trade_date=None: position)
+
+    source, positions = t0.get_user_positions("u1", source="real")
+    assert source == "real"
+    assert [p["symbol"] for p in positions] == ["600048.SH"]
