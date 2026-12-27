@@ -8962,3 +8962,177 @@ def test_distinct_trade_dates_skips_closed_calendar_rows():
     assert portfolio_plans._distinct_trade_dates(
         data, {"trade_date": {"$gte": "20261106", "$lte": "20261110"}}
     ) == ["20261106", "20261109", "20261110"]
+
+
+# --- Lineage account lock: once a lineage has live signals, publish/top-up
+# cannot be redirected to a different securities account -------------------
+
+def _lineage_lock_setup(monkeypatch, *, bound_account="acct-1"):
+    collections = _collections()
+    plan = collections["portfolio_trade_plans"].docs[0]
+    plan.update(
+        {
+            "status": "approved",
+            "params_hash": "hash-1",
+            "params_snapshot": {"initial_capital": 1_000_000, "lot_size": 100},
+        }
+    )
+    collections["portfolio_lineage_controls"].docs.append(
+        {
+            "user_id": "user-1",
+            "strategy_template_id": "s1",
+            "params_hash": "hash-1",
+            "securities_account_id": bound_account,
+        }
+    )
+    collections["portfolio_trade_plan_items"].docs.append(
+        {
+            "plan_id": "plan-user-1",
+            "user_id": "user-1",
+            "symbol": "000001",
+            "action": "buy",
+            "delta_shares": 100,
+            "target_shares": 100,
+            "estimated_price": 10.0,
+            "rank": 1,
+        }
+    )
+    finance = _finance_collections()
+    finance["securities_accounts"].docs.append(
+        {
+            "_id": "acct-2",
+            "user_id": "user-1",
+            "account_id": "A125",
+            "broker": "miniQMT",
+            "live_trading_enabled": True,
+            "risk_limits": {"max_order_amount": 20000, "max_daily_amount": 50000},
+        }
+    )
+    finance["trader_accounts"].docs.append(
+        {
+            "user_id": "user-1",
+            "securities_account_id": "acct-2",
+            "available_cash": 100000,
+            "total_asset": 1000000,
+            "synced_at": 10,
+        }
+    )
+    # The lineage already published one live signal to acct-1.
+    finance["trade_signals"].docs.append(
+        {
+            "order_id": "live-prev-1",
+            "user_id": "user-1",
+            "plan_id": "plan-user-1",
+            "mode": "live",
+            "is_executable": True,
+            "status": "filled",
+            "symbol": "600000",
+            "action": "buy",
+            "size": 100,
+            "securities_account_id": bound_account,
+        }
+    )
+    monkeypatch.setattr(portfolio_plans, "get_trading_db_collections", lambda: collections)
+    monkeypatch.setattr(portfolio_plans, "get_db_collections", lambda: finance)
+    monkeypatch.setattr(portfolio_plans, "get_data_db", _data_collections)
+    return collections, finance
+
+
+def test_publish_live_signals_rejects_other_account_once_lineage_has_signals(monkeypatch):
+    collections, finance = _lineage_lock_setup(monkeypatch)
+    before = len(finance["trade_signals"].docs)
+
+    with pytest.raises(portfolio_plans.HTTPException) as exc:
+        asyncio.run(
+            portfolio_plans.publish_portfolio_plan_live_signals(
+                "plan-user-1",
+                portfolio_plans.PublishLiveSignalsRequest(securities_account_id="acct-2", dry_run=True),
+                current_user={"id": "user-1"},
+            )
+        )
+
+    assert exc.value.status_code == 409
+    detail = exc.value.detail
+    assert detail["bound_account_id"] == "acct-1"
+    assert detail["requested_account_id"] == "acct-2"
+    # dry-run must not write signals or move the lineage account
+    assert len(finance["trade_signals"].docs) == before
+    assert collections["portfolio_lineage_controls"].docs[0]["securities_account_id"] == "acct-1"
+
+
+def test_publish_live_signals_keeps_bound_account(monkeypatch):
+    _, finance = _lineage_lock_setup(monkeypatch)
+
+    response = asyncio.run(
+        portfolio_plans.publish_portfolio_plan_live_signals(
+            "plan-user-1",
+            portfolio_plans.PublishLiveSignalsRequest(securities_account_id="acct-1", dry_run=True),
+            current_user={"id": "user-1"},
+        )
+    )
+
+    assert response["success"] is True
+    assert response["data"]["signals"][0]["securities_account_id"] == "acct-1"
+
+
+def test_replan_remainder_rejects_other_account_once_lineage_has_signals(monkeypatch):
+    collections, finance = _lineage_lock_setup(monkeypatch)
+    plan = collections["portfolio_trade_plans"].docs[0]
+    plan["live_signal_count"] = 1
+    plan["live_signals_published_at"] = 1
+    plan["params_snapshot"] = {"lot_size": 100}
+    collections["portfolio_plan_operation_logs"] = _Collection()
+    finance["trade_signals"].docs[0].update({"status": "cancelled", "filled_qty": 0})
+
+    with pytest.raises(portfolio_plans.HTTPException) as exc:
+        asyncio.run(
+            portfolio_plans.replan_portfolio_plan_remainder(
+                "plan-user-1",
+                portfolio_plans.ReplanRemainderRequest(securities_account_id="acct-2", dry_run=True),
+                current_user={"id": "user-1"},
+            )
+        )
+
+    assert exc.value.status_code == 409
+    assert exc.value.detail["bound_account_id"] == "acct-1"
+    assert not [s for s in finance["trade_signals"].docs if s.get("source") == "plan_topup"]
+
+
+def test_publish_live_signals_allows_first_account_for_lineage_without_signals(monkeypatch):
+    collections, finance = _lineage_lock_setup(monkeypatch, bound_account="acct-1")
+    # No live signals yet: the lineage has never been published.
+    finance["trade_signals"].docs.clear()
+
+    response = asyncio.run(
+        portfolio_plans.publish_portfolio_plan_live_signals(
+            "plan-user-1",
+            portfolio_plans.PublishLiveSignalsRequest(securities_account_id="acct-2", dry_run=False),
+            current_user={"id": "user-1"},
+        )
+    )
+
+    assert response["success"] is True
+    assert response["data"]["inserted_count"] == 1
+    new_signal = [s for s in finance["trade_signals"].docs if s.get("symbol") == "000001"][0]
+    assert new_signal["securities_account_id"] == "acct-2"
+    # The lineage follows the account of its first live signal.
+    assert collections["portfolio_lineage_controls"].docs[0]["securities_account_id"] == "acct-2"
+
+
+def test_publish_live_signals_ignores_control_account_when_no_live_signals(monkeypatch):
+    collections, finance = _lineage_lock_setup(monkeypatch, bound_account="acct-1")
+    finance["trade_signals"].docs.clear()
+    # A control row alone is not a lock: even if it points elsewhere, the
+    # lineage has no published signals yet and may choose its first account.
+    collections["portfolio_lineage_controls"].docs[0]["securities_account_id"] = "acct-2"
+
+    response = asyncio.run(
+        portfolio_plans.publish_portfolio_plan_live_signals(
+            "plan-user-1",
+            portfolio_plans.PublishLiveSignalsRequest(securities_account_id="acct-1", dry_run=True),
+            current_user={"id": "user-1"},
+        )
+    )
+
+    assert response["success"] is True
+    assert response["data"]["signals"][0]["securities_account_id"] == "acct-1"

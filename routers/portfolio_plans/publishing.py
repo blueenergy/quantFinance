@@ -1203,6 +1203,9 @@ def publish_portfolio_plan_live_signals(
         raise HTTPException(status_code=400, detail="plan already has paper executions; cannot publish live signals")
     account = _pp._require_securities_account(finance_collections, request.securities_account_id, user_id)
     require_trading_ready(finance_collections, account)
+    _pp._guard_lineage_account(
+        trading_collections, finance_collections, plan, user_id, request.securities_account_id
+    )
     items = list(
         trading_collections["portfolio_trade_plan_items"]
         .find({"plan_id": plan_id, "user_id": user_id})
@@ -1567,6 +1570,9 @@ def replan_portfolio_plan_remainder(
 
     account = _pp._require_securities_account(finance_collections, request.securities_account_id, user_id)
     require_trading_ready(finance_collections, account)
+    _pp._guard_lineage_account(
+        trading_collections, finance_collections, plan, user_id, request.securities_account_id
+    )
     account_snapshot = _pp._latest_account_snapshot(finance_collections, account, user_id)
     account_synced = bool(account_snapshot)
     broker_available_cash = _numeric(

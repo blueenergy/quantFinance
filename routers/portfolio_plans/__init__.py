@@ -4797,6 +4797,71 @@ def _lineage_has_live_signals(
     )
 
 
+def _bound_lineage_account_id(
+    trading_collections: Dict[str, Any],
+    finance_collections: Dict[str, Any],
+    plan: Dict[str, Any],
+    user_id: str,
+) -> str:
+    """Account id a lineage is locked to once it has published live signals.
+
+    Only lineages that already have live signals are locked — the published
+    signals themselves are the source of truth (not a control row, which could
+    have been edited or never written). A lineage without live signals can
+    choose its first account freely. Once signals exist, publishing or topping
+    up to a different account is rejected, because mark_lineage_live would
+    otherwise overwrite portfolio_lineage_controls.securities_account_id with
+    $set and split one lineage across two broker accounts.
+    """
+    signals_col = finance_collections.get("trade_signals") if finance_collections else None
+    if signals_col is None:
+        return ""
+    lineage_ids = _lineage_plan_ids_for_plan(trading_collections, plan, user_id)
+    if not lineage_ids:
+        return ""
+    live_signal = signals_col.find_one(
+        {
+            "user_id": user_id,
+            "plan_id": {"$in": lineage_ids},
+            "mode": "live",
+            "is_executable": True,
+        },
+        {"_id": 0, "securities_account_id": 1, "created_at": 1},
+        sort=[("created_at", 1)],
+    )
+    if not live_signal:
+        return ""
+    account_id = str(live_signal.get("securities_account_id") or "")
+    if account_id:
+        return account_id
+    # Fallback: an old live signal without a stamped account — use the
+    # lineage's last known account from control/signals so the lock holds.
+    return _lineage_live_account_id_from_signals(
+        trading_collections, finance_collections, plan, user_id
+    )
+
+
+def _guard_lineage_account(
+    trading_collections: Dict[str, Any],
+    finance_collections: Dict[str, Any],
+    plan: Dict[str, Any],
+    user_id: str,
+    requested_account_id: str,
+) -> None:
+    """409 when a live lineage would be published/top-up to a different account."""
+    bound = _bound_lineage_account_id(trading_collections, finance_collections, plan, user_id)
+    if bound and str(bound) != str(requested_account_id):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "lineage is bound to a different securities account; cannot publish to another account",
+                "bound_account_id": bound,
+                "requested_account_id": str(requested_account_id),
+                "hint": "该血缘已绑定账户，不能改发到其他账户；如需换账户请先暂停血缘并迁移，或另起同参血缘",
+            },
+        )
+
+
 def _lineage_live_account_id_from_signals(
     trading_collections: Dict[str, Any],
     finance_collections: Dict[str, Any],
