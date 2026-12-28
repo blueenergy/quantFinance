@@ -304,3 +304,114 @@ def test_manual_grant_of_other_module_keeps_service_level(monkeypatch):
     assert resp.status_code == 200
     assert users.find_one({"username": "u"})["service_level"] == "free"
     client.app.dependency_overrides.clear()
+
+
+# ── 路由：管理员用户权限总览 ────────────────────────────────────────
+
+class _Cursor:
+    def __init__(self, docs):
+        self.docs = docs
+        self._skip = 0
+        self._limit = None
+
+    def sort(self, *a, **k):
+        return self
+
+    def skip(self, n):
+        self._skip = n
+        return self
+
+    def limit(self, n):
+        self._limit = n
+        return self
+
+    def __iter__(self):
+        docs = self.docs[self._skip:]
+        if self._limit is not None:
+            docs = docs[:self._limit]
+        return iter(docs)
+
+
+class UserCol(FakeCol):
+    def find(self, query=None, projection=None):
+        docs = []
+        for doc in self.docs:
+            if "is_active" in (query or {}) and doc.get("is_active") is False:
+                continue
+            if "username" in (query or {}) and query["username"] != doc.get("username"):
+                continue
+            if "$or" in (query or {}) and doc.get("entitlements"):
+                continue
+            docs.append(doc)
+        return _Cursor(docs)
+
+    def count_documents(self, query):
+        return len(list(self.find(query)))
+
+
+def _overview_client(monkeypatch, users):
+    modules, requests = FakeCol(), FakeCol()
+    monkeypatch.setattr(module_router_module, "get_db_collections", lambda: {
+        "modules": modules, "module_requests": requests, "users": UserCol(users),
+    })
+    return _client({"username": "admin", "is_admin": True})
+
+
+def test_admin_user_overview_lists_granted_and_effective(monkeypatch):
+    client = _overview_client(monkeypatch, [
+        {"username": "alice", "entitlements": ["national-team", "chat"]},
+        {"username": "bob", "entitlements": []},
+        {"username": "root", "is_admin": True},
+    ])
+    resp = client.get("/api/admin/entitlements/users")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["pagination"]["total"] == 3
+    rows = {u["username"]: u for u in data["users"]}
+
+    alice = rows["alice"]
+    assert [m["key"] for m in alice["granted"]] == ["chat", "national-team"]
+    # chat 是 closed，显式开通也不生效
+    assert "chat" not in {m["key"] for m in alice["effective"]}
+    assert "national-team" in {m["key"] for m in alice["effective"]}
+    via = {m["key"]: m["via"] for m in alice["effective"]}
+    assert via["national-team"] == "granted"
+    assert via["market-events"] == "default"
+
+    bob = rows["bob"]
+    assert bob["granted_count"] == 0
+    assert {m["state"] for m in bob["effective"]} == {"default", "quota"}
+
+    root = rows["root"]
+    assert root["is_admin"] is True
+    assert all(m["state"] != "closed" for m in root["effective"])
+    client.app.dependency_overrides.clear()
+
+
+def test_admin_user_overview_base_only_filter(monkeypatch):
+    client = _overview_client(monkeypatch, [
+        {"username": "alice", "entitlements": ["national-team"]},
+        {"username": "bob", "entitlements": []},
+        {"username": "carol"},
+    ])
+    resp = client.get("/api/admin/entitlements/users", params={"base_only": True})
+    assert resp.status_code == 200
+    names = [u["username"] for u in resp.json()["users"]]
+    assert names == ["bob", "carol"]
+    client.app.dependency_overrides.clear()
+
+
+def test_admin_user_overview_requires_admin(monkeypatch):
+    modules, requests = FakeCol(), FakeCol()
+    monkeypatch.setattr(module_router_module, "get_db_collections", lambda: {
+        "modules": modules, "module_requests": requests, "users": UserCol([]),
+    })
+
+    def _deny(_=None):
+        raise HTTPException(status_code=403, detail="Admin access required")
+
+    client = TestClient(app)
+    client.app.dependency_overrides[get_current_admin_user] = _deny
+    resp = client.get("/api/admin/entitlements/users")
+    assert resp.status_code == 403
+    client.app.dependency_overrides.clear()

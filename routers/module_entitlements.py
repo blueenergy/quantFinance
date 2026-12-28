@@ -243,6 +243,91 @@ def admin_decide_module_request(
     return {"success": True, "status": status}
 
 
+@admin_router.get("/entitlements/users")
+def admin_list_user_entitlements(
+    page: int = 1,
+    page_size: int = 50,
+    search: str = "",
+    base_only: bool = False,
+    admin_user: dict = Depends(get_current_admin_user),
+) -> Dict[str, Any]:
+    """用户 × 模块 总览：每个用户显式开通的模块与生效模块。
+
+    生效模块按 ``effective_module_keys`` 计算（与运行时判定同一个函数），
+    列表里看到的就是该用户实际能进的模块。``base_only=True`` 只返回没有
+    任何显式开通的账号。系统管理员（``is_admin``）可访问除 closed 外全部模块，
+    ``granted`` 对它只是「额外记录」，不改变可访问范围。
+    """
+    _, _, users_col = _collections_required()
+    page = max(int(page or 1), 1)
+    page_size = min(max(int(page_size or 50), 1), 200)
+    skip = (page - 1) * page_size
+
+    query: Dict[str, Any] = {"is_active": {"$ne": False}}
+    if search:
+        query["username"] = {"$regex": search, "$options": "i"}
+    if base_only:
+        query["$or"] = [
+            {"entitlements": {"$exists": False}},
+            {"entitlements": {"$size": 0}},
+        ]
+
+    total = users_col.count_documents(query)
+    cursor = (
+        users_col.find(
+            query,
+            {"username": 1, "is_admin": 1, "service_level": 1, "entitlements": 1},
+        )
+        .sort("username", 1)
+        .skip(skip)
+        .limit(page_size)
+    )
+
+    modules = load_modules()
+    rows: List[Dict[str, Any]] = []
+    for user in cursor:
+        granted = sorted(granted_module_keys(user))
+        effective = sorted(effective_module_keys(user))
+        rows.append({
+            "username": user.get("username"),
+            "is_admin": user.get("is_admin") is True,
+            "service_level": user.get("service_level"),
+            "granted_count": len(granted),
+            # 显式开通（users.entitlements）；state 便于看出失效 / 已 closed 的记录
+            "granted": [
+                {
+                    "key": key,
+                    "title": (modules.get(key) or {}).get("title", key),
+                    "state": (modules.get(key) or {}).get("state", "unknown"),
+                }
+                for key in granted
+            ],
+            "effective_count": len(effective),
+            # 生效模块（运行时同一判定）；via=granted 表示靠显式开通获得
+            "effective": [
+                {
+                    "key": key,
+                    "title": modules[key]["title"],
+                    "state": modules[key]["state"],
+                    "via": "granted" if key in granted else modules[key]["state"],
+                }
+                for key in effective
+            ],
+        })
+
+    return {
+        "success": True,
+        "total_modules": len(modules),
+        "users": rows,
+        "pagination": {
+            "page": page,
+            "page_size": page_size,
+            "total": total,
+            "total_pages": (total + page_size - 1) // page_size,
+        },
+    }
+
+
 @admin_router.put("/entitlements/user/{username}")
 def admin_set_user_entitlement(
     username: str,
