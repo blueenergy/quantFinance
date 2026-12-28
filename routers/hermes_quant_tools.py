@@ -76,7 +76,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence
 
 from bson import ObjectId
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from auth import get_user, get_user_from_header_token, require_hermes_quant_internal_key
@@ -5279,14 +5279,19 @@ def user_llm_config(
     }
 
 
-# dsh 多租户额度：磁盘 + LLM 请求次数（按 service_level）
+# dsh 多租户额度：磁盘 + LLM token 用量（按 service_level）
+# llm：历史请求次数上限，保留仅供对账；闸门已切到 llm_tokens。
 DSH_LIMITS = {
-    "free": {"disk": 2 * 1024**3, "llm": 100, "period": "week"},
-    "basic": {"disk": 10 * 1024**3, "llm": 1000, "period": "week"},
-    "vip": {"disk": 30 * 1024**3, "llm": 5000, "period": "month"},
-    "premium": {"disk": 50 * 1024**3, "llm": 10000, "period": "month"},
+    "free": {"disk": 2 * 1024**3, "llm": 100, "llm_tokens": 5_000_000, "period": "week"},
+    "basic": {"disk": 10 * 1024**3, "llm": 1000, "llm_tokens": 50_000_000, "period": "week"},
+    "vip": {"disk": 30 * 1024**3, "llm": 5000, "llm_tokens": 200_000_000, "period": "month"},
+    "premium": {"disk": 50 * 1024**3, "llm": 10000, "llm_tokens": 500_000_000, "period": "month"},
 }
 DSH_LLM_FEATURE = "dsh_llm"
+# 单次 consume 最多计这么多 token，防呆：调用方 bug 写个天文数字也不至于一次打爆额度。
+DSH_MAX_TOKENS_PER_CALL = 5_000_000
+# 请求体里没带合法 tokens 时回落到旧的「按请求次数」计数，兼容未升级的 orchestrator。
+DSH_LEGACY_COUNT = 1
 
 
 def _dsh_level(user: dict) -> str:
@@ -5321,6 +5326,41 @@ def _dsh_llm_source(user: dict) -> str:
     return "shared"
 
 
+def _dsh_record_consume(username: str, tokens: int = 0, count: int = 0) -> bool:
+    """原子累加 quota_usage 文档的 count / tokens。用户不存在返回 False。
+
+    count 与 tokens 在同一条 $inc 里写，并发下不会丢更新。
+    tokens <= 0 且 count <= 0 时是 no-op，不建文档。
+    """
+    if tokens <= 0 and count <= 0:
+        return True
+    user = get_user(username)
+    if not user:
+        return False
+    level = _dsh_level(user)
+    period = _dsh_period(level)
+    inc: Dict[str, int] = {}
+    if count > 0:
+        inc["count"] = int(count)
+    if tokens > 0:
+        inc["tokens"] = int(tokens)
+    now = datetime.now()
+    db["quota_usage"].update_one(
+        {
+            "user_id": str(user["id"]),
+            "period": period,
+            "feature": DSH_LLM_FEATURE,
+        },
+        {
+            "$inc": inc,
+            "$setOnInsert": {"created_at": now},
+            "$set": {"updated_at": now},
+        },
+        upsert=True,
+    )
+    return True
+
+
 def _dsh_usage(username: str):
     user = get_user(username)
     if not user:
@@ -5330,18 +5370,25 @@ def _dsh_usage(username: str):
     doc = db["quota_usage"].find_one(
         {"user_id": str(user["id"]), "period": period, "feature": DSH_LLM_FEATURE}
     )
-    used = int(doc.get("count", 0)) if doc else 0
+    used = int(doc.get("count", 0)) if doc else 0  # 请求次数，仅供对账
+    tokens_used = int((doc or {}).get("tokens", 0) or 0)
     limit = DSH_LIMITS[level]["llm"]
+    tokens_limit = DSH_LIMITS[level]["llm_tokens"]
     return {
         "success": True,
         "username": username,
         "user_id": str(user["id"]),
         "service_level": level,
         "period": period,
+        # 旧字段：请求次数口径，保留给未升级的读者
         "limit": limit,
         "used": used,
         "remaining": max(0, limit - used),
-        "allowed": used < limit,
+        # 新字段：token 口径，allowed 只看这里
+        "tokens_used": tokens_used,
+        "tokens_limit": tokens_limit,
+        "tokens_remaining": max(0, tokens_limit - tokens_used),
+        "allowed": tokens_used < tokens_limit,
         "llm_source": _dsh_llm_source(user),
     }
 
@@ -5351,7 +5398,7 @@ def dsh_limits(
     username: str = Query(..., description="量化系统用户名"),
     _: bool = Depends(require_hermes_quant_internal_key),
 ):
-    """dsh 租户额度配置（磁盘字节 + LLM 请求次数/周期）。仅内部 key。"""
+    """dsh 租户额度配置（磁盘字节 + LLM token 用量/周期）。仅内部 key。"""
     user = get_user(username)
     if not user:
         return {"success": False, "error": "user not found"}
@@ -5363,8 +5410,28 @@ def dsh_limits(
         "service_level": level,
         "disk_limit_bytes": cfg["disk"],
         "llm_limit": cfg["llm"],
+        "llm_token_limit": cfg["llm_tokens"],
         "llm_period": cfg["period"],
         "llm_source": _dsh_llm_source(user),
+    }
+
+
+@internal_router.get("/user/dsh-entitlement")
+def dsh_entitlement(
+    username: str = Query(..., description="量化系统用户名"),
+    _: bool = Depends(require_hermes_quant_internal_key),
+):
+    """问小悟模块授权（管理员在「模块与权限」批准后生效）。仅内部 key。"""
+    from services.module_registry import can_access_module
+
+    user = get_user(username)
+    if not user:
+        return {"success": False, "error": "user not found"}
+    return {
+        "success": True,
+        "username": username,
+        "module": "assistant",
+        "granted": bool(can_access_module(user, "assistant")),
     }
 
 
@@ -5373,35 +5440,59 @@ def dsh_quota(
     username: str = Query(..., description="量化系统用户名"),
     _: bool = Depends(require_hermes_quant_internal_key),
 ):
-    """dsh LLM 请求额度状态。仅内部 key。"""
+    """dsh LLM token 额度状态（含旧请求次数口径）。仅内部 key。"""
     status = _dsh_usage(username)
     if status is None:
         return {"success": False, "error": "user not found"}
     return status
 
 
+def _dsh_parse_tokens_value(value: Any) -> Optional[int]:
+    """把 body["tokens"] 解析成非负 int；无法解析返回 None 走 legacy。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        # 只接受整数值的 float；NaN/inf 的 int() 转换会抛，一并兜住
+        return int(value) if math.isfinite(value) and value.is_integer() else None
+    if isinstance(value, str):
+        text = value.strip()
+        return int(text) if re.fullmatch(r"-?\d+", text) else None
+    return None
+
+
 @internal_router.post("/user/dsh-quota/consume")
 def dsh_quota_consume(
     username: str = Query(..., description="量化系统用户名"),
+    payload: Optional[Dict[str, Any]] = Body(default=None),
     _: bool = Depends(require_hermes_quant_internal_key),
 ):
-    """扣减一次 dsh LLM 请求额度。仅内部 key。"""
-    status = _dsh_usage(username)
-    if status is None:
+    """扣减 dsh LLM 额度。仅内部 key。
+
+    body {"tokens": N}：累加 token 用量（跨重试/降级上游的 SUM）。
+    tokens 为负 -> 400；为 0 -> no-op；缺 body / 缺 tokens 键 / 非法值
+    -> 兼容旧行为，请求次数 count +1。
+    """
+    tokens: Optional[int] = None
+    if isinstance(payload, dict) and "tokens" in payload:
+        tokens = _dsh_parse_tokens_value(payload.get("tokens"))
+    if tokens is not None and tokens < 0:
+        raise HTTPException(status_code=400, detail="tokens must be >= 0")
+    if tokens is not None and tokens > DSH_MAX_TOKENS_PER_CALL:
+        logger.warning(
+            "dsh consume: tokens %s for %s clamped to %s",
+            tokens,
+            username,
+            DSH_MAX_TOKENS_PER_CALL,
+        )
+        tokens = DSH_MAX_TOKENS_PER_CALL
+    if tokens is not None:
+        ok = _dsh_record_consume(username, tokens=tokens)
+    else:
+        ok = _dsh_record_consume(username, count=DSH_LEGACY_COUNT)
+    if not ok:
         return {"success": False, "error": "user not found"}
-    db["quota_usage"].update_one(
-        {
-            "user_id": status["user_id"],
-            "period": status["period"],
-            "feature": DSH_LLM_FEATURE,
-        },
-        {
-            "$inc": {"count": 1},
-            "$setOnInsert": {"created_at": datetime.now()},
-            "$set": {"updated_at": datetime.now()},
-        },
-        upsert=True,
-    )
     return _dsh_usage(username)
 
 

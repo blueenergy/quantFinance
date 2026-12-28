@@ -1864,3 +1864,175 @@ def test_shenwan_pe_pb_uses_date_windows_not_row_counts(monkeypatch):
     # 10y cutoff = 20161214 => 2017..2026 bars (11 of the 12 rows).
     assert payload["pe_stats"]["10y"]["count"] == 11
     assert payload["pe_stats"]["5y"]["count"] < payload["sample_months"]
+
+
+# ---------------------------------------------------------------------------
+# dsh LLM token 额度（_dsh_usage / dsh-limits / dsh-quota/consume）
+# ---------------------------------------------------------------------------
+
+
+class _QuotaUsageCollection:
+    """quota_usage 的内存替身，只实现 find_one / update_one。"""
+
+    def __init__(self):
+        self.docs = []
+
+    def find_one(self, query):
+        for doc in self.docs:
+            if all(doc.get(k) == v for k, v in query.items()):
+                return dict(doc)
+        return None
+
+    def update_one(self, query, update, upsert=False):
+        target = None
+        for doc in self.docs:
+            if all(doc.get(k) == v for k, v in query.items()):
+                target = doc
+                break
+        if target is None and upsert:
+            target = dict(query)
+            target.update(update.get("$setOnInsert") or {})
+            self.docs.append(target)
+        if target is None:
+            return
+        for key, value in (update.get("$inc") or {}).items():
+            target[key] = target.get(key, 0) + value
+        target.update(update.get("$set") or {})
+
+
+def _install_dsh_stubs(monkeypatch, service_level="free"):
+    from routers import hermes_quant_tools as hq
+
+    quota = _QuotaUsageCollection()
+    user = {"id": "user-1", "username": "alice", "service_level": service_level}
+    monkeypatch.setattr(hq, "get_user", lambda name: dict(user) if name == "alice" else None)
+    monkeypatch.setattr(hq, "db", {"quota_usage": quota})
+    return hq, quota
+
+
+def _dsh_endpoint(hq, name):
+    for route in hq.internal_router.routes:
+        if getattr(route, "endpoint", None).__name__ == name:
+            return route.endpoint
+    raise AssertionError(name)
+
+
+@pytest.mark.unit
+def test_dsh_limits_exposes_token_limit():
+    from routers import hermes_quant_tools as hq
+
+    assert hq.DSH_LIMITS["free"]["llm_tokens"] == 5_000_000
+    assert hq.DSH_LIMITS["basic"]["llm_tokens"] == 50_000_000
+    assert hq.DSH_LIMITS["vip"]["llm_tokens"] == 200_000_000
+    assert hq.DSH_LIMITS["premium"]["llm_tokens"] == 500_000_000
+
+
+@pytest.mark.unit
+def test_dsh_usage_gates_on_tokens_not_count(monkeypatch):
+    hq, _ = _install_dsh_stubs(monkeypatch)
+    monkeypatch.setattr(hq, "db", {"quota_usage": _QuotaUsageCollection()})
+
+    # count 打满但 tokens 还没动 -> 仍 allowed（闸门只看 tokens）
+    status = hq._dsh_usage("alice")
+    assert status["allowed"] is True
+    assert status["tokens_used"] == 0
+    assert status["tokens_limit"] == 5_000_000
+    assert status["tokens_remaining"] == 5_000_000
+    assert status["used"] == 0 and status["limit"] == 100
+
+
+@pytest.mark.unit
+def test_dsh_consume_tokens_accumulates(monkeypatch):
+    hq, quota = _install_dsh_stubs(monkeypatch)
+    consume = _dsh_endpoint(hq, "dsh_quota_consume")
+
+    status = consume(username="alice", payload={"tokens": 1200}, _=True)
+    assert status["tokens_used"] == 1200
+    assert status["used"] == 0  # token 调用不动 count
+    status = consume(username="alice", payload={"tokens": 800}, _=True)
+    assert status["tokens_used"] == 2000
+    assert status["tokens_remaining"] == 5_000_000 - 2000
+    assert len(quota.docs) == 1
+
+
+@pytest.mark.unit
+def test_dsh_consume_zero_is_noop(monkeypatch):
+    hq, quota = _install_dsh_stubs(monkeypatch)
+    consume = _dsh_endpoint(hq, "dsh_quota_consume")
+
+    status = consume(username="alice", payload={"tokens": 0}, _=True)
+    assert status["tokens_used"] == 0
+    assert status["used"] == 0
+    assert quota.docs == []
+
+
+@pytest.mark.unit
+def test_dsh_consume_negative_rejected(monkeypatch):
+    from fastapi import HTTPException
+
+    hq, quota = _install_dsh_stubs(monkeypatch)
+    consume = _dsh_endpoint(hq, "dsh_quota_consume")
+
+    with pytest.raises(HTTPException) as exc:
+        consume(username="alice", payload={"tokens": -1}, _=True)
+    assert exc.value.status_code == 400
+    assert quota.docs == []
+
+
+@pytest.mark.unit
+def test_dsh_consume_clamps_large_tokens(monkeypatch):
+    hq, _ = _install_dsh_stubs(monkeypatch)
+    consume = _dsh_endpoint(hq, "dsh_quota_consume")
+
+    status = consume(username="alice", payload={"tokens": 10**12}, _=True)
+    assert status["tokens_used"] == hq.DSH_MAX_TOKENS_PER_CALL
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("payload", [None, {}, {"tokens": None}, {"tokens": "abc"}, {"tokens": True}])
+def test_dsh_consume_legacy_fallback_increments_count(monkeypatch, payload):
+    hq, _ = _install_dsh_stubs(monkeypatch)
+    consume = _dsh_endpoint(hq, "dsh_quota_consume")
+
+    status = consume(username="alice", payload=payload, _=True)
+    assert status["used"] == 1
+    assert status["tokens_used"] == 0
+
+
+@pytest.mark.unit
+def test_dsh_consume_unknown_user(monkeypatch):
+    hq, _ = _install_dsh_stubs(monkeypatch)
+    consume = _dsh_endpoint(hq, "dsh_quota_consume")
+
+    assert consume(username="bob", payload={"tokens": 10}, _=True) == {
+        "success": False,
+        "error": "user not found",
+    }
+
+
+@pytest.mark.unit
+def test_dsh_consume_accepts_empty_body_no_422(monkeypatch):
+    """未升级的 orchestrator：POST 无 body + ?username=，不能 422。"""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from auth import require_hermes_quant_internal_key
+    from routers.hermes_quant_tools import internal_router
+
+    app = FastAPI()
+    app.include_router(internal_router, prefix="/api")
+    app.dependency_overrides[require_hermes_quant_internal_key] = lambda: True
+    client = TestClient(app)
+
+    hq, _ = _install_dsh_stubs(monkeypatch)
+    _dsh_endpoint(hq, "dsh_quota_consume")  # 路由已注册到同一个模块
+
+    resp = client.post("/api/hermes-tools/user/dsh-quota/consume?username=alice")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["used"] == 1
+
+    resp = client.post(
+        "/api/hermes-tools/user/dsh-quota/consume?username=alice", json={"tokens": 500}
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["tokens_used"] == 500
