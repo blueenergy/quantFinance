@@ -398,6 +398,7 @@ def test_all_page_profiles_generate_context_and_suggestions():
 
 
 def test_dsh_status_reports_entitlement_state(monkeypatch, app_and_client):
+    _access_col(monkeypatch)
     _, client, _ = app_and_client
     monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "dsh")
 
@@ -428,6 +429,7 @@ def test_dsh_status_reports_entitlement_state(monkeypatch, app_and_client):
 
 
 def test_dsh_status_message_uses_reason_copy_not_upstream_wording(monkeypatch, app_and_client):
+    _access_col(monkeypatch)
     """Orchestrator still returns legacy DSH wording; the BFF must localize it."""
     _, client, _ = app_and_client
     monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "dsh")
@@ -875,3 +877,53 @@ def test_provision_skipped_on_hermes_backend(monkeypatch, app_and_client):
     monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "hermes")
     body = client.post("/api/assistant/provision").json()
     assert body == {"ok": True, "skipped": True, "reason": "hermes"}
+
+
+def _access_col(monkeypatch):
+    col = MemoryCollection()
+    monkeypatch.setattr(
+        assistant_bff,
+        "_finance_collections",
+        lambda: {"assistant_access_requests": col},
+    )
+    return col
+
+
+def test_access_request_is_created_once(monkeypatch, app_and_client):
+    _, client, _ = app_and_client
+    col = _access_col(monkeypatch)
+    first = client.post("/api/assistant/access-request", json={"note": "想试试"}).json()
+    assert first["ok"] is True
+    assert first["already_pending"] is False
+    assert first["request"]["status"] == "pending"
+    assert len(col.docs) == 1
+
+    second = client.post("/api/assistant/access-request").json()
+    assert second["already_pending"] is True
+    assert len(col.docs) == 1
+
+
+def test_access_request_present_in_not_entitled_status(monkeypatch, app_and_client):
+    _, client, _ = app_and_client
+    monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "dsh")
+    col = _access_col(monkeypatch)
+
+    async def fake_request(method, path, *, params=None, json_body=None):
+        return 200, {"ok": True, "supported": False, "available": False,
+                     "entitled": False, "initialized": False, "running": False,
+                     "reason": "not_entitled", "message": ""}
+
+    monkeypatch.setattr(assistant_bff, "_dsh_request_json", fake_request)
+    body = client.get("/api/assistant/status").json()
+    assert body["access_request"] is None
+
+    client.post("/api/assistant/access-request")
+    body = client.get("/api/assistant/status").json()
+    assert body["access_request"]["status"] == "pending"
+    assert len(col.docs) == 1
+
+
+def test_get_my_access_request_returns_none_without_request(monkeypatch, app_and_client):
+    _, client, _ = app_and_client
+    _access_col(monkeypatch)
+    assert client.get("/api/assistant/access-request").json() == {"request": None}
