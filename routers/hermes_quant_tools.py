@@ -5290,8 +5290,9 @@ DSH_LIMITS = {
 
 # 模块自带的资源档：开通该模块就用这一档，与 service_level 无关（等级仍是
 # 用户自己买的那档，模块权限不再偷偷改等级）。period 按档取，和等级档一致。
+# 额度与 free 档对齐（5M/周）：开通问小悟只是拿到功能，不等于买了 basic。
 DSH_MODULE_TIERS = {
-    "assistant": {"disk": 10 * 1024**3, "llm": 1000, "llm_tokens": 50_000_000, "period": "week"},
+    "assistant": {"disk": 2 * 1024**3, "llm": 100, "llm_tokens": 5_000_000, "period": "week"},
 }
 DSH_LLM_FEATURE = "dsh_llm"
 # 单次 consume 最多计这么多 token，防呆：调用方 bug 写个天文数字也不至于一次打爆额度。
