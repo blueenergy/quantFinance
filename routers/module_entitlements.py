@@ -243,6 +243,138 @@ def admin_decide_module_request(
     return {"success": True, "status": status}
 
 
+@admin_router.get("/entitlements/matrix")
+def admin_entitlements_matrix(
+    search: str = "",
+    include_closed: bool = False,
+    limit: int = 200,
+    admin_user: dict = Depends(get_current_admin_user),
+) -> Dict[str, Any]:
+    """用户 × 模块 布尔矩阵，供管理端格子打勾/取消。
+
+    每行一个用户（含 ``service_level``），每列一个模块；格子三态：
+
+    - ``default`` / ``quota``：模块本身对所有人开放，格子恒为真（不可改）；
+    - ``granted``：靠 ``users.entitlements`` 显式开通；
+    - ``admin``：管理员在运行时全开（不可改）。
+
+    ``usage`` 对 quota 型模块给出本周已用次数（``feature = module:<key>``）。
+    列只包含「有意义的格子」非空的模块（default/quota、或至少一人开通），
+    ``include_closed=true`` 时连 closed / 无人开通的模块也列出。
+    """
+    _, _, users_col = _collections_required()
+    limit = min(max(int(limit or 200), 1), 1000)
+
+    query: Dict[str, Any] = {"is_active": {"$ne": False}}
+    if search:
+        query["username"] = {"$regex": search, "$options": "i"}
+    cursor = (
+        users_col.find(query, {"username": 1, "is_admin": 1, "service_level": 1, "entitlements": 1, "_id": 0})
+        .sort("username", 1)
+        .limit(limit)
+    )
+    user_docs = list(cursor)
+
+    modules = load_modules()
+    base_states = ("default", "quota")
+    used: Dict[str, int] = {}
+    for doc in user_docs:
+        for key in granted_module_keys(doc):
+            if key in modules:
+                used[key] = used.get(key, 0) + 1
+
+    columns = []
+    for key, doc in sorted(modules.items(), key=lambda kv: kv[1]["order"]):
+        explicit_users = used.get(key, 0)
+        if not include_closed and doc["state"] not in base_states and explicit_users == 0:
+            continue
+        columns.append({
+            "key": key,
+            "title": doc["title"],
+            "group": doc.get("group"),
+            "order": doc["order"],
+            "state": doc["state"],
+            "admin_only": bool(doc.get("admin_only")),
+            "explicit_users": explicit_users,
+        })
+
+    quota_keys = {key for key, doc in modules.items() if doc["state"] == "quota"}
+    usage: Dict[str, Dict[str, int]] = {}
+    if quota_keys:
+        usage = _quota_usage_counts([doc.get("username") for doc in user_docs], quota_keys)
+
+    rows = []
+    for doc in user_docs:
+        granted = granted_module_keys(doc) & set(modules)
+        is_admin = doc.get("is_admin") is True
+        username = doc.get("username")
+        cells = {}
+        for col in columns:
+            key = col["key"]
+            if is_admin and col["state"] != "closed":
+                mark = "admin"
+            elif col["state"] in base_states:
+                mark = col["state"]
+            elif key in granted:
+                mark = "granted"
+            else:
+                mark = ""
+            if not mark:
+                continue
+            cell = {"mark": mark, "revocable": mark == "granted"}
+            if key in quota_keys and username in usage:
+                cell["used"] = usage[username].get(key, 0)
+            cells[key] = cell
+        rows.append({
+            "username": username,
+            "service_level": doc.get("service_level"),
+            "is_admin": is_admin,
+            "granted_count": len(granted),
+            "cells": cells,
+        })
+
+    return {
+        "success": True,
+        "columns": columns,
+        "rows": rows,
+        "total_users": len(rows),
+        "truncated": len(rows) >= limit,
+    }
+
+
+def _quota_usage_counts(usernames: List[Optional[str]], module_keys: set) -> Dict[str, Dict[str, int]]:
+    """本周 quota_usage：{username: {module_key: used}}。按 user_id 关联。"""
+    collections = get_db_collections()
+    quota_col = collections.get("quota_usage")
+    users_col = collections.get("users")
+    if quota_col is None or users_col is None:
+        return {}
+    features = [f"module:{key}" for key in module_keys]
+    period = datetime.now().strftime("%Y-W%W")  # 与 QuotaManager._period_key_weekly 一致
+    names = [u for u in usernames if u]
+    if not names:
+        return {}
+    user_ids = {}
+    col_users = users_col.find({"username": {"$in": names}}, {"username": 1})
+    for doc in col_users:
+        user_ids[str(doc.get("_id"))] = doc.get("username")
+    if not user_ids:
+        return {}
+
+    result: Dict[str, Dict[str, int]] = {}
+    cursor = quota_col.find(
+        {"user_id": {"$in": list(user_ids)}, "period": period, "feature": {"$in": features}},
+        {"user_id": 1, "feature": 1, "count": 1, "_id": 0},
+    )
+    for doc in cursor:
+        username = user_ids.get(str(doc.get("user_id")))
+        feature = str(doc.get("feature") or "")
+        if not username or not feature.startswith("module:"):
+            continue
+        result.setdefault(username, {})[feature[len("module:"):]] = int(doc.get("count") or 0)
+    return result
+
+
 @admin_router.get("/entitlements/users")
 def admin_list_user_entitlements(
     page: int = 1,

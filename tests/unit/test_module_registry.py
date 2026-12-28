@@ -415,3 +415,41 @@ def test_admin_user_overview_requires_admin(monkeypatch):
     resp = client.get("/api/admin/entitlements/users")
     assert resp.status_code == 403
     client.app.dependency_overrides.clear()
+
+
+def test_admin_entitlements_matrix_three_states(monkeypatch):
+    client = _overview_client(monkeypatch, [
+        {"username": "alice", "entitlements": ["national-team", "strategy-lab"]},
+        {"username": "root", "is_admin": True},
+    ])
+    resp = client.get("/api/admin/entitlements/matrix")
+    assert resp.status_code == 200
+    data = resp.json()
+    cols = {c["key"]: c for c in data["columns"]}
+    # default/quota 列恒在；national-team 有人显式开通；closed 无人开通的 chat 不出现
+    assert "market-events" in cols and cols["market-events"]["state"] == "default"
+    assert cols["strategy-lab"]["state"] == "quota"
+    assert cols["strategy-lab"]["explicit_users"] == 1
+    assert "national-team" in cols
+    assert "chat" not in cols
+
+    rows = {r["username"]: r for r in data["rows"]}
+    alice = rows["alice"]["cells"]
+    assert alice["national-team"]["mark"] == "granted"
+    assert alice["strategy-lab"]["mark"] == "quota"  # 基线优先于显式开通
+    assert alice["market-events"]["mark"] == "default"
+    assert "etf" not in alice
+
+    root = rows["root"]["cells"]
+    assert root["market-events"]["mark"] == "admin"
+    assert "chat" not in root  # closed 管理员也没有
+    client.app.dependency_overrides.clear()
+
+
+def test_admin_entitlements_matrix_include_closed(monkeypatch):
+    client = _overview_client(monkeypatch, [{"username": "bob", "entitlements": []}])
+    resp = client.get("/api/admin/entitlements/matrix", params={"include_closed": True})
+    assert resp.status_code == 200
+    keys = {c["key"] for c in resp.json()["columns"]}
+    assert "chat" in keys
+    client.app.dependency_overrides.clear()
