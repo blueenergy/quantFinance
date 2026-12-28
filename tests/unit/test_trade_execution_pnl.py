@@ -212,6 +212,26 @@ def test_signal_activity_timestamp_prefers_update_time():
 
 
 @pytest.mark.unit
+def test_signal_activity_exposes_reference_price_for_market_orders():
+    # Market manual orders carry price=None; the activity row still has to
+    # expose reference_price so the UI can show it under "目标价".
+    signal = {
+        "_id": "oid",
+        "symbol": "000951.SZ",
+        "action": "sell",
+        "status": "retry_pending",
+        "price": None,
+        "reference_price": 21.51,
+        "timestamp": 10,
+    }
+
+    activity = te._signal_activity_from_doc(signal)
+
+    assert activity["target_price"] is None
+    assert activity["reference_price"] == 21.51
+
+
+@pytest.mark.unit
 def test_create_trader_execution_is_idempotent():
     executions = _FakeWriteCollection()
     signals = _FakeWriteCollection(
