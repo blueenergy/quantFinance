@@ -103,6 +103,7 @@ DEFAULT_MODULE_CATALOG = [
     {"key": "futures-kline", "title": "📉 期货K线", "group": "stock", "order": 55, "description": "股指期货等期货品种的 K 线。", "state": "subscribable", "quota": None},
     {"key": "data-catalog", "title": "🗂️ 数据目录", "group": "data", "order": 56, "description": "数据资产目录：集合用途、字段、来源、消费方与生命周期。", "state": "subscribable", "quota": None},
     {"key": "knowledge-base", "title": "📚 投研知识库", "group": "data", "order": 57, "description": "研报、公告与年报的检索问答、跨源对比与事实库（附页级引用）。", "state": "default", "quota": None},
+    {"key": "assistant", "title": "🤖 问小悟", "group": "system", "order": 58, "description": "页面内的量化 AI 助手：结合当前页面与数据回答问题、做研究分析。", "state": "subscribable", "quota": None},
 ]
 
 

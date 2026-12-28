@@ -28,7 +28,7 @@ def test_catalog_has_expected_counts():
     counts = {}
     for doc in modules.values():
         counts[doc["state"]] = counts.get(doc["state"], 0) + 1
-    assert counts == {"default": 15, "quota": 5, "subscribable": 38, "closed": 6}
+    assert counts == {"default": 15, "quota": 5, "subscribable": 39, "closed": 6}
 
 
 def test_default_and_quota_are_visible_without_entitlements():
@@ -62,7 +62,7 @@ def test_missing_entitlements_field_is_safe():
 def test_catalog_for_user_hides_closed():
     catalog = mr.catalog_for_user({"entitlements": []})
     assert all(item["key"] not in {"chat", "x-influencer-voices", "backtest"} for item in catalog)
-    assert len(catalog) == 58                    # 64 - 6 closed
+    assert len(catalog) == 59                    # 65 - 6 closed
 
 
 # ── 策略闸门 ──────────────────────────────────────────────────────────
@@ -216,4 +216,42 @@ def test_non_admin_cannot_approve(monkeypatch):
     client.app.dependency_overrides[gca] = _deny
     resp = client.put("/api/admin/module-requests/abc", json={"status": "approved"})
     assert resp.status_code == 403
+    client.app.dependency_overrides.clear()
+
+
+def test_approving_assistant_module_raises_free_user_to_basic(monkeypatch):
+    from bson import ObjectId
+    monkeypatch.setattr(module_router_module, "log_admin_action", lambda *a, **k: None)
+
+    rid = ObjectId()
+    modules = FakeCol()
+    requests = FakeCol([{"_id": rid, "username": "u", "module_key": "assistant", "status": "pending"}])
+    users = FakeCol([{"username": "u", "service_level": "free", "entitlements": []}])
+    monkeypatch.setattr(module_router_module, "get_db_collections", lambda: {
+        "modules": modules, "module_requests": requests, "users": users,
+    })
+    client = _client({"id": "admin1", "username": "admin", "is_admin": True})
+    resp = client.put(f"/api/admin/module-requests/{rid}", json={"status": "approved"})
+    assert resp.status_code == 200
+    user = users.find_one({"username": "u"})
+    assert "assistant" in user["entitlements"]
+    assert user["service_level"] == "basic"
+    client.app.dependency_overrides.clear()
+
+
+def test_approving_other_module_keeps_service_level(monkeypatch):
+    from bson import ObjectId
+    monkeypatch.setattr(module_router_module, "log_admin_action", lambda *a, **k: None)
+
+    rid = ObjectId()
+    modules = FakeCol()
+    requests = FakeCol([{"_id": rid, "username": "u", "module_key": "national-team", "status": "pending"}])
+    users = FakeCol([{"username": "u", "service_level": "free", "entitlements": []}])
+    monkeypatch.setattr(module_router_module, "get_db_collections", lambda: {
+        "modules": modules, "module_requests": requests, "users": users,
+    })
+    client = _client({"id": "admin1", "username": "admin", "is_admin": True})
+    resp = client.put(f"/api/admin/module-requests/{rid}", json={"status": "approved"})
+    assert resp.status_code == 200
+    assert users.find_one({"username": "u"})["service_level"] == "free"
     client.app.dependency_overrides.clear()

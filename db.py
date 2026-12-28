@@ -101,8 +101,6 @@ def get_db_collections() -> Dict[str, Collection]:
         "assistant_chat_conversations": db["assistant_chat_conversations"],
         "assistant_chat_messages": db["assistant_chat_messages"],
         "assistant_chat_preferences": db["assistant_chat_preferences"],
-        # 「问小悟」开通申请（无 grant 用户自助提交，管理员审批）
-        "assistant_access_requests": db["assistant_access_requests"],
         # Backtesting system
         "backtest_tasks": db["backtest_tasks"],  # 回测任务
         "backtest_results": db["backtest_results"],  # 回测结果

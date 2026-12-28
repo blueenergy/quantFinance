@@ -60,7 +60,7 @@ _DSH_STREAM_TIMEOUT = _read_float_env("DSH_ASSISTANT_STREAM_TIMEOUT_SECONDS", 90
 _DSH_ERROR_MESSAGES: Dict[str, str] = {
     "assistant_not_configured": "服务端尚未配置「问小悟」内部接入密钥，请联系管理员。",
     "unauthorized": "「问小悟」内部鉴权失败，请联系管理员。",
-    "not_entitled": "当前账号暂未开通「问小悟」使用权，请联系管理员。",
+    "not_entitled": "「问小悟」尚未开通。",
     "unknown_principal": "正在为你准备「问小悟」，请稍候…",
     "workspace_not_initialized": "正在为你准备「问小悟」，请稍候…",
     "workspace_pack_outdated": "「问小悟」正在升级，请稍后重试。",
@@ -1023,25 +1023,62 @@ async def get_assistant_status(
             "message": "",
         }
     payload = await _dsh_status_payload(_current_username(current_user))
-    if payload.get("reason") == "not_entitled":
-        payload["access_request"] = await _my_access_request(current_user)
+    payload["module"] = await _assistant_module_state(current_user)
     return payload
 
 
-async def _my_access_request(current_user: dict) -> Optional[Dict[str, Any]]:
-    """Best-effort: a Mongo hiccup must not break the status call."""
+# 「问小悟」是一个普通可申请模块（module_key=assistant），申请与审批全部走
+# 现有的「模块与权限」链路；该模块的 DSH 工作区由 orchestrator 在模块开通后
+# 自动授予 grant。这里只负责把用户的模块状态带给前端。
+_ASSISTANT_MODULE = "assistant"
+
+
+def _assistant_module_from_db(user: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    from services.module_registry import can_access_module, load_modules
+
+    module = load_modules().get(_ASSISTANT_MODULE) or {}
+    granted = bool(can_access_module(user, _ASSISTANT_MODULE))
+    return {
+        "key": _ASSISTANT_MODULE,
+        "title": module.get("title") or "🤖 问小悟",
+        "state": module.get("state") or "subscribable",
+        "granted": granted,
+        "can_request": (module.get("state") or "") != "closed" and not granted,
+    }
+
+
+async def _assistant_module_state(current_user: dict) -> Dict[str, Any]:
+    """Best-effort module state plus the caller's pending request, if any."""
     username = _current_username(current_user)
-    if not username:
-        return None
+
+    def lookup() -> Dict[str, Any]:
+        cols = _finance_collections()
+        users_col = cols.get("users")
+        requests_col = cols.get("module_requests")
+        user = users_col.find_one({"username": username}) if users_col is not None and username else None
+        state = _assistant_module_from_db(user if isinstance(user, dict) else None)
+        pending = (
+            requests_col.find_one(
+                {"username": username, "module_key": _ASSISTANT_MODULE, "status": "pending"}
+            )
+            if requests_col is not None and username
+            else None
+        )
+        state["pending_request"] = bool(pending)
+        return state
+
     try:
-        col = _finance_collections().get("assistant_access_requests")
-        if col is None:
-            return None
-        doc = await asyncio.to_thread(col.find_one, {"username": username})
+        return await asyncio.to_thread(lookup)
     except Exception as e:  # noqa: BLE001
-        _log.warning("assistant access request lookup failed: %s", e)
-        return None
-    return _access_request_summary(doc) if doc else None
+        _log.warning("assistant module lookup failed: %s", e)
+        return {
+            "key": _ASSISTANT_MODULE,
+            "title": "🤖 问小悟",
+            "state": "unknown",
+            "granted": False,
+            "can_request": False,
+            "pending_request": False,
+        }
 
 
 _MCP_ACCESS_TOKEN_EXPIRE_MINUTES = int(
@@ -1088,65 +1125,6 @@ async def provision_assistant_workspace(
     }
 
 
-def _access_request_summary(doc: Dict[str, Any]) -> Dict[str, Any]:
-    return {
-        "id": str(doc.get("_id") or doc.get("id") or ""),
-        "username": doc.get("username"),
-        "status": doc.get("status") or "pending",
-        "note": doc.get("note") or "",
-        "created_at": str(doc.get("created_at") or ""),
-        "updated_at": str(doc.get("updated_at") or ""),
-    }
-
-
-@router.post("/access-request")
-async def submit_assistant_access_request(
-    payload: Optional[Dict[str, Any]] = None,
-    current_user: dict = Depends(get_current_active_user),
-):
-    """Let a user without the quant grant ask an admin to enable 问小悟.
-
-    Records a pending request once; repeated clicks return the existing one.
-    """
-    username = _current_username(current_user)
-    if not username:
-        raise HTTPException(status_code=400, detail="当前账号缺少用户名")
-    cols = _finance_collections()
-    col = cols.get("assistant_access_requests")
-    if col is None:
-        raise HTTPException(status_code=500, detail="申请通道暂不可用")
-
-    existing = col.find_one({"username": username, "status": "pending"})
-    if existing:
-        return {"ok": True, "already_pending": True, "request": _access_request_summary(existing)}
-
-    now = datetime.now(timezone.utc)
-    note = str((payload or {}).get("note") or "").strip()[:500]
-    doc = {
-        "username": username,
-        "user_id": _user_id(current_user),
-        "status": "pending",
-        "note": note,
-        "created_at": now,
-        "updated_at": now,
-    }
-    result = col.insert_one(doc)
-    doc["_id"] = getattr(result, "inserted_id", None)
-    return {"ok": True, "already_pending": False, "request": _access_request_summary(doc)}
-
-
-@router.get("/access-request")
-async def get_my_assistant_access_request(
-    current_user: dict = Depends(get_current_active_user),
-):
-    username = _current_username(current_user)
-    col = _finance_collections().get("assistant_access_requests")
-    if col is None or not username:
-        return {"request": None}
-    doc = col.find_one({"username": username})
-    if not doc:
-        return {"request": None}
-    return {"request": _access_request_summary(doc)}
 
 
 @router.get("/suggestions")

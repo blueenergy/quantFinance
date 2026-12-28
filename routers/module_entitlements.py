@@ -230,6 +230,13 @@ def admin_decide_module_request(
             {"username": request["username"]},
             {"$addToSet": {"entitlements": request["module_key"]}, "$set": {"updated_at": _now()}},
         )
+        # The 问小悟 module owns a per-user DSH workspace with a disk/LLM
+        # budget keyed by service_level; free (100 req/week) cannot carry it.
+        if request["module_key"] == "assistant" and (user.get("service_level") or "free") == "free":
+            users_col.update_one(
+                {"username": request["username"]},
+                {"$set": {"service_level": "basic", "updated_at": _now()}},
+            )
 
     log_admin_action(
         admin_user,

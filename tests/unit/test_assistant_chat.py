@@ -79,6 +79,18 @@ def memory_store(monkeypatch):
     return conversations, messages, preferences
 
 
+@pytest.fixture(autouse=True)
+def _no_real_mongo(monkeypatch):
+    """Status now also reads the assistant module; never touch a real Mongo."""
+    users = MemoryCollection()
+    requests = MemoryCollection()
+    monkeypatch.setattr(
+        assistant_bff,
+        "_finance_collections",
+        lambda: {"users": users, "module_requests": requests},
+    )
+
+
 @pytest.fixture
 def app_and_client(monkeypatch):
     app = FastAPI()
@@ -398,7 +410,6 @@ def test_all_page_profiles_generate_context_and_suggestions():
 
 
 def test_dsh_status_reports_entitlement_state(monkeypatch, app_and_client):
-    _access_col(monkeypatch)
     _, client, _ = app_and_client
     monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "dsh")
 
@@ -425,11 +436,10 @@ def test_dsh_status_reports_entitlement_state(monkeypatch, app_and_client):
     assert body["supported"] is False
     assert body["available"] is False
     assert body["reason"] == "not_entitled"
-    assert "暂未开通「问小悟」" in body["message"]
+    assert "「问小悟」" in body["message"] and "尚未开通" in body["message"]
 
 
 def test_dsh_status_message_uses_reason_copy_not_upstream_wording(monkeypatch, app_and_client):
-    _access_col(monkeypatch)
     """Orchestrator still returns legacy DSH wording; the BFF must localize it."""
     _, client, _ = app_and_client
     monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "dsh")
@@ -448,7 +458,7 @@ def test_dsh_status_message_uses_reason_copy_not_upstream_wording(monkeypatch, a
 
     monkeypatch.setattr(assistant_bff, "_dsh_request_json", fake_request)
     body = client.get("/api/assistant/status").json()
-    assert body["message"] == "当前账号暂未开通「问小悟」使用权，请联系管理员。"
+    assert body["message"] == "「问小悟」尚未开通。"
     assert "DSH" not in body["message"]
 
 
@@ -604,7 +614,7 @@ def test_dsh_chat_maps_entitlement_error(monkeypatch, memory_store, app_and_clie
     events = _parse_events(resp.text)
     err = [e for e in events if isinstance(e, dict) and e.get("type") == "error"][0]
     assert err["code"] == "not_entitled"
-    assert "暂未开通「问小悟」" in err["message"]
+    assert "「问小悟」" in err["message"] and "尚未开通" in err["message"]
     stored = [d for d in messages.docs if d.get("role") == "assistant"]
     assert stored == []
 
@@ -869,7 +879,7 @@ def test_provision_maps_not_entitled_error(monkeypatch, app_and_client):
     body = client.post("/api/assistant/provision").json()
     assert body["ok"] is False
     assert body["error"] == "not_entitled"
-    assert "暂未开通「问小悟」" in body["message"]
+    assert "「问小悟」" in body["message"] and "尚未开通" in body["message"]
 
 
 def test_provision_skipped_on_hermes_backend(monkeypatch, app_and_client):
@@ -879,34 +889,21 @@ def test_provision_skipped_on_hermes_backend(monkeypatch, app_and_client):
     assert body == {"ok": True, "skipped": True, "reason": "hermes"}
 
 
-def _access_col(monkeypatch):
-    col = MemoryCollection()
+def _module_cols(monkeypatch, *, entitlements=None, pending=False):
+    users = MemoryCollection([{"username": "alice", "entitlements": entitlements or []}])
+    requests = MemoryCollection(
+        [{"username": "alice", "module_key": "assistant", "status": "pending"}] if pending else []
+    )
     monkeypatch.setattr(
         assistant_bff,
         "_finance_collections",
-        lambda: {"assistant_access_requests": col},
+        lambda: {"users": users, "module_requests": requests},
     )
-    return col
+    return users, requests
 
 
-def test_access_request_is_created_once(monkeypatch, app_and_client):
-    _, client, _ = app_and_client
-    col = _access_col(monkeypatch)
-    first = client.post("/api/assistant/access-request", json={"note": "想试试"}).json()
-    assert first["ok"] is True
-    assert first["already_pending"] is False
-    assert first["request"]["status"] == "pending"
-    assert len(col.docs) == 1
-
-    second = client.post("/api/assistant/access-request").json()
-    assert second["already_pending"] is True
-    assert len(col.docs) == 1
-
-
-def test_access_request_present_in_not_entitled_status(monkeypatch, app_and_client):
-    _, client, _ = app_and_client
+def _not_entitled_status(monkeypatch):
     monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "dsh")
-    col = _access_col(monkeypatch)
 
     async def fake_request(method, path, *, params=None, json_body=None):
         return 200, {"ok": True, "supported": False, "available": False,
@@ -914,16 +911,46 @@ def test_access_request_present_in_not_entitled_status(monkeypatch, app_and_clie
                      "reason": "not_entitled", "message": ""}
 
     monkeypatch.setattr(assistant_bff, "_dsh_request_json", fake_request)
-    body = client.get("/api/assistant/status").json()
-    assert body["access_request"] is None
-
-    client.post("/api/assistant/access-request")
-    body = client.get("/api/assistant/status").json()
-    assert body["access_request"]["status"] == "pending"
-    assert len(col.docs) == 1
 
 
-def test_get_my_access_request_returns_none_without_request(monkeypatch, app_and_client):
+def test_status_reports_assistant_module_can_request(monkeypatch, app_and_client):
     _, client, _ = app_and_client
-    _access_col(monkeypatch)
-    assert client.get("/api/assistant/access-request").json() == {"request": None}
+    _module_cols(monkeypatch)
+    _not_entitled_status(monkeypatch)
+    module = client.get("/api/assistant/status").json()["module"]
+    assert module["key"] == "assistant"
+    assert module["granted"] is False
+    assert module["can_request"] is True
+    assert module["pending_request"] is False
+
+
+def test_status_reports_pending_module_request(monkeypatch, app_and_client):
+    _, client, _ = app_and_client
+    _module_cols(monkeypatch, pending=True)
+    _not_entitled_status(monkeypatch)
+    module = client.get("/api/assistant/status").json()["module"]
+    assert module["pending_request"] is True
+    assert module["can_request"] is True
+
+
+def test_status_reports_granted_module(monkeypatch, app_and_client):
+    _, client, _ = app_and_client
+    _module_cols(monkeypatch, entitlements=["assistant"])
+    _not_entitled_status(monkeypatch)
+    module = client.get("/api/assistant/status").json()["module"]
+    assert module["granted"] is True
+    assert module["can_request"] is False
+
+
+def test_status_survives_module_lookup_failure(monkeypatch, app_and_client):
+    _, client, _ = app_and_client
+
+    def boom():
+        raise RuntimeError("mongo down")
+
+    monkeypatch.setattr(assistant_bff, "_finance_collections", lambda: boom())
+    _not_entitled_status(monkeypatch)
+    body = client.get("/api/assistant/status").json()
+    assert body["reason"] == "not_entitled"
+    assert body["module"]["granted"] is False
+    assert body["module"]["can_request"] is False
