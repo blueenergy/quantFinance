@@ -2013,6 +2013,7 @@ def test_publish_live_signals_dry_run_builds_contract(monkeypatch):
     valid_until = datetime.fromisoformat(signal["valid_until"])
     assert (valid_until - activate_after).total_seconds() == DEFAULT_SIGNAL_VALID_TTL_SECONDS
     assert signal["phase_barrier"] == {"type": "plan_sells_terminal", "plan_id": "plan-user-1"}
+    assert signal["take_profit_price"] is None
     sell_signal = response["data"]["signals"][1]
     assert sell_signal["execution_phase"] == "sell"
     assert sell_signal["execution_priority"] == -9998
@@ -2027,6 +2028,65 @@ def test_publish_live_signals_dry_run_builds_contract(monkeypatch):
     assert response["data"]["reprice_summary"]["plan_cash_source"] == "summary.baseline_cash"
     assert response["data"]["reprice_summary"]["capital_basis"] == "account_equity"
     assert len(response["data"]["reprice_summary"]["items"]) == 2
+
+
+def test_publish_live_signals_emits_take_profit_price_from_params_snapshot(monkeypatch):
+    collections = _collections()
+    plan = collections["portfolio_trade_plans"].docs[0]
+    plan.update(
+        {
+            "status": "approved",
+            "params_snapshot": {"take_profit_pct": 0.09},
+            "summary": {
+                "baseline_equity": 1_200_000,
+                "baseline_cash": 320_000,
+                "capital_basis": "account_equity",
+            },
+        }
+    )
+    collections["portfolio_trade_plan_items"].docs.extend(
+        [
+            {
+                "plan_id": "plan-user-1",
+                "user_id": "user-1",
+                "symbol": "000001",
+                "action": "buy",
+                "delta_shares": 100,
+                "target_shares": 100,
+                "estimated_price": 10.0,
+                "rank": 1,
+            },
+            {
+                "plan_id": "plan-user-1",
+                "user_id": "user-1",
+                "symbol": "600000",
+                "action": "sell",
+                "delta_shares": -200,
+                "current_shares": 200,
+                "target_shares": 0,
+                "estimated_price": 12.0,
+                "rank": 2,
+            },
+        ]
+    )
+    finance = _finance_collections()
+    monkeypatch.setattr(portfolio_plans, "get_trading_db_collections", lambda: collections)
+    monkeypatch.setattr(portfolio_plans, "get_db_collections", lambda: finance)
+    monkeypatch.setattr(portfolio_plans, "get_data_db", _data_collections)
+
+    response = asyncio.run(
+        portfolio_plans.publish_portfolio_plan_live_signals(
+            "plan-user-1",
+            portfolio_plans.PublishLiveSignalsRequest(securities_account_id="acct-1", dry_run=True),
+            current_user={"id": "user-1"},
+        )
+    )
+
+    signals = response["data"]["signals"]
+    buy = next(s for s in signals if s["execution_phase"] == "buy")
+    sell = next(s for s in signals if s["execution_phase"] == "sell")
+    assert buy["take_profit_price"] == round(buy["reference_price"] * 1.09, 2)
+    assert sell["take_profit_price"] is None
 
 
 def test_publish_live_signals_preserves_generated_delta_with_plan_equity(monkeypatch):
