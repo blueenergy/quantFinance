@@ -14,7 +14,7 @@ import logging
 import os
 import re
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import httpx
@@ -22,7 +22,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from auth import get_current_active_user
+from auth import create_access_token, get_current_active_user
 from services import assistant_chat as chat_store
 from services import assistant_page_summaries
 from services.analysis_history import build_user_analysis_history_payload
@@ -60,28 +60,28 @@ _DSH_STREAM_TIMEOUT = _read_float_env("DSH_ASSISTANT_STREAM_TIMEOUT_SECONDS", 90
 _DSH_ERROR_MESSAGES: Dict[str, str] = {
     "assistant_not_configured": "服务端尚未配置「问小悟」内部接入密钥，请联系管理员。",
     "unauthorized": "「问小悟」内部鉴权失败，请联系管理员。",
-    "not_entitled": "当前账号暂未开通 DSH 使用权，暂不支持「问小悟」。",
-    "unknown_principal": "请先打开 DSH 并完成工作区初始化后再使用「问小悟」。",
-    "workspace_not_initialized": "请先打开 DSH 并完成工作区初始化后再使用「问小悟」。",
-    "workspace_pack_outdated": "你的 DSH 工作区需要升级，请打开 DSH 完成升级后重试。",
-    "workspace_over_quota": "DSH 工作区磁盘额度已超限，请清理后再试。",
-    "workspace_container_missing": "DSH 工作区容器不存在，请联系管理员重建工作区。",
-    "workspace_not_running": "DSH 工作区当前未运行，请先打开 DSH 或发送消息启动工作区。",
-    "workspace_not_found": "未找到当前用户的 DSH 工作区，请联系管理员。",
-    "assistant_plugin_unavailable": "当前 DSH 工作区镜像尚未包含「问小悟」组件，请先在 DSH 页面完成升级后重试。",
-    "dsh_unreachable": "无法连接 DSH 服务，请稍后重试。",
-    "quota_exceeded": "DSH 额度已用尽，请等待额度恢复后再试。",
-    "session/agent-busy": "DSH 当前正在处理上一条消息，请稍候再试。",
-    "session/conflict": "DSH 会话状态冲突，请稍后重试。",
+    "not_entitled": "当前账号暂未开通「问小悟」使用权，请联系管理员。",
+    "unknown_principal": "正在为你准备「问小悟」，请稍候…",
+    "workspace_not_initialized": "正在为你准备「问小悟」，请稍候…",
+    "workspace_pack_outdated": "「问小悟」正在升级，请稍后重试。",
+    "workspace_over_quota": "你的「问小悟」存储空间已用尽，请清理后重试。",
+    "workspace_container_missing": "「问小悟」服务暂时不可用，请联系管理员。",
+    "workspace_not_running": "正在为你启动「问小悟」，请稍候…",
+    "workspace_not_found": "暂时无法找到你的「问小悟」空间，请联系管理员。",
+    "assistant_plugin_unavailable": "「问小悟」组件正在更新，请稍后重试。",
+    "dsh_unreachable": "暂时无法连接「问小悟」服务，请稍后重试。",
+    "quota_exceeded": "「问小悟」额度已用尽，请等待额度恢复后再试。",
+    "session/agent-busy": "「问小悟」正在处理上一条消息，请稍候再试。",
+    "session/conflict": "会话状态冲突，请稍后重试。",
     "session/not-found": "会话不存在或已被删除。",
     "session/writer-held": "会话正在被其他操作占用，请稍后重试。",
     "gateway/cancelled": "请求已取消。",
-    "dsh_turn_blocked": "请求被 DSH 阻止。",
+    "dsh_turn_blocked": "请求被阻止。",
     "dsh_turn_aborted": "生成已中止。",
     "dsh_turn_interrupted": "生成被中断，请重试。",
-    "dsh_turn_failed": "DSH 处理请求失败，请稍后重试。",
-    "dsh_stream_ended": "DSH 会话流已结束，但没有收到回复。",
-    "dsh_chat_failed": "DSH 处理请求失败，请稍后重试。",
+    "dsh_turn_failed": "处理请求失败，请稍后重试。",
+    "dsh_stream_ended": "会话已结束，但没有收到回复。",
+    "dsh_chat_failed": "处理请求失败，请稍后重试。",
 }
 
 
@@ -1024,6 +1024,50 @@ async def get_assistant_status(
             "message": "",
         }
     return await _dsh_status_payload(_current_username(current_user))
+
+
+_MCP_ACCESS_TOKEN_EXPIRE_MINUTES = int(
+    os.getenv("MCP_ACCESS_TOKEN_EXPIRE_MINUTES", "43200")
+)
+
+
+@router.post("/provision")
+async def provision_assistant_workspace(
+    current_user: dict = Depends(get_current_active_user),
+):
+    """Create the caller's quant DSH workspace without exposing DSH to the user.
+
+    Signs a long-lived quant MCP user token with quant-api's own key and asks
+    orchestrator to provision/recreate the workspace with it. Idempotent: a
+    healthy, running workspace is returned as-is.
+    """
+    if not _use_dsh_backend():
+        return {"ok": True, "skipped": True, "reason": "hermes"}
+
+    username = _current_username(current_user)
+    if not username:
+        return {"ok": False, "error": "invalid_username"}
+
+    token = create_access_token(
+        data={"sub": username},
+        expires_delta=timedelta(minutes=_MCP_ACCESS_TOKEN_EXPIRE_MINUTES),
+    )
+    status_code, data = await _dsh_request_json(
+        "POST",
+        "/internal/assistant/provision",
+        json_body={"username": username, "userToken": token},
+    )
+    if status_code == 200 and data.get("ok"):
+        return {
+            "ok": True,
+            "status": data.get("status") or await _dsh_status_payload(username),
+        }
+    code = str(data.get("error") or f"dsh_http_{status_code}")
+    return {
+        "ok": False,
+        "error": code,
+        "message": _dsh_error_message(code, data.get("message")),
+    }
 
 
 @router.get("/suggestions")

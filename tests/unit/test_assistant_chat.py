@@ -413,7 +413,7 @@ def test_dsh_status_reports_entitlement_state(monkeypatch, app_and_client):
             "initialized": False,
             "running": False,
             "reason": "not_entitled",
-            "message": "当前账号暂未开通 DSH 使用权，暂不支持「问小悟」。",
+            "message": "当前账号暂未开通「问小悟」使用权，请联系管理员。",
         }
 
     monkeypatch.setattr(assistant_bff, "_dsh_request_json", fake_request)
@@ -424,7 +424,7 @@ def test_dsh_status_reports_entitlement_state(monkeypatch, app_and_client):
     assert body["supported"] is False
     assert body["available"] is False
     assert body["reason"] == "not_entitled"
-    assert "暂未开通 DSH" in body["message"]
+    assert "暂未开通「问小悟」" in body["message"]
 
 
 def test_dsh_status_unreachable_is_reported(monkeypatch, app_and_client):
@@ -440,7 +440,7 @@ def test_dsh_status_unreachable_is_reported(monkeypatch, app_and_client):
     assert body["supported"] is False
     assert body["available"] is False
     assert body["reason"] == "dsh_unreachable"
-    assert "无法连接 DSH" in body["message"]
+    assert "无法连接「问小悟」" in body["message"]
 
 
 def test_dsh_chat_binds_session_and_streams_done_answer(
@@ -579,7 +579,7 @@ def test_dsh_chat_maps_entitlement_error(monkeypatch, memory_store, app_and_clie
     events = _parse_events(resp.text)
     err = [e for e in events if isinstance(e, dict) and e.get("type") == "error"][0]
     assert err["code"] == "not_entitled"
-    assert "暂未开通 DSH" in err["message"]
+    assert "暂未开通「问小悟」" in err["message"]
     stored = [d for d in messages.docs if d.get("role") == "assistant"]
     assert stored == []
 
@@ -802,3 +802,53 @@ def test_active_dsh_native_checks_authoritative_list_when_available(
     assert client.put(
         "/api/assistant/active-conversation", json={"conversation_id": "dsh:"}
     ).status_code == 400
+
+
+def test_provision_signs_user_token_and_posts_to_orchestrator(monkeypatch, app_and_client):
+    _, client, _ = app_and_client
+    monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "dsh")
+    captured = {}
+
+    async def fake_request(method, path, *, params=None, json_body=None):
+        captured["method"] = method
+        captured["path"] = path
+        captured["body"] = json_body
+        return 200, {"ok": True, "status": {"available": True, "reason": None}}
+
+    monkeypatch.setattr(assistant_bff, "_dsh_request_json", fake_request)
+    monkeypatch.setattr(
+        assistant_bff,
+        "create_access_token",
+        lambda data, expires_delta=None: f"token:{data['sub']}",
+    )
+    resp = client.post("/api/assistant/provision")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["status"]["available"] is True
+    assert captured["method"] == "POST"
+    assert captured["path"] == "/internal/assistant/provision"
+    assert captured["body"]["username"] == "alice"
+    assert captured["body"]["userToken"] == "token:alice"
+
+
+def test_provision_maps_not_entitled_error(monkeypatch, app_and_client):
+    _, client, _ = app_and_client
+    monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "dsh")
+
+    async def fake_request(method, path, *, params=None, json_body=None):
+        return 403, {"ok": False, "error": "not_entitled", "message": "not entitled"}
+
+    monkeypatch.setattr(assistant_bff, "_dsh_request_json", fake_request)
+    monkeypatch.setattr(assistant_bff, "create_access_token", lambda data, expires_delta=None: "t")
+    body = client.post("/api/assistant/provision").json()
+    assert body["ok"] is False
+    assert body["error"] == "not_entitled"
+    assert "暂未开通「问小悟」" in body["message"]
+
+
+def test_provision_skipped_on_hermes_backend(monkeypatch, app_and_client):
+    _, client, _ = app_and_client
+    monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "hermes")
+    body = client.post("/api/assistant/provision").json()
+    assert body == {"ok": True, "skipped": True, "reason": "hermes"}
