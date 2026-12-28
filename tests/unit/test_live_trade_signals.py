@@ -205,3 +205,79 @@ def test_stamp_t0_correlation_sets_remark_without_touching_order_id():
     assert signals[0]["order_id"] == "live-plan-1"
     assert signals[0]["t0_signal_id"] == "sig-99"
     assert signals[0]["order_remark"] == "t0:sig-99"
+
+
+def test_build_portfolio_plan_live_signal_sets_take_profit_price_for_buy_with_pct():
+    now = datetime(2026, 6, 19, 3, 0, tzinfo=timezone.utc)
+    signal = build_portfolio_plan_live_signal(
+        plan={
+            "plan_id": "plan-1",
+            "user_id": "user-1",
+            "strategy_template_id": "st-1",
+            "params_hash": "hash-1",
+            "params_snapshot": {"take_profit_pct": 0.09},
+        },
+        item={
+            "symbol": "600519.SH",
+            "delta_shares": 100,
+            "target_shares": 100,
+            "estimated_price": 10.0,
+            "rank": 1,
+        },
+        account={"_id": "acct-1", "account_id": "a1", "broker": "miniQMT"},
+        now=now,
+    )
+
+    assert signal is not None
+    assert signal.take_profit_price == 10.9
+    assert signal.to_mongo()["take_profit_price"] == 10.9
+
+
+def test_build_portfolio_plan_live_signal_omits_take_profit_without_pct():
+    now = datetime(2026, 6, 19, 3, 0, tzinfo=timezone.utc)
+    signal = build_portfolio_plan_live_signal(
+        plan={
+            "plan_id": "plan-1",
+            "user_id": "user-1",
+            "strategy_template_id": "st-1",
+            "params_hash": "hash-1",
+        },
+        item={
+            "symbol": "600519.SH",
+            "delta_shares": 100,
+            "target_shares": 100,
+            "estimated_price": 10.0,
+            "rank": 1,
+        },
+        account={"_id": "acct-1", "account_id": "a1", "broker": "miniQMT"},
+        now=now,
+    )
+
+    assert signal is not None
+    assert signal.take_profit_price is None
+
+
+def test_build_portfolio_plan_live_signal_no_take_profit_for_sell():
+    now = datetime(2026, 6, 19, 3, 0, tzinfo=timezone.utc)
+    signal = build_portfolio_plan_live_signal(
+        plan={
+            "plan_id": "plan-1",
+            "user_id": "user-1",
+            "strategy_template_id": "st-1",
+            "params_hash": "hash-1",
+            "params_snapshot": {"take_profit_pct": 0.09},
+        },
+        item={
+            "symbol": "600519.SH",
+            "delta_shares": -100,
+            "target_shares": 0,
+            "estimated_price": 10.0,
+            "rank": 1,
+        },
+        account={"_id": "acct-1", "account_id": "a1", "broker": "miniQMT"},
+        now=now,
+    )
+
+    assert signal is not None
+    assert signal.action == "sell"
+    assert signal.take_profit_price is None

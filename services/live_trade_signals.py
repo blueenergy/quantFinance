@@ -150,6 +150,11 @@ class LiveTradeSignal(BaseModel):
     activate_after: Optional[datetime] = None
     valid_until: Optional[datetime] = None
     phase_barrier: Optional[Dict[str, Any]] = None
+    # Optional intraday take-profit trigger price (absolute).  Set by the
+    # publisher for BUY signals when the plan's params_snapshot carries a
+    # positive take_profit_pct; the trader arms a conditional sell at this
+    # price once the buy fills (see quantTrader execution_tracker).
+    take_profit_price: Optional[float] = None
     status: str = Field(default="pending")
     created_at: datetime
 
@@ -356,6 +361,17 @@ def build_portfolio_plan_live_signal(
         target_shares=int(item.get("target_shares", 0) or 0),
         delta_shares=delta,
     )
+    # Intraday take-profit trigger for BUY signals: absolute price derived
+    # from the plan's params_snapshot.take_profit_pct and the reference price.
+    # Absent (None) when the plan has no positive take_profit_pct.
+    take_profit_price: Optional[float] = None
+    if action == "buy" and reference_price is not None:
+        try:
+            tp_pct = float((plan.get("params_snapshot") or {}).get("take_profit_pct") or 0.0)
+        except (TypeError, ValueError):
+            tp_pct = 0.0
+        if tp_pct > 0:
+            take_profit_price = round(reference_price * (1.0 + tp_pct), 2)
     return LiveTradeSignal(
         order_id=order_id,
         user_id=str(plan["user_id"]),
@@ -385,6 +401,7 @@ def build_portfolio_plan_live_signal(
         activate_after=activate_after,
         valid_until=default_valid_until(now, activate_after),
         phase_barrier=phase_barrier,
+        take_profit_price=take_profit_price,
         created_at=now,
     )
 
