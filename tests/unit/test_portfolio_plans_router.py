@@ -8764,6 +8764,49 @@ def test_update_trailing_stop_setting(monkeypatch):
     assert control["trailing_stop_pct"] is None
 
 
+def test_update_take_profit_setting(monkeypatch):
+    cols = _collections()
+    cols["portfolio_trade_plans"].docs.append(
+        {
+            "plan_id": "plan-tp",
+            "strategy_template_id": "s1",
+            "params_hash": "hash-tp",
+            "user_id": "user-1",
+            "base_date": "20250102",
+            "status": "executed_paper",
+            "params_snapshot": {"take_profit_pct": 0.09},
+        }
+    )
+    monkeypatch.setattr(portfolio_plans, "get_trading_db_collections", lambda: cols)
+
+    resp = asyncio.run(
+        portfolio_plans.update_portfolio_plan_take_profit(
+            "plan-tp",
+            request=portfolio_plans.TakeProfitSettingRequest(take_profit_pct=0.12),
+            current_user={"id": "user-1"},
+        )
+    )
+    assert resp["data"]["take_profit_setting"]["enabled"] is True
+    assert resp["data"]["take_profit_setting"]["take_profit_pct"] == 0.12
+    control = cols["portfolio_lineage_controls"].find_one(
+        {"strategy_template_id": "s1", "params_hash": "hash-tp", "user_id": "user-1"}
+    )
+    assert control["take_profit_pct"] == 0.12
+
+    disable_resp = asyncio.run(
+        portfolio_plans.update_portfolio_plan_take_profit(
+            "plan-tp",
+            request=portfolio_plans.TakeProfitSettingRequest(take_profit_pct=None),
+            current_user={"id": "user-1"},
+        )
+    )
+    assert disable_resp["data"]["take_profit_setting"]["enabled"] is False
+    control = cols["portfolio_lineage_controls"].find_one(
+        {"strategy_template_id": "s1", "params_hash": "hash-tp", "user_id": "user-1"}
+    )
+    assert control["take_profit_pct"] is None
+
+
 def test_update_live_execution_mode_setting(monkeypatch):
     cols = _collections()
     cols["portfolio_trade_plans"].docs.append(

@@ -504,6 +504,39 @@ def update_portfolio_plan_trailing_stop(
     }
 
 
+@router.put("/plans/{plan_id}/take-profit")
+@_offload
+def update_portfolio_plan_take_profit(
+    plan_id: str,
+    request: _pp.TakeProfitSettingRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    trading_collections = _pp.get_trading_db_collections()
+    user_id = _pp._current_user_id(current_user)
+    plan = _pp._require_plan(trading_collections, plan_id, current_user)
+    control = _pp._set_lineage_take_profit_native(
+        trading_collections,
+        str(plan.get("strategy_template_id") or ""),
+        str(plan.get("params_hash") or ""),
+        user_id,
+        request.take_profit_pct,
+        updated_by=user_id,
+    )
+    setting = _pp._take_profit_setting_payload(trading_collections, plan, user_id)
+    return {
+        "success": True,
+        "data": _jsonable(
+            {
+                "plan_id": plan_id,
+                "strategy_template_id": plan.get("strategy_template_id"),
+                "params_hash": plan.get("params_hash"),
+                "take_profit_setting": setting,
+                "lineage_control": control,
+            }
+        ),
+    }
+
+
 @router.put("/plans/{plan_id}/live-execution-mode")
 @_offload
 def update_portfolio_plan_live_execution_mode(

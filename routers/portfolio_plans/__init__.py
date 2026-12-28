@@ -191,6 +191,10 @@ GROWTH_CYCLE_PARAMETER_SCHEMA = {
     # produce executable trades; the portfolio rebalances strictly every
     # rebalance_days. Set true to allow intra-cycle drift trading.
     "monitor_can_trade": {"type": "boolean"},
+    # Intraday take-profit: BUY signals carry take_profit_price =
+    # reference_price * (1 + pct); the trader arms a QMT conditional sell.
+    # Operational toggle, excluded from PLAN_PARAM_KEYS (never forks lineage).
+    "take_profit_pct": {"type": "number", "min": 0, "max": 1, "nullable": True},
     # Capital baseline for rebalance sizing. Defaults auto-derive (live -> rolling
     # real account equity, paper -> paper snapshot). Not part of params_hash.
     "capital_basis": {"type": "enum", "options": ["account_equity", "rolling_paper", "fixed_notional"], "nullable": True},
@@ -216,6 +220,7 @@ PLAN_PARAM_KEYS = {
 # participates in params_hash.
 PLAN_SNAPSHOT_PARAM_KEYS = PLAN_PARAM_KEYS | {
     "trailing_stop_pct",
+    "take_profit_pct",
     "lot_size",
     "transaction_cost",
     "buy_commission_rate",
@@ -397,6 +402,12 @@ class TrailingStopSettingRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     trailing_stop_pct: Optional[float] = Field(default=None, ge=0, le=1)
+
+
+class TakeProfitSettingRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    take_profit_pct: Optional[float] = Field(default=None, ge=0, le=1)
 
 
 class LiveExecutionModeRequest(BaseModel):
@@ -1175,6 +1186,13 @@ def _validate_params_override(params: Dict[str, Any]) -> None:
             raise HTTPException(status_code=400, detail="initial_capital must be a number")
         if initial_capital <= 0:
             raise HTTPException(status_code=400, detail="initial_capital must be greater than 0")
+    if params.get("take_profit_pct") is not None:
+        try:
+            take_profit_pct = float(params["take_profit_pct"])
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="take_profit_pct must be a number")
+        if take_profit_pct < 0 or take_profit_pct > 1:
+            raise HTTPException(status_code=400, detail="take_profit_pct must be between 0 and 1")
 
 
 def _append_plan_operation_log(
@@ -5066,6 +5084,83 @@ def _set_lineage_trailing_stop_native(
     return _get_lineage_control_doc(collections, strategy_template_id, params_hash, user_id or "")
 
 
+def _take_profit_enabled(raw: Any) -> bool:
+    if raw in (None, ""):
+        return False
+    try:
+        return float(raw) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _set_lineage_take_profit_native(
+    collections: Dict[str, Any],
+    strategy_template_id: str,
+    params_hash: str,
+    user_id: Optional[str],
+    take_profit_pct: Any,
+    *,
+    updated_by: Optional[str] = None,
+) -> Dict[str, Any]:
+    coll = collections.get("portfolio_lineage_controls")
+    key = _lineage_control_key(strategy_template_id, params_hash, user_id)
+    now = datetime.utcnow()
+    stored = None
+    if take_profit_pct not in (None, ""):
+        try:
+            stored = float(take_profit_pct)
+        except (TypeError, ValueError):
+            stored = None
+    update: Dict[str, Any] = {
+        **key,
+        "take_profit_pct": stored,
+        "take_profit_updated_at": now,
+        "updated_at": now,
+    }
+    if updated_by:
+        update["take_profit_updated_by"] = updated_by
+    if coll is not None:
+        coll.update_one(
+            key,
+            {"$set": update, "$setOnInsert": {"paused": False, "excluded_symbols": []}},
+            upsert=True,
+        )
+    return _get_lineage_control_doc(collections, strategy_template_id, params_hash, user_id or "")
+
+
+def _take_profit_setting_payload(
+    trading_collections: Dict[str, Any],
+    plan: Dict[str, Any],
+    user_id: str,
+) -> Dict[str, Any]:
+    strategy_template_id = str(plan.get("strategy_template_id") or "")
+    params_hash = str(plan.get("params_hash") or "")
+    control = _get_lineage_control_doc(trading_collections, strategy_template_id, params_hash, user_id)
+    if "take_profit_pct" in control:
+        raw = control.get("take_profit_pct")
+        return {
+            "take_profit_pct": raw,
+            "enabled": _take_profit_enabled(raw),
+            "source": "lineage_controls",
+            "updated_at": control.get("take_profit_updated_at"),
+        }
+    snapshot = plan.get("params_snapshot") or {}
+    if "take_profit_pct" in snapshot:
+        raw = snapshot.get("take_profit_pct")
+        return {
+            "take_profit_pct": raw,
+            "enabled": _take_profit_enabled(raw),
+            "source": "preset_fallback",
+            "updated_at": None,
+        }
+    return {
+        "take_profit_pct": None,
+        "enabled": False,
+        "source": "unset",
+        "updated_at": None,
+    }
+
+
 def _trailing_stop_setting_payload(
     trading_collections: Dict[str, Any],
     plan: Dict[str, Any],
@@ -6685,6 +6780,7 @@ get_portfolio_plan_lineage_timeline = _views.get_portfolio_plan_lineage_timeline
 list_lineage_trailing_stop_runs = _views.list_lineage_trailing_stop_runs
 get_trailing_stop_run = _views.get_trailing_stop_run
 update_portfolio_plan_trailing_stop = _views.update_portfolio_plan_trailing_stop
+update_portfolio_plan_take_profit = _views.update_portfolio_plan_take_profit
 update_portfolio_plan_live_execution_mode = _views.update_portfolio_plan_live_execution_mode
 get_lineage_live_executions = _views.get_lineage_live_executions
 get_lineage_live_positions = _views.get_lineage_live_positions
