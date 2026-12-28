@@ -607,9 +607,8 @@ async def _dsh_status_payload(username: str) -> Dict[str, Any]:
         "initialized": bool(data.get("initialized")),
         "running": bool(data.get("running")),
         "reason": reason,
-        "message": str(data.get("message") or "") or (
-            _dsh_error_message(reason) if reason else ""
-        ),
+        "message": (_dsh_error_message(reason) if reason else "")
+        or str(data.get("message") or ""),
     }
 
 

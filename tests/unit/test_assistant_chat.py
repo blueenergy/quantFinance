@@ -427,6 +427,29 @@ def test_dsh_status_reports_entitlement_state(monkeypatch, app_and_client):
     assert "暂未开通「问小悟」" in body["message"]
 
 
+def test_dsh_status_message_uses_reason_copy_not_upstream_wording(monkeypatch, app_and_client):
+    """Orchestrator still returns legacy DSH wording; the BFF must localize it."""
+    _, client, _ = app_and_client
+    monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "dsh")
+
+    async def fake_request(method, path, *, params=None, json_body=None):
+        return 200, {
+            "ok": True,
+            "supported": False,
+            "available": False,
+            "entitled": False,
+            "initialized": False,
+            "running": False,
+            "reason": "not_entitled",
+            "message": "当前账号暂未开通 DSH 使用权，暂不支持「问小悟」。",
+        }
+
+    monkeypatch.setattr(assistant_bff, "_dsh_request_json", fake_request)
+    body = client.get("/api/assistant/status").json()
+    assert body["message"] == "当前账号暂未开通「问小悟」使用权，请联系管理员。"
+    assert "DSH" not in body["message"]
+
+
 def test_dsh_status_unreachable_is_reported(monkeypatch, app_and_client):
     _, client, _ = app_and_client
     monkeypatch.setattr(assistant_bff, "_ASSISTANT_BACKEND", "dsh")
