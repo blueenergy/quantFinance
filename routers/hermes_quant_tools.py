@@ -5287,6 +5287,12 @@ DSH_LIMITS = {
     "vip": {"disk": 30 * 1024**3, "llm": 5000, "llm_tokens": 200_000_000, "period": "month"},
     "premium": {"disk": 50 * 1024**3, "llm": 10000, "llm_tokens": 500_000_000, "period": "month"},
 }
+
+# 模块自带的资源档：开通该模块就用这一档，与 service_level 无关（等级仍是
+# 用户自己买的那档，模块权限不再偷偷改等级）。period 按档取，和等级档一致。
+DSH_MODULE_TIERS = {
+    "assistant": {"disk": 10 * 1024**3, "llm": 1000, "llm_tokens": 50_000_000, "period": "week"},
+}
 DSH_LLM_FEATURE = "dsh_llm"
 # 单次 consume 最多计这么多 token，防呆：调用方 bug 写个天文数字也不至于一次打爆额度。
 DSH_MAX_TOKENS_PER_CALL = 5_000_000
@@ -5299,9 +5305,28 @@ def _dsh_level(user: dict) -> str:
     return level if level in DSH_LIMITS else "free"
 
 
-def _dsh_period(level: str) -> str:
+def _dsh_quota_tier(user: dict) -> tuple:
+    """返回 (tier, cfg)：开通了自带资源档的模块取模块档，否则取等级档。
+
+    模块权限与 service_level 解耦后，问小悟这类需要自己工作区的模块由模块档
+    供额度；用户等级保持原样（free 开通后仍是 free，只是额度按 assistant 档）。
+    """
+    from services.module_registry import can_access_module
+
+    for module_key, cfg in DSH_MODULE_TIERS.items():
+        try:
+            if can_access_module(user, module_key):
+                return f"module:{module_key}", cfg
+        except Exception:  # noqa: BLE001 - 目录读不到时退回等级档
+            continue
+    level = _dsh_level(user)
+    return level, DSH_LIMITS[level]
+
+
+def _dsh_period(tier: str) -> str:
     now = datetime.now()
-    if level in ("vip", "premium"):
+    if tier in ("vip", "premium") or DSH_MODULE_TIERS.get(
+            tier.split("module:", 1)[-1], {}).get("period") == "month":
         return now.strftime("%Y-%m")
     return now.strftime("%Y-W%W")
 
@@ -5337,8 +5362,8 @@ def _dsh_record_consume(username: str, tokens: int = 0, count: int = 0) -> bool:
     user = get_user(username)
     if not user:
         return False
-    level = _dsh_level(user)
-    period = _dsh_period(level)
+    tier, _ = _dsh_quota_tier(user)
+    period = _dsh_period(tier.split("module:", 1)[-1] if tier.startswith("module:") else tier)
     inc: Dict[str, int] = {}
     if count > 0:
         inc["count"] = int(count)
@@ -5365,20 +5390,22 @@ def _dsh_usage(username: str):
     user = get_user(username)
     if not user:
         return None
-    level = _dsh_level(user)
-    period = _dsh_period(level)
+    tier, cfg = _dsh_quota_tier(user)
+    period_name = tier.split("module:", 1)[-1] if tier.startswith("module:") else tier
+    period = _dsh_period(period_name)
     doc = db["quota_usage"].find_one(
         {"user_id": str(user["id"]), "period": period, "feature": DSH_LLM_FEATURE}
     )
     used = int(doc.get("count", 0)) if doc else 0  # 请求次数，仅供对账
     tokens_used = int((doc or {}).get("tokens", 0) or 0)
-    limit = DSH_LIMITS[level]["llm"]
-    tokens_limit = DSH_LIMITS[level]["llm_tokens"]
+    limit = cfg["llm"]
+    tokens_limit = cfg["llm_tokens"]
     return {
         "success": True,
         "username": username,
         "user_id": str(user["id"]),
-        "service_level": level,
+        "service_level": _dsh_level(user),
+        "quota_tier": tier,
         "period": period,
         # 旧字段：请求次数口径，保留给未升级的读者
         "limit": limit,
@@ -5402,12 +5429,12 @@ def dsh_limits(
     user = get_user(username)
     if not user:
         return {"success": False, "error": "user not found"}
-    level = _dsh_level(user)
-    cfg = DSH_LIMITS[level]
+    tier, cfg = _dsh_quota_tier(user)
     return {
         "success": True,
         "username": username,
-        "service_level": level,
+        "service_level": _dsh_level(user),
+        "quota_tier": tier,
         "disk_limit_bytes": cfg["disk"],
         "llm_limit": cfg["llm"],
         "llm_token_limit": cfg["llm_tokens"],

@@ -2036,3 +2036,54 @@ def test_dsh_consume_accepts_empty_body_no_422(monkeypatch):
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["tokens_used"] == 500
+
+
+# ---------------------------------------------------------------------------
+# dsh 配额与等级解耦：开通 assistant 模块 -> 模块档（不依赖 service_level）
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_dsh_quota_tier_uses_module_tier_for_assistant(monkeypatch):
+    from services import module_registry as mr
+
+    hq, _ = _install_dsh_stubs(monkeypatch)
+    monkeypatch.setattr(mr, "load_modules", lambda force=False: {
+        "assistant": {"key": "assistant", "state": "subscribable"},
+    })
+    # free 用户开通了 assistant：等级仍是 free，但额度按模块档
+    tier, cfg = hq._dsh_quota_tier({"username": "alice", "service_level": "free",
+                                     "entitlements": ["assistant"]})
+    assert tier == "module:assistant"
+    assert cfg is hq.DSH_MODULE_TIERS["assistant"]
+
+
+@pytest.mark.unit
+def test_dsh_quota_tier_falls_back_to_service_level(monkeypatch):
+    from services import module_registry as mr
+
+    hq, _ = _install_dsh_stubs(monkeypatch, service_level="vip")
+    monkeypatch.setattr(mr, "load_modules", lambda force=False: {
+        "assistant": {"key": "assistant", "state": "subscribable"},
+    })
+    tier, cfg = hq._dsh_quota_tier({"username": "bob", "service_level": "vip", "entitlements": []})
+    assert tier == "vip"
+    assert cfg is hq.DSH_LIMITS["vip"]
+
+
+@pytest.mark.unit
+def test_dsh_usage_reports_module_tier_without_changing_level(monkeypatch):
+    from services import module_registry as mr
+
+    hq, quota = _install_dsh_stubs(monkeypatch)
+    monkeypatch.setattr(mr, "load_modules", lambda force=False: {
+        "assistant": {"key": "assistant", "state": "subscribable"},
+    })
+    user = {"id": "user-1", "username": "alice", "service_level": "free",
+            "entitlements": ["assistant"]}
+    monkeypatch.setattr(hq, "get_user", lambda name: dict(user) if name == "alice" else None)
+
+    status = hq._dsh_usage("alice")
+    assert status["service_level"] == "free"          # 等级不被模块改写
+    assert status["quota_tier"] == "module:assistant"  # 额度走模块档
+    assert status["tokens_limit"] == hq.DSH_MODULE_TIERS["assistant"]["llm_tokens"]

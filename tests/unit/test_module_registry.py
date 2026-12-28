@@ -219,7 +219,7 @@ def test_non_admin_cannot_approve(monkeypatch):
     client.app.dependency_overrides.clear()
 
 
-def test_approving_assistant_module_raises_free_user_to_basic(monkeypatch):
+def test_approving_assistant_module_keeps_service_level(monkeypatch):
     from bson import ObjectId
     monkeypatch.setattr(module_router_module, "log_admin_action", lambda *a, **k: None)
 
@@ -235,7 +235,8 @@ def test_approving_assistant_module_raises_free_user_to_basic(monkeypatch):
     assert resp.status_code == 200
     user = users.find_one({"username": "u"})
     assert "assistant" in user["entitlements"]
-    assert user["service_level"] == "basic"
+    # 模块授权不再改等级；额度由模块档提供（见 hermes_quant_tools 的配额测试）。
+    assert user["service_level"] == "free"
     client.app.dependency_overrides.clear()
 
 
@@ -257,8 +258,8 @@ def test_approving_other_module_keeps_service_level(monkeypatch):
     client.app.dependency_overrides.clear()
 
 
-def test_manual_grant_of_assistant_also_raises_free_user_to_basic(monkeypatch):
-    """手工开通与审批走同一规则：有 assistant 的账号至少是 basic。"""
+def test_manual_grant_of_assistant_keeps_service_level(monkeypatch):
+    """手工开通同样只给模块，不改 service_level。"""
     monkeypatch.setattr(module_router_module, "log_admin_action", lambda *a, **k: None)
     modules, requests, users = FakeCol(), FakeCol(), FakeCol(
         [{"username": "u", "service_level": "free", "entitlements": []}])
@@ -271,7 +272,7 @@ def test_manual_grant_of_assistant_also_raises_free_user_to_basic(monkeypatch):
     assert resp.status_code == 200
     user = users.find_one({"username": "u"})
     assert "assistant" in user["entitlements"]
-    assert user["service_level"] == "basic"
+    assert user["service_level"] == "free"
     client.app.dependency_overrides.clear()
 
 
