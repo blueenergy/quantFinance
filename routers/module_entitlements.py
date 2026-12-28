@@ -33,6 +33,23 @@ def _now() -> datetime:
     return datetime.utcnow()
 
 
+# 问小悟开通即成为 basic 的模块：它自带 per-user DSH workspace（磁盘 + LLM
+# token 额度都按 service_level 给），free 档撑不起。审批申请和手工开通两条路
+# 必须走同一规则，否则会留下「有 assistant 但仍是 free」的账号。
+ASSISTANT_MODULE = "assistant"
+ASSISTANT_MIN_SERVICE_LEVEL = "basic"
+
+
+def _assistant_floor_update(module_key: str, user: dict) -> Optional[dict]:
+    """开通 ``module_key`` 时顺带要写的 service_level（无需升级返回 None）。"""
+    if module_key != ASSISTANT_MODULE:
+        return None
+    level = str((user or {}).get("service_level") or "free").strip().lower()
+    if level == "free":
+        return {"service_level": ASSISTANT_MIN_SERVICE_LEVEL}
+    return None
+
+
 def _collections_required():
     collections = get_db_collections()
     modules_col = collections.get("modules")
@@ -226,17 +243,14 @@ def admin_decide_module_request(
         user = users_col.find_one({"username": request["username"]})
         if not user:
             raise HTTPException(status_code=404, detail=f"User {request['username']} not found")
+        set_fields = {"updated_at": _now()}
+        floor = _assistant_floor_update(request["module_key"], user)
+        if floor:
+            set_fields.update(floor)
         users_col.update_one(
             {"username": request["username"]},
-            {"$addToSet": {"entitlements": request["module_key"]}, "$set": {"updated_at": _now()}},
+            {"$addToSet": {"entitlements": request["module_key"]}, "$set": set_fields},
         )
-        # The 问小悟 module owns a per-user DSH workspace with a disk/LLM
-        # budget keyed by service_level; free (100 req/week) cannot carry it.
-        if request["module_key"] == "assistant" and (user.get("service_level") or "free") == "free":
-            users_col.update_one(
-                {"username": request["username"]},
-                {"$set": {"service_level": "basic", "updated_at": _now()}},
-            )
 
     log_admin_action(
         admin_user,
@@ -269,9 +283,13 @@ def admin_set_user_entitlement(
         raise HTTPException(status_code=404, detail=f"User {username} not found")
 
     if granted:
+        set_fields = {"updated_at": _now()}
+        floor = _assistant_floor_update(module_key, user)
+        if floor:
+            set_fields.update(floor)
         users_col.update_one({"username": username}, {
             "$addToSet": {"entitlements": module_key},
-            "$set": {"updated_at": _now()},
+            "$set": set_fields,
         })
     else:
         users_col.update_one({"username": username}, {

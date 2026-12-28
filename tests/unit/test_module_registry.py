@@ -255,3 +255,51 @@ def test_approving_other_module_keeps_service_level(monkeypatch):
     assert resp.status_code == 200
     assert users.find_one({"username": "u"})["service_level"] == "free"
     client.app.dependency_overrides.clear()
+
+
+def test_manual_grant_of_assistant_also_raises_free_user_to_basic(monkeypatch):
+    """手工开通与审批走同一规则：有 assistant 的账号至少是 basic。"""
+    monkeypatch.setattr(module_router_module, "log_admin_action", lambda *a, **k: None)
+    modules, requests, users = FakeCol(), FakeCol(), FakeCol(
+        [{"username": "u", "service_level": "free", "entitlements": []}])
+    monkeypatch.setattr(module_router_module, "get_db_collections", lambda: {
+        "modules": modules, "module_requests": requests, "users": users,
+    })
+    client = _client({"id": "admin1", "username": "admin", "is_admin": True})
+    resp = client.put("/api/admin/entitlements/user/u",
+                      json={"module_key": "assistant", "granted": True})
+    assert resp.status_code == 200
+    user = users.find_one({"username": "u"})
+    assert "assistant" in user["entitlements"]
+    assert user["service_level"] == "basic"
+    client.app.dependency_overrides.clear()
+
+
+def test_manual_grant_keeps_higher_tier(monkeypatch):
+    monkeypatch.setattr(module_router_module, "log_admin_action", lambda *a, **k: None)
+    modules, requests, users = FakeCol(), FakeCol(), FakeCol(
+        [{"username": "v", "service_level": "vip", "entitlements": []}])
+    monkeypatch.setattr(module_router_module, "get_db_collections", lambda: {
+        "modules": modules, "module_requests": requests, "users": users,
+    })
+    client = _client({"id": "admin1", "username": "admin", "is_admin": True})
+    resp = client.put("/api/admin/entitlements/user/v",
+                      json={"module_key": "assistant", "granted": True})
+    assert resp.status_code == 200
+    assert users.find_one({"username": "v"})["service_level"] == "vip"
+    client.app.dependency_overrides.clear()
+
+
+def test_manual_grant_of_other_module_keeps_service_level(monkeypatch):
+    monkeypatch.setattr(module_router_module, "log_admin_action", lambda *a, **k: None)
+    modules, requests, users = FakeCol(), FakeCol(), FakeCol(
+        [{"username": "u", "service_level": "free", "entitlements": []}])
+    monkeypatch.setattr(module_router_module, "get_db_collections", lambda: {
+        "modules": modules, "module_requests": requests, "users": users,
+    })
+    client = _client({"id": "admin1", "username": "admin", "is_admin": True})
+    resp = client.put("/api/admin/entitlements/user/u",
+                      json={"module_key": "national-team", "granted": True})
+    assert resp.status_code == 200
+    assert users.find_one({"username": "u"})["service_level"] == "free"
+    client.app.dependency_overrides.clear()
