@@ -187,6 +187,11 @@ GROWTH_CYCLE_PARAMETER_SCHEMA = {
     "candidate_pool_enabled": {"type": "boolean"},
     "candidate_pool_multiplier": {"type": "integer", "min": 1},
     "min_buy_lots": {"type": "integer", "min": 1},
+    # Rebalance no-trade band: skip weight-drift trades on existing holdings
+    # when the deviation from target notional is below band_pct or the trade
+    # value is below min_trade_amount. New names/exits are never suppressed.
+    "rebalance_band_pct": {"type": "number", "min": 0, "max": 1, "nullable": True},
+    "min_trade_amount": {"type": "number", "min": 0, "nullable": True},
     # When false (default) non-rebalance days only show portfolio drift and never
     # produce executable trades; the portfolio rebalances strictly every
     # rebalance_days. Set true to allow intra-cycle drift trading.
@@ -236,6 +241,8 @@ PLAN_SNAPSHOT_PARAM_KEYS = PLAN_PARAM_KEYS | {
     "min_buy_lots",
     "regime_cash",
     "regime_rule",
+    "rebalance_band_pct",
+    "min_trade_amount",
 }
 DEFAULT_STRATEGY_TEMPLATES = (
     {
@@ -1193,6 +1200,20 @@ def _validate_params_override(params: Dict[str, Any]) -> None:
             raise HTTPException(status_code=400, detail="take_profit_pct must be a number")
         if take_profit_pct < 0 or take_profit_pct > 1:
             raise HTTPException(status_code=400, detail="take_profit_pct must be between 0 and 1")
+    if params.get("rebalance_band_pct") is not None:
+        try:
+            band_pct = float(params["rebalance_band_pct"])
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="rebalance_band_pct must be a number")
+        if band_pct < 0 or band_pct > 1:
+            raise HTTPException(status_code=400, detail="rebalance_band_pct must be between 0 and 1")
+    if params.get("min_trade_amount") is not None:
+        try:
+            min_trade_amount = float(params["min_trade_amount"])
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="min_trade_amount must be a number")
+        if min_trade_amount < 0:
+            raise HTTPException(status_code=400, detail="min_trade_amount must be non-negative")
 
 
 def _append_plan_operation_log(
