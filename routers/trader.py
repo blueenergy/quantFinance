@@ -1234,6 +1234,17 @@ def get_account(
             )
         else:
             snapshot_is_stale = False
+
+        # Flag broker-side mock accounts (e.g. 国金 QMT 模拟端) so the UI /
+        # agents can tell paper money apart from real money.  Reference only:
+        # it never changes whether the account can trade.
+        sec_coll = collections.get("securities_accounts")
+        if sec_coll is not None:
+            sec_query = {"user_id": user_id}
+            if sec_id:
+                sec_query["securities_account_id"] = str(sec_id)
+            sec_doc = sec_coll.find_one(sec_query) or {}
+            transformed_account["is_mock"] = bool(sec_doc.get("is_mock", False))
         if sec_id and snapshot_is_stale:
             data_collections = get_data_db()
             positions = list(

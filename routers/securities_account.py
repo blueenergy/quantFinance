@@ -26,6 +26,7 @@ def _account_response(d: dict) -> SecuritiesAccountResponse:
         broker=d["broker"],
         account_id=d["account_id"],
         account_type=d.get("account_type", "real"),
+        is_mock=bool(d.get("is_mock", False)),
         created_at=d.get("created_at", datetime.utcnow()),
         updated_at=d.get("updated_at"),
         initial_cash=d.get("initial_cash"),
@@ -202,6 +203,7 @@ def create_account(payload: SecuritiesAccountCreate, current_user: dict = Depend
         "broker": broker,
         "account_id": account_id,
         "account_type": account_type,
+        "is_mock": bool(payload.is_mock),
         "live_trading_enabled": live_enabled,
         "risk_limits": _normalize_risk_limits(payload.risk_limits),
         "fee_model": _normalize_fee_model(payload.fee_model),
@@ -298,6 +300,8 @@ def update_account(id: str, payload: SecuritiesAccountUpdate, current_user: dict
         update["account_id"] = payload.account_id
     if payload.account_type is not None:
         update["account_type"] = payload.account_type
+    if payload.is_mock is not None:
+        update["is_mock"] = bool(payload.is_mock)
     effective_account_type = payload.account_type or account.get("account_type", "real")
     if payload.live_trading_enabled is not None:
         update["live_trading_enabled"] = bool(payload.live_trading_enabled) if effective_account_type == "real" else False

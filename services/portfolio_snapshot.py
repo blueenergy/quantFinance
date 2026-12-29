@@ -364,6 +364,7 @@ def build_portfolio_snapshot(
             "securities_account_id": account.get("securities_account_id"),
             "broker": account.get("broker") or sec_account.get("broker"),
             "account_type": account.get("account_type") or sec_account.get("account_type"),
+            "is_mock": bool(sec_account.get("is_mock", False)),
             "live_trading_enabled": sec_account.get("live_trading_enabled"),
             "risk_limits": sec_account.get("risk_limits"),
             "total_asset": round(total_asset, 2),

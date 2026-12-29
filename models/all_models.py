@@ -134,12 +134,16 @@ class SecuritiesAccountBase(BaseModel):
     broker: str
     account_id: str
     account_type: str = "real"  # real(真实账户) / simulated(模拟账户)
+    # 券商侧模拟账户（如国金 QMT 模拟端）：仍是真实券商账户，走真实 QMT 执行，
+    # 只是资金是券商给的模拟盘，业务层需要能把它和真金白银的实盘区分开。
+    is_mock: bool = False
 
 class SecuritiesAccountCreate(BaseModel):
     # 模拟账户的 broker 和 account_id 在后端自动生成，真实账户必须提供
     broker: Optional[str] = None
     account_id: Optional[str] = None
     account_type: str = "real"
+    is_mock: Optional[bool] = False
     password: Optional[str] = None  # 模拟账户不需要密码
     initial_cash: Optional[float] = None  # 模拟账户初始资金，默认100万
     live_trading_enabled: bool = False
@@ -214,6 +218,7 @@ class SecuritiesAccountUpdate(BaseModel):
     account_id: Optional[str] = None
     password: Optional[str] = None
     account_type: Optional[str] = None
+    is_mock: Optional[bool] = None
     live_trading_enabled: Optional[bool] = None
     risk_limits: Optional[Dict[str, Any]] = None
     fee_model: Optional[Dict[str, Any]] = None

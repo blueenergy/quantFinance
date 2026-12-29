@@ -192,3 +192,90 @@ def test_update_rejects_enabling_live_for_non_qmt_broker(monkeypatch):
 
     assert exc.value.status_code == 400
     assert "未接入 QMT" in exc.value.detail
+
+
+@pytest.mark.unit
+def test_broker_mock_account_keeps_live_enabled_and_flags_is_mock(monkeypatch):
+    """券商模拟账户（如国金 QMT 模拟端 62129066）：account_type=real，
+    is_mock=true 只是业务标识，绝不能像系统 simulated 那样把实盘信号关掉。"""
+    collections = _collections(
+        [{"name": "国金证券", "enabled": True, "qmt_supported": True}]
+    )
+    monkeypatch.setattr(sa, "get_db_collections", lambda: collections)
+
+    result = sa.create_account(
+        SecuritiesAccountCreate(
+            broker="国金证券",
+            account_id="62129066",
+            account_type="real",
+            is_mock=True,
+            live_trading_enabled=True,
+        ),
+        _user(),
+    )
+
+    saved = collections["securities_accounts"].rows[0]
+    assert saved["account_type"] == "real"
+    assert saved["is_mock"] is True
+    assert saved["live_trading_enabled"] is True
+    assert result.is_mock is True
+
+
+@pytest.mark.unit
+def test_update_toggles_is_mock_without_touching_live_flag(monkeypatch):
+    account_id = ObjectId()
+    collections = {
+        "brokers": FakeCollection(
+            [{"name": "国金证券", "enabled": True, "qmt_supported": True}]
+        ),
+        "securities_accounts": FakeCollection(
+            [
+                {
+                    "_id": account_id,
+                    "user_id": "u1",
+                    "broker": "国金证券",
+                    "account_id": "62129066",
+                    "account_type": "real",
+                    "live_trading_enabled": True,
+                }
+            ]
+        ),
+    }
+    monkeypatch.setattr(sa, "get_db_collections", lambda: collections)
+
+    class _UpdateCollection(FakeCollection):
+        def update_one(self, query, update, upsert=False):
+            for row in self.rows:
+                if self._match(row, query):
+                    row.update(update.get("$set", {}))
+                    break
+
+            class _Result:
+                matched_count = 1
+
+            return _Result()
+
+    accounts = _UpdateCollection(
+        [
+            {
+                "_id": account_id,
+                "user_id": "u1",
+                "broker": "国金证券",
+                "account_id": "62129066",
+                "account_type": "real",
+                "live_trading_enabled": True,
+            }
+        ]
+    )
+    collections["securities_accounts"] = accounts
+    monkeypatch.setattr(sa, "get_db_collections", lambda: collections)
+
+    sa.update_account(
+        str(account_id),
+        SecuritiesAccountUpdate(is_mock=True),
+        _user(),
+    )
+
+    saved = accounts.rows[0]
+    assert saved["is_mock"] is True
+    assert saved["live_trading_enabled"] is True
