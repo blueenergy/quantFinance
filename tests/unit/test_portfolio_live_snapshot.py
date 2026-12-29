@@ -775,3 +775,71 @@ def test_schedule_snapshot_rebuild_runs_in_background(monkeypatch):
 
     assert not thread.is_alive()
     assert calls == ["plan-1"]
+
+
+def test_rebuild_live_snapshot_applies_offcycle_attributed_fills():
+    """A correction written without a signal (off-cycle sell) must still hit the book.
+
+    2026-12-29: the 967 book was fully invested, the executor re-pushed three buys
+    and an off-cycle correction sold exactly those shares back; the correction had
+    no trade_signal, so a replay built only from the bundle kept the doubled book.
+    """
+    trading = _trading_collections()
+    finance = _finance_collections()
+    plan = trading["portfolio_trade_plans"].docs[0]
+    finance["trade_executions"].docs.append(
+        {
+            "order_id": "fix-sell-1",
+            "user_id": "user-1",
+            "securities_account_id": "acct-1",
+            "symbol": "000001.SZ",
+            "side": "sell",
+            "action": "sell",
+            "status": "filled",
+            "filled_size": 100,
+            "filled_price": 11.0,
+            "timestamp": 3.0,
+            "updated_at": "2025-01-02T10:00:00",
+            "source": "offcycle_correction",
+            "book_attribution": [{"params_hash": "hx", "filled_size": 100}],
+        }
+    )
+
+    doc = rebuild_live_snapshot(trading, finance, plan, "user-1", reason="offcycle_correction")
+
+    assert doc is not None
+    assert not [
+        row for row in doc["positions"] if row["symbol"] == "000001.SZ" and int(row["shares"]) != 0
+    ]
+
+
+def test_rebuild_live_snapshot_does_not_double_count_attributed_fill():
+    """The bundle already folds attribution into ``grouped_executions``; replay must not add it twice."""
+    trading = _trading_collections()
+    finance = _finance_collections()
+    plan = trading["portfolio_trade_plans"].docs[0]
+    finance["trade_executions"].docs[0]["filled_size"] = 200
+    finance["trade_executions"].docs.append(
+        {
+            "order_id": "fix-sell-2",
+            "user_id": "user-1",
+            "securities_account_id": "acct-1",
+            "symbol": "000001.SZ",
+            "side": "sell",
+            "action": "sell",
+            "status": "filled",
+            "filled_size": 100,
+            "filled_price": 11.0,
+            "timestamp": 3.0,
+            "updated_at": "2025-01-02T10:00:00",
+            "source": "offcycle_correction",
+            "book_attribution": [{"params_hash": "hx", "filled_size": 100}],
+        }
+    )
+
+    doc = rebuild_live_snapshot(trading, finance, plan, "user-1", reason="offcycle_correction")
+
+    assert doc is not None
+    # 200 bought - 100 attributed sell = 100 shares, not 0.
+    rows = [row for row in doc["positions"] if row["symbol"] == "000001.SZ"]
+    assert rows and int(rows[0]["shares"]) == 100

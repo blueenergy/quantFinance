@@ -21,6 +21,8 @@ from services.portfolio_lineage_live import (
     merge_lineage_live_executions,
 )
 from services.portfolio_lineage_live_bundle import (
+    EXECUTION_PROJECTION,
+    _merge_book_attributions,
     compute_execution_watermark,
     fetch_account_level_executions,
     fetch_lineage_live_bundle,
@@ -134,6 +136,32 @@ def _build_name_map(signals: List[Dict[str, Any]]) -> Dict[str, str]:
     return name_map
 
 
+def _replay_executions_with_attributions(
+    grouped_executions: List[Dict[str, Any]],
+    finance_collections: Dict[str, Any],
+    *,
+    user_id: str,
+    params_hash: str,
+) -> List[Dict[str, Any]]:
+    """Grouped executions plus this lineage's ``book_attribution`` fills.
+
+    ``grouped_executions`` already carries the attributed fills the bundle
+    merged (they come back as ``<order>#book:<hash>`` rows); those are skipped
+    here so nothing counts twice. Anything the bundle did not see -- an
+    off-cycle correction written after the bundle was fetched -- is added as a
+    synthetic fill instead of silently dropping out of the replayed book.
+    """
+    attributed = list(
+        finance_collections["trade_executions"].find(
+            {"user_id": user_id, "book_attribution.params_hash": params_hash},
+            EXECUTION_PROJECTION,
+        )
+    )
+    if not attributed:
+        return grouped_executions
+    return group_executions_by_order(_merge_book_attributions(list(grouped_executions), attributed, params_hash))
+
+
 def rebuild_live_snapshot(
     trading_collections: Dict[str, Any],
     finance_collections: Dict[str, Any],
@@ -167,7 +195,14 @@ def rebuild_live_snapshot(
     name_map = _build_name_map(signals)
     merged = merge_lineage_live_executions(signals, grouped, plan_meta)
     trades = build_lineage_live_trades(merged, {}, name_map=name_map)
-    positions = _structural_positions_from_grouped(grouped, name_map=name_map)
+    # Safe while the bundle already folds book_attribution fills (synthetic
+    # order ids ``<order>#book:<hash>``, which this pass skips): only fills the
+    # bundle did not see -- e.g. off-cycle corrections recorded after it -- get
+    # added here, so a correction never disappears from the replayed book.
+    positions = _structural_positions_from_grouped(
+        _replay_executions_with_attributions(grouped, finance_collections, user_id=user_id, params_hash=params_hash),
+        name_map=name_map,
+    )
 
     account_executions = fetch_account_level_executions(
         finance_collections,
