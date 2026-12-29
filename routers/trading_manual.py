@@ -44,6 +44,10 @@ class ManualExecutionRequest(BaseModel):
         default=None,
         description="幂等键：同一笔重复提交时只记一次",
     )
+    subaccount_id: Optional[str] = Field(
+        default=None,
+        description="可选：这笔手工成交归属的子账户（portfolio_subaccounts.subaccount_id）；不填=未归属",
+    )
 
 _TERMINAL_RETRY_UNSET_FIELDS = {
     "qmt_order_id": "",
@@ -352,6 +356,8 @@ def create_manual_execution(
         "position_applied": False,
         "account_applied": False,
     }
+    if payload.subaccount_id:
+        execution_doc["subaccount_id"] = str(payload.subaccount_id).strip()
     executions.insert_one(execution_doc)
 
     updated_position = _apply_manual_fill_to_positions(

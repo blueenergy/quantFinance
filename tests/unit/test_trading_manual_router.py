@@ -445,3 +445,36 @@ def test_manual_entry_client_order_id_is_idempotent(monkeypatch):
     assert response["already_recorded"] is True
     assert len(collections["trade_executions"].docs) == 1
     assert len(collections["trader_positions"].docs) == 1
+
+
+def test_manual_entry_records_optional_subaccount_id(monkeypatch):
+    """Subaccount is optional: set it and the execution carries it; omit and it is unowned."""
+    collections, account_id = _manual_entry_collections()
+    monkeypatch.setattr(trading_manual, "get_db_collections", lambda: collections)
+    monkeypatch.setattr(trading_manual, "get_data_db", lambda: {})
+
+    trading_manual.create_manual_execution(
+        trading_manual.ManualExecutionRequest(
+            securities_account_id=str(account_id),
+            symbol="000951",
+            action="buy",
+            filled_size=100,
+            filled_price=10.0,
+            subaccount_id="sa_967400d3",
+        ),
+        current_user={"id": "user-1"},
+    )
+    trading_manual.create_manual_execution(
+        trading_manual.ManualExecutionRequest(
+            securities_account_id=str(account_id),
+            symbol="000951",
+            action="buy",
+            filled_size=100,
+            filled_price=10.0,
+        ),
+        current_user={"id": "user-1"},
+    )
+
+    execs = collections["trade_executions"].docs
+    assert execs[0]["subaccount_id"] == "sa_967400d3"
+    assert "subaccount_id" not in execs[1]
