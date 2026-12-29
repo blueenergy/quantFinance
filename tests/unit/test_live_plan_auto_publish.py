@@ -121,11 +121,12 @@ def _collections():
 
 
 def test_window_checks():
-    assert in_publish_window(datetime(2026, 12, 3, 19, 35)) is True
-    assert in_publish_window(datetime(2026, 12, 3, 19, 30)) is False
-    assert in_publish_window(datetime(2026, 12, 3, 22, 0)) is False
-    assert in_cutoff_alert_window(datetime(2026, 12, 3, 22, 0)) is True
-    assert in_cutoff_alert_window(datetime(2026, 12, 3, 22, 10)) is False
+    assert in_publish_window(datetime(2026, 12, 3, 8, 30)) is True
+    assert in_publish_window(datetime(2026, 12, 3, 9, 10)) is True
+    assert in_publish_window(datetime(2026, 12, 3, 8, 25)) is False
+    assert in_publish_window(datetime(2026, 12, 3, 9, 15)) is False
+    assert in_cutoff_alert_window(datetime(2026, 12, 3, 9, 15)) is True
+    assert in_cutoff_alert_window(datetime(2026, 12, 3, 9, 25)) is False
 
 
 def test_select_only_opted_in_live_rebalance_plans():
@@ -167,14 +168,14 @@ def test_blocked_plan_is_not_confirmed_and_alerts_once():
 
     first = run_auto_publish(
         trading,
-        now=datetime(2026, 12, 3, 19, 40),
+        now=datetime(2026, 12, 3, 8, 40),
         base_date="20261203",
         publish_fn=fake_publish,
         notify_fn=fake_notify,
     )
     second = run_auto_publish(
         trading,
-        now=datetime(2026, 12, 3, 19, 45),
+        now=datetime(2026, 12, 3, 8, 45),
         base_date="20261203",
         publish_fn=fake_publish,
         notify_fn=fake_notify,
@@ -214,7 +215,7 @@ def test_clean_plan_is_confirmed_all_or_nothing():
 
     result = run_auto_publish(
         trading,
-        now=datetime(2026, 12, 3, 19, 40),
+        now=datetime(2026, 12, 3, 8, 40),
         base_date="20261203",
         publish_fn=fake_publish,
         notify_fn=fake_notify,
@@ -237,7 +238,7 @@ def test_zero_publishable_is_a_noop_without_confirmation():
 
     result = run_auto_publish(
         trading,
-        now=datetime(2026, 12, 3, 19, 40),
+        now=datetime(2026, 12, 3, 8, 40),
         base_date="20261203",
         publish_fn=fake_publish,
         notify_fn=lambda title, lines: True,
@@ -246,7 +247,7 @@ def test_zero_publishable_is_a_noop_without_confirmation():
     assert calls == [True]
     assert result["noops"] == ["live-auto"]
     plan = trading["portfolio_trade_plans"].find_one({"plan_id": "live-auto"})
-    assert plan["auto_publish_no_signals_at"].hour == 19
+    assert plan["auto_publish_no_signals_at"].hour == 8
 
 
 def test_cutoff_alerts_unpublished_auto_plans():
@@ -258,7 +259,7 @@ def test_cutoff_alerts_unpublished_auto_plans():
 
     result = run_auto_publish(
         trading,
-        now=datetime(2026, 12, 3, 22, 5),
+        now=datetime(2026, 12, 3, 9, 20),
         base_date="20261203",
         publish_fn=lambda *args, **kwargs: {},
         notify_fn=lambda title, lines: alerts.append(title) or True,
@@ -273,9 +274,22 @@ def test_outside_window_does_nothing():
     trading = _collections()
     result = run_auto_publish(
         trading,
-        now=datetime(2026, 12, 3, 18, 0),
+        now=datetime(2026, 12, 3, 7, 50),
         base_date="20261203",
         publish_fn=lambda *args, **kwargs: {},
         notify_fn=lambda title, lines: True,
     )
     assert result == {"phase": "outside_window"}
+
+
+def test_publish_window_is_pre_open_only():
+    """Publishing happens right before the open, not the evening before.
+
+    An evening publish leaves signals pending overnight (and over a weekend);
+    the trader skips them outside the session and the next day's plan can
+    stack on top. The window is 08:30-09:15 on trading days.
+    """
+    assert in_publish_window(datetime(2026, 12, 3, 8, 30)) is True
+    assert in_publish_window(datetime(2026, 12, 3, 9, 14)) is True
+    assert in_publish_window(datetime(2026, 12, 3, 19, 40)) is False
+    assert in_publish_window(datetime(2026, 12, 3, 22, 0)) is False

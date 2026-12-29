@@ -1187,7 +1187,7 @@ def hot_stock_poll_task(source: str):
 def live_plan_auto_publish_task():
     """Approve-and-publish live rebalance plans on opted-in lineages.
 
-    Runs every five minutes in the 19:35-22:00 CN window. The service dry-runs
+    Runs every five minutes in the 08:30-09:15 CN pre-open window. The service dry-runs
     first and only confirms clean plans; blockers and cutoff-overruns are
     pushed to DingTalk instead of forcing orders. The scheduler's Mongo lease
     plus a per-plan claim keep concurrent ticks from publishing twice.
@@ -1458,9 +1458,9 @@ DEFAULT_SCHEDULES = {
         'is_active': True,
     },
     'live_plan_auto_publish': {
-        'name': "实盘计划自动发布 (19:35-22:00 每5分钟)",
+        'name': "实盘计划自动发布 (开盘前 08:30-09:15 每5分钟)",
         'type': "cron",
-        'hour': '19-22',
+        'hour': '8-9',
         'minute': '*/5',
         'day_of_week': 'mon-fri',
         'is_active': True,
