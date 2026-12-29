@@ -177,6 +177,10 @@ class LiveTradeSignal(BaseModel):
     # positive take_profit_pct; the trader arms a conditional sell at this
     # price once the buy fills (see quantTrader execution_tracker).
     take_profit_price: Optional[float] = None
+    # Ratio carried alongside the absolute placeholder so the trader can
+    # recompute the trigger from the actual fill price (platform original:
+    # filled_price * (1 + take_profit_pct)) rather than the pre-open reference.
+    take_profit_pct: Optional[float] = None
     status: str = Field(default="pending")
     created_at: datetime
 
@@ -387,12 +391,14 @@ def build_portfolio_plan_live_signal(
     # from the plan's params_snapshot.take_profit_pct and the reference price.
     # Absent (None) when the plan has no positive take_profit_pct.
     take_profit_price: Optional[float] = None
+    take_profit_pct: Optional[float] = None
     if action == "buy" and reference_price is not None:
         try:
             tp_pct = float((plan.get("params_snapshot") or {}).get("take_profit_pct") or 0.0)
         except (TypeError, ValueError):
             tp_pct = 0.0
         if tp_pct > 0:
+            take_profit_pct = tp_pct
             take_profit_price = round(reference_price * (1.0 + tp_pct), 2)
     return LiveTradeSignal(
         order_id=order_id,
@@ -424,6 +430,7 @@ def build_portfolio_plan_live_signal(
         valid_until=default_valid_until(now, activate_after),
         phase_barrier=phase_barrier,
         take_profit_price=take_profit_price,
+        take_profit_pct=take_profit_pct,
         created_at=now,
     )
 

@@ -264,7 +264,9 @@ def test_build_portfolio_plan_live_signal_sets_take_profit_price_for_buy_with_pc
 
     assert signal is not None
     assert signal.take_profit_price == 10.9
+    assert signal.take_profit_pct == 0.09
     assert signal.to_mongo()["take_profit_price"] == 10.9
+    assert signal.to_mongo()["take_profit_pct"] == 0.09
 
 
 def test_build_portfolio_plan_live_signal_omits_take_profit_without_pct():
@@ -289,6 +291,7 @@ def test_build_portfolio_plan_live_signal_omits_take_profit_without_pct():
 
     assert signal is not None
     assert signal.take_profit_price is None
+    assert signal.take_profit_pct is None
 
 
 def test_build_portfolio_plan_live_signal_no_take_profit_for_sell():
@@ -315,3 +318,4 @@ def test_build_portfolio_plan_live_signal_no_take_profit_for_sell():
     assert signal is not None
     assert signal.action == "sell"
     assert signal.take_profit_price is None
+    assert signal.take_profit_pct is None
