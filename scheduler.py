@@ -1208,6 +1208,27 @@ def live_plan_auto_publish_task():
         _release_scheduler_job_lock(job_id)
 
 
+def plan_generation_watchdog_task():
+    """Alert on auto tasks that failed and never produced a plan for the same day.
+
+    Runs after the 19:30 enqueue has had time to retry; one DingTalk message per
+    (lineage, base_date) so a lineage-hash mismatch cannot go unnoticed.
+    """
+    from db import get_trading_db_collections
+    from services.plan_generation_watchdog import run_generation_watchdog
+
+    job_id = "plan_generation_watchdog"
+    if not _acquire_scheduler_job_lock(job_id, ttl_seconds=300):
+        return
+    try:
+        result = run_generation_watchdog(get_trading_db_collections())
+        log.info("[PlanGenerationWatchdog] %s", {k: v for k, v in result.items() if k != "failures"})
+    except Exception as exc:  # noqa: BLE001 - never kill the scheduler thread
+        log.error("[PlanGenerationWatchdog] failed: %s", exc, exc_info=True)
+    finally:
+        _release_scheduler_job_lock(job_id)
+
+
 def data_catalog_snapshot_task():
     """Refresh the Data Catalog display snapshot (02:30, outside trading hours)."""
     from services.data_catalog_snapshot import run_snapshot
@@ -1268,6 +1289,7 @@ TASK_MAP = {
     'daily_report_push': daily_report_push_task,
     'market_event_reminder': market_event_reminder_task,
     'live_plan_auto_publish': live_plan_auto_publish_task,
+    'plan_generation_watchdog': plan_generation_watchdog_task,
     'data_catalog_snapshot': data_catalog_snapshot_task,
 }
 
@@ -1463,6 +1485,12 @@ DEFAULT_SCHEDULES = {
         'hour': '8-9',
         'minute': '*/5',
         'day_of_week': 'mon-fri',
+        'is_active': True,
+    },
+    'plan_generation_watchdog': {
+        'name': "组合计划生成失败告警 (每30分钟)",
+        'type': "cron",
+        'minute': '*/30',
         'is_active': True,
     },
     'trade_fill_notify': {
