@@ -20,7 +20,7 @@ def _collections():
         [
             {
                 "plan_id": "live-auto",
-                "base_date": "20261203",
+                "base_date": "20261202",
                 "status": "approved",
                 "plan_type": "rebalance",
                 "origin": "strategy",
@@ -29,11 +29,12 @@ def _collections():
                 "params_hash": "hash-live-auto",
                 "user_id": "user-1",
                 "strategy_name": "live auto",
-                "execute_date": "20261204",
+                "execute_date": "20261203",
             },
             {
                 "plan_id": "live-manual",
-                "base_date": "20261203",
+                "base_date": "20261202",
+                "execute_date": "20261203",
                 "status": "approved",
                 "plan_type": "rebalance",
                 "origin": "strategy",
@@ -44,7 +45,8 @@ def _collections():
             },
             {
                 "plan_id": "paper-auto",
-                "base_date": "20261203",
+                "base_date": "20261202",
+                "execute_date": "20261203",
                 "status": "approved",
                 "plan_type": "rebalance",
                 "origin": "strategy",
@@ -55,7 +57,8 @@ def _collections():
             },
             {
                 "plan_id": "monitor",
-                "base_date": "20261203",
+                "base_date": "20261202",
+                "execute_date": "20261203",
                 "status": "approved",
                 "plan_type": "monitor",
                 "origin": "strategy",
@@ -66,7 +69,8 @@ def _collections():
             },
             {
                 "plan_id": "already-published",
-                "base_date": "20261203",
+                "base_date": "20261202",
+                "execute_date": "20261203",
                 "status": "executed_live",
                 "plan_type": "rebalance",
                 "origin": "strategy",
@@ -131,10 +135,35 @@ def test_window_checks():
 
 def test_select_only_opted_in_live_rebalance_plans():
     trading = _collections()
-    plans = select_auto_publish_plans(trading, base_date="20261203")
+    plans = select_auto_publish_plans(trading, execute_date="20261203")
 
     assert [plan["plan_id"] for plan in plans] == ["live-auto"]
     assert plans[0]["_auto_publish_control"]["securities_account_id"] == "acct-1"
+
+
+def test_select_matches_execute_date_not_base_date():
+    """The pre-open window runs on execute_date (base_date is the scoring day)."""
+    trading = _collections()
+    trading["portfolio_trade_plans"].insert_one(
+        {
+            "plan_id": "next-day",
+            "base_date": "20261203",
+            "execute_date": "20261204",
+            "status": "approved",
+            "plan_type": "rebalance",
+            "origin": "strategy",
+            "record_kind": "trade_plan",
+            "strategy_template_id": "growth_cycle_index_enhanced",
+            "params_hash": "hash-live-auto",
+            "user_id": "user-1",
+        }
+    )
+
+    today = select_auto_publish_plans(trading, execute_date="20261203")
+    tomorrow = select_auto_publish_plans(trading, execute_date="20261204")
+
+    assert [plan["plan_id"] for plan in today] == ["live-auto"]
+    assert [plan["plan_id"] for plan in tomorrow] == ["next-day"]
 
 
 def test_blocked_reasons_collects_risk_and_reprice_blockers():
@@ -169,14 +198,14 @@ def test_blocked_plan_is_not_confirmed_and_alerts_once():
     first = run_auto_publish(
         trading,
         now=datetime(2026, 12, 3, 8, 40),
-        base_date="20261203",
+        execute_date="20261203",
         publish_fn=fake_publish,
         notify_fn=fake_notify,
     )
     second = run_auto_publish(
         trading,
         now=datetime(2026, 12, 3, 8, 45),
-        base_date="20261203",
+        execute_date="20261203",
         publish_fn=fake_publish,
         notify_fn=fake_notify,
     )
@@ -216,7 +245,7 @@ def test_clean_plan_is_confirmed_all_or_nothing():
     result = run_auto_publish(
         trading,
         now=datetime(2026, 12, 3, 8, 40),
-        base_date="20261203",
+        execute_date="20261203",
         publish_fn=fake_publish,
         notify_fn=fake_notify,
     )
@@ -239,7 +268,7 @@ def test_zero_publishable_is_a_noop_without_confirmation():
     result = run_auto_publish(
         trading,
         now=datetime(2026, 12, 3, 8, 40),
-        base_date="20261203",
+        execute_date="20261203",
         publish_fn=fake_publish,
         notify_fn=lambda title, lines: True,
     )
@@ -260,7 +289,7 @@ def test_cutoff_alerts_unpublished_auto_plans():
     result = run_auto_publish(
         trading,
         now=datetime(2026, 12, 3, 9, 20),
-        base_date="20261203",
+        execute_date="20261203",
         publish_fn=lambda *args, **kwargs: {},
         notify_fn=lambda title, lines: alerts.append(title) or True,
     )
@@ -275,7 +304,7 @@ def test_outside_window_does_nothing():
     result = run_auto_publish(
         trading,
         now=datetime(2026, 12, 3, 7, 50),
-        base_date="20261203",
+        execute_date="20261203",
         publish_fn=lambda *args, **kwargs: {},
         notify_fn=lambda title, lines: True,
     )

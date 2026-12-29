@@ -78,10 +78,32 @@ def _next_weekday(value) -> Any:
     return current
 
 
-def default_activate_after(now: datetime) -> datetime:
-    """Return the next conservative A-share executable window anchor."""
+def _execute_date_open_cn(execute_date: Any) -> Optional[datetime]:
+    """Return the 09:25 CN open for a plan ``execute_date`` (YYYYMMDD)."""
+
+    text = str(execute_date or "").strip().replace("-", "")
+    if len(text) != 8 or not text.isdigit():
+        return None
+    try:
+        day = datetime.strptime(text, "%Y%m%d").date()
+    except ValueError:
+        return None
+    return datetime.combine(day, CN_A_MORNING_OPEN, tzinfo=CN_TZ)
+
+
+def default_activate_after(now: datetime, execute_date: Optional[Any] = None) -> datetime:
+    """Return the next conservative A-share executable window anchor.
+
+    When ``execute_date`` is supplied and its open is still ahead of ``now``,
+    anchor to that open. A plan published ahead of its execute_date (e.g. an
+    intraday rebuild for tomorrow's session) must not become executable today
+    just because ``now`` falls inside a trading session.
+    """
 
     local_now = _to_cn_datetime(now)
+    execute_open = _execute_date_open_cn(execute_date)
+    if execute_open is not None and execute_open > local_now:
+        return _from_cn_datetime(execute_open)
     local_date = local_now.date()
     local_time = local_now.time()
 
@@ -347,7 +369,7 @@ def build_portfolio_plan_live_signal(
     execution_priority = int(plan_item_rank if plan_item_rank is not None else 1000)
     if action == "sell":
         execution_priority -= 10000
-    activate_after = default_activate_after(now)
+    activate_after = default_activate_after(now, execute_date=plan.get("execute_date"))
     # Phase 1: buy signals carry the sell barrier; enforcement lands in Phase 2.
     phase_barrier = (
         build_plan_sells_terminal_barrier(str(plan["plan_id"])) if action == "buy" else None

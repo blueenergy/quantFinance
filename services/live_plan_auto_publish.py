@@ -119,13 +119,19 @@ def lineage_auto_publish_enabled(control: Optional[Mapping[str, Any]]) -> bool:
 def select_auto_publish_plans(
     trading_collections: Mapping[str, Any],
     *,
-    base_date: str,
+    execute_date: str,
     include_unapproved: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Return plans on auto-publish lineages that still need publishing."""
+    """Return plans on auto-publish lineages that still need publishing.
+
+    The pre-open window runs on the plan's ``execute_date``. The nightly plan
+    is generated the prior evening with ``base_date`` = that prior trading day
+    and ``execute_date`` = the next trading day, so filtering on ``base_date``
+    here would miss every plan (the 2026-12-29 19:35->08:30 window move).
+    """
     statuses = ["needs_review", "approved"] if include_unapproved else ["approved"]
     query = {
-        "base_date": base_date,
+        "execute_date": execute_date,
         "status": {"$in": statuses},
         "plan_type": {"$in": list(AUTO_PUBLISH_PLAN_TYPES)},
         "origin": {"$in": list(AUTO_PUBLISH_ORIGINS)},
@@ -284,20 +290,20 @@ def run_auto_publish(
     trading_collections: Mapping[str, Any],
     *,
     now: Optional[datetime] = None,
-    base_date: Optional[str] = None,
+    execute_date: Optional[str] = None,
     publish_fn: Optional[Callable[..., Dict[str, Any]]] = None,
     notify_fn: Optional[Callable[[str, List[str]], bool]] = None,
 ) -> Dict[str, Any]:
     """One scheduler tick. Returns a small audit dict for the job log."""
     moment = now or _now_cn()
-    base_date = base_date or moment.strftime("%Y%m%d")
+    execute_date = execute_date or moment.strftime("%Y%m%d")
     publish_fn = publish_fn or _publish_via_api
     notify_fn = notify_fn or send_ops_alert
     plans_coll = trading_collections["portfolio_trade_plans"]
 
     if in_cutoff_alert_window(moment):
         pending = select_auto_publish_plans(
-            trading_collections, base_date=base_date, include_unapproved=True
+            trading_collections, execute_date=execute_date, include_unapproved=True
         )
         alerted: List[str] = []
         for plan in pending:
@@ -319,7 +325,7 @@ def run_auto_publish(
     if not in_publish_window(moment):
         return {"phase": "outside_window"}
 
-    plans = select_auto_publish_plans(trading_collections, base_date=base_date)
+    plans = select_auto_publish_plans(trading_collections, execute_date=execute_date)
     published: List[Dict[str, Any]] = []
     blocked: List[Dict[str, Any]] = []
     noops: List[str] = []

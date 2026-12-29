@@ -27,6 +27,40 @@ def test_default_activate_after_anchors_pre_open_to_0925_cn_time():
     assert activate_after == datetime(2026, 6, 19, 1, 25)
 
 
+def test_default_activate_after_anchors_future_execute_date():
+    """A plan published intraday for tomorrow must not activate today."""
+    now = datetime(2026, 12, 29, 3, 44, tzinfo=timezone.utc)  # 11:44 CN
+
+    activate_after = default_activate_after(now, execute_date="20261230")
+
+    assert activate_after == datetime(2026, 12, 30, 1, 25)
+
+
+def test_build_plan_signal_uses_execute_date_for_activate_after():
+    now = datetime(2026, 12, 29, 3, 44, tzinfo=timezone.utc)  # 11:44 CN
+    signal = build_portfolio_plan_live_signal(
+        plan={
+            "plan_id": "plan-1",
+            "user_id": "user-1",
+            "strategy_template_id": "st-1",
+            "params_hash": "hash-1",
+            "execute_date": "20261230",
+        },
+        item={
+            "symbol": "600519.SH",
+            "delta_shares": -100,
+            "target_shares": 0,
+            "estimated_price": 66.71,
+            "rank": 1,
+        },
+        account={"_id": "acct-1", "account_id": "a1", "broker": "miniQMT"},
+        now=now,
+    )
+
+    assert signal is not None
+    assert signal.activate_after == datetime(2026, 12, 30, 1, 25)
+
+
 def test_default_activate_after_after_close_uses_next_weekday_0925():
     now = datetime(2026, 6, 19, 8, 0, tzinfo=timezone.utc)  # Friday 16:00 Asia/Shanghai
 
