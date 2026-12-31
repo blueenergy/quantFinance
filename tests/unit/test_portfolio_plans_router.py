@@ -3638,6 +3638,75 @@ def test_publish_live_signals_partial_publishes_passing_and_skips_blocked(monkey
     assert plan["live_signal_inserted_count"] == 1
 
 
+def test_publish_live_signals_partial_renormalizes_surviving_buys(monkeypatch):
+    collections = _partial_publish_collections()
+    finance = _finance_collections()
+    monkeypatch.setattr(portfolio_plans, "get_trading_db_collections", lambda: collections)
+    monkeypatch.setattr(portfolio_plans, "get_db_collections", lambda: finance)
+    monkeypatch.setattr(portfolio_plans, "get_data_db", _data_collections)
+
+    response = asyncio.run(
+        portfolio_plans.publish_portfolio_plan_live_signals(
+            "plan-user-1",
+            portfolio_plans.PublishLiveSignalsRequest(
+                securities_account_id="acct-1", dry_run=False, allow_partial=True
+            ),
+            current_user={"id": "user-1"},
+        )
+    )
+
+    data = response["data"]
+    assert data["renormalize"]["applied"] is True
+    assert data["renormalize"]["skipped_symbols"] == ["000001"]
+    # 000001's 30_000 buy budget moves to 600000, capped by max_order_amount 20_000:
+    # 20_000 / 12 = 1_666 -> 1_600 round lots.
+    assert finance["trade_signals"].docs[0]["symbol"] == "600000"
+    assert finance["trade_signals"].docs[0]["size"] == 1600
+    items = {row["symbol"]: row for row in collections["portfolio_trade_plan_items"].docs}
+    assert items["600000"]["target_shares"] == 1600
+    assert items["600000"]["delta_shares"] == 1600
+    assert items["000001"]["target_shares"] == 0
+    assert items["000001"]["delta_shares"] == 0
+    plan = collections["portfolio_trade_plans"].docs[0]
+    assert plan["reprice_summary"]["renormalize"]["applied"] is True
+    ops = [row for row in collections["portfolio_plan_operation_logs"].docs if row.get("operation_type") == "publish_renormalize"]
+    assert ops and ops[0]["payload"]["redistributed_amount"] == 18000.0
+
+
+def test_publish_live_signals_partial_skips_renormalize_after_a_buy_published(monkeypatch):
+    collections = _partial_publish_collections()
+    finance = _finance_collections()
+    # A prior run already published a buy for this plan; order_id embeds size, so
+    # a price-driven resize would not match it. Never renormalize/resend.
+    finance["trade_signals"].docs.append(
+        {
+            "order_id": "prior-buy",
+            "user_id": "user-1",
+            "plan_id": "plan-user-1",
+            "action": "buy",
+            "status": "filled",
+        }
+    )
+    monkeypatch.setattr(portfolio_plans, "get_trading_db_collections", lambda: collections)
+    monkeypatch.setattr(portfolio_plans, "get_db_collections", lambda: finance)
+    monkeypatch.setattr(portfolio_plans, "get_data_db", _data_collections)
+
+    response = asyncio.run(
+        portfolio_plans.publish_portfolio_plan_live_signals(
+            "plan-user-1",
+            portfolio_plans.PublishLiveSignalsRequest(
+                securities_account_id="acct-1", dry_run=False, allow_partial=True
+            ),
+            current_user={"id": "user-1"},
+        )
+    )
+
+    data = response["data"]
+    assert data["renormalize"]["applied"] is False
+    assert finance["trade_signals"].docs[-1]["symbol"] == "600000"
+    assert finance["trade_signals"].docs[-1]["size"] == 100
+
+
 def test_publish_live_signals_partial_dry_run_previews_partition(monkeypatch):
     collections = _partial_publish_collections()
     finance = _finance_collections()
