@@ -545,8 +545,6 @@ def test_overlay_marks_over_slot_budget_liquidation():
 def _renorm_kwargs(**overrides):
     kwargs = dict(
         lot_size=100,
-        equity=1_000_000,
-        cash_buffer=0.03,
         max_order_amount=None,
         max_position_pct=0.0,
         total_assets=0.0,
@@ -636,6 +634,11 @@ def test_renormalize_partial_buy_items_ignores_budget_blockers():
     assert summary["applied"] is False
     assert summary["reason"] == "no_redistributable_budget"
     assert by_symbol["600000"]["delta_shares"] == 100
+    # A budget-blocked buy was never published: still pin it to hold on the
+    # early-return path so the caller does not persist an unexecuted buy.
+    assert by_symbol["000001"]["action"] == "hold"
+    assert by_symbol["000001"]["target_shares"] == 0
+    assert by_symbol["000001"]["delta_shares"] == 0
 
 
 def test_renormalize_partial_buy_items_caps_each_order():
@@ -659,6 +662,31 @@ def test_renormalize_partial_buy_items_caps_each_order():
     assert by_symbol["600000"]["estimated_amount"] == 19200.0
     assert summary["applied"] is True
     assert summary["capped_symbols"] == ["600000"]
+
+
+def test_renormalize_partial_buy_items_resets_skipped_when_all_survivors_capped():
+    items = _two_buy_items()
+    skipped = [
+        {
+            "symbol": "000001",
+            "action": "buy",
+            "size": 3000,
+            "price": 10.0,
+            "estimated_amount": 30000.0,
+            "blockers": ["max_order_amount_exceeded"],
+        }
+    ]
+    # 1_200 // 12 = 100 lots -- exactly the survivor's current size, so nothing
+    # is redistributed (applied=False) yet the blocked buy must still be held.
+    updated, summary = renormalize_partial_buy_items(
+        items=items, skipped_items=skipped, **_renorm_kwargs(max_order_amount=1200.0)
+    )
+    by_symbol = {row["symbol"]: row for row in updated}
+    assert summary["applied"] is False
+    assert by_symbol["600000"]["delta_shares"] == 100
+    assert by_symbol["000001"]["action"] == "hold"
+    assert by_symbol["000001"]["target_shares"] == 0
+    assert by_symbol["000001"]["delta_shares"] == 0
 
 
 def test_renormalize_partial_buy_items_rounds_to_lot():
@@ -735,8 +763,77 @@ def test_renormalize_partial_buy_items_without_survivors_is_noop():
     )
     assert summary["applied"] is False
     assert summary["reason"] == "no_surviving_buys"
-    # No redistribution happened, so the caller keeps the original plan items.
-    assert {row["symbol"]: row["delta_shares"] for row in updated} == {
-        "000001": 3000,
-        "600000": 100,
+    # No survivor to redistribute to, but the blocked buys are still reset to
+    # hold so the caller can persist that they were not acted on.
+    assert {row["symbol"]: (row["action"], row["delta_shares"]) for row in updated} == {
+        "000001": ("hold", 0),
+        "600000": ("hold", 0),
     }
+    assert {row["symbol"]: row["target_shares"] for row in updated} == {
+        "000001": 0,
+        "600000": 0,
+    }
+
+
+def test_renormalize_partial_buy_items_caps_against_existing_market_value():
+    items = _two_buy_items()
+    skipped = [
+        {
+            "symbol": "000001",
+            "action": "buy",
+            "size": 3000,
+            "price": 10.0,
+            "estimated_amount": 30000.0,
+            "blockers": ["max_order_amount_exceeded"],
+        }
+    ]
+    updated, summary = renormalize_partial_buy_items(
+        items=items,
+        skipped_items=skipped,
+        **_renorm_kwargs(
+            max_position_pct=50.0,
+            total_assets=100_000.0,
+            current_market_value_by_symbol={"600000": 40_000.0},
+        ),
+    )
+    by_symbol = {row["symbol"]: row for row in updated}
+    # headroom = 50% * 100_000 - 40_000 = 10_000 -> 10_000 // 12 = 833 -> 800 lots
+    assert by_symbol["600000"]["delta_shares"] == 800
+    assert summary["capped_symbols"] == ["600000"]
+
+
+def test_renormalize_partial_buy_items_falls_back_to_book_value_when_snapshot_missing():
+    items = [
+        {
+            "symbol": "600000",
+            "action": "buy",
+            "current_shares": 100,
+            "target_shares": 200,
+            "delta_shares": 100,
+            "estimated_price": 12.0,
+            "estimated_amount": 1200.0,
+        }
+    ]
+    skipped = [
+        {
+            "symbol": "000001",
+            "action": "buy",
+            "size": 3000,
+            "price": 10.0,
+            "estimated_amount": 30000.0,
+            "blockers": ["max_order_amount_exceeded"],
+        }
+    ]
+    # cap = 10% * 100_000 = 10_000; existing book 100 * 12 = 1_200 -> headroom 8_800.
+    updated, _summary = renormalize_partial_buy_items(
+        items=items,
+        skipped_items=skipped,
+        **_renorm_kwargs(
+            max_position_pct=10.0,
+            total_assets=100_000.0,
+            current_market_value_by_symbol={},
+        ),
+    )
+    # desired = (1_200 + 30_000) / 1_200 * 100 = 2_600, capped by headroom
+    # 8_800 // 12 = 733 -> 700 lots
+    assert updated[0]["delta_shares"] == 700
