@@ -2978,6 +2978,44 @@ def _ret_20d_from_window(
     return closes[-1] / closes[-21] - 1.0
 
 
+def _factor_covered_tail(
+    rows: List[Dict[str, Any]],
+    adj_by_date: Optional[Dict[str, float]],
+) -> List[Dict[str, Any]]:
+    """Drop trailing rows without an adj factor, keeping up to 21 bars.
+
+    ``volume_price`` carries today's *unfinished* bar intraday (the miniQMT
+    bridge writes it), while ``stock_adj_factor`` is synced after the close
+    (17:35). Feeding that bar to ``_ret_20d_from_window`` made ``ret_20d``
+    ``None`` for every symbol until the sync, silently collapsing the direction
+    split to the neutral cap. Trimming the factor-less tail computes the return
+    over the most recent completed trading days instead. A gap inside the tail
+    still stops the walk, so a sparse map falls back to ``None`` (neutral cap).
+    """
+    if not adj_by_date:
+        return []
+    covered: List[Dict[str, Any]] = []
+    skipping_tail = True
+    for row in reversed(rows):
+        date = str(row.get("trade_date") or "")
+        try:
+            factor = float(adj_by_date.get(date)) if date in adj_by_date else None
+        except (TypeError, ValueError):
+            factor = None
+        if factor is None or factor <= 0:
+            if skipping_tail:
+                # Skip the unfinished trailing bars that have no factor yet.
+                continue
+            # A gap inside the window: stop rather than bridge unadjusted days.
+            break
+        skipping_tail = False
+        covered.append(row)
+        if len(covered) >= 21:
+            break
+    covered.reverse()
+    return covered
+
+
 def _load_adj_factor_maps(
     data_collections: Dict[str, Any],
     symbols: List[str],
@@ -3065,11 +3103,13 @@ def _load_volatility_features_by_symbol(
 
     # Adjust the 20-day direction return; the vol/ATR gate itself stays on the
     # raw series (pre-existing ``compute_volatility_features`` behavior).
+    # Load a two-window lookback so trimming intraday rows that have no adj
+    # factor yet still leaves 21 factor-covered bars to compute the return.
     window_starts = []
     for symbol_rows in rows_by_symbol.values():
         ordered = sorted(symbol_rows, key=lambda row: str(row.get("trade_date") or ""))
         if len(ordered) >= 21:
-            start = str(ordered[-21].get("trade_date") or "")
+            start = str(ordered[max(0, len(ordered) - 42)].get("trade_date") or "")
             if start:
                 window_starts.append(start)
     adj_maps = _load_adj_factor_maps(
@@ -3080,6 +3120,7 @@ def _load_volatility_features_by_symbol(
     )
 
     out: Dict[str, Dict[str, Any]] = {}
+    neutral_fallbacks: List[str] = []
     for symbol, symbol_rows in rows_by_symbol.items():
         try:
             window = sorted(symbol_rows, key=lambda row: str(row.get("trade_date") or ""))[-320:]
@@ -3094,12 +3135,26 @@ def _load_volatility_features_by_symbol(
                     if adj_maps is None:
                         features["ret_20d"] = None
                     else:
+                        adj_map = adj_maps.get(symbol) or {}
                         features["ret_20d"] = _ret_20d_from_window(
-                            window, adj_maps.get(symbol) or {}
+                            _factor_covered_tail(window, adj_map), adj_map
                         )
+                    if features.get("ret_20d") is None:
+                        neutral_fallbacks.append(symbol)
                 out[symbol] = features
         except Exception:
             continue
+    if neutral_fallbacks:
+        # Audit the silent-degradation case: without a direction return the gate
+        # uses the neutral vol cap for these buys instead of their per-strategy
+        # after-drawdown / after-rally cap.
+        log.warning(
+            "live risk gate: no adjusted 20d return for %d/%d buy symbols (%s); "
+            "falling back to the neutral volatility cap",
+            len(neutral_fallbacks),
+            len(out),
+            ", ".join(sorted(neutral_fallbacks)[:5]),
+        )
     return out
 
 
