@@ -9042,12 +9042,13 @@ def test_load_volatility_features_adjusts_ret_20d_across_a_split():
 
     assert features["600000"]["ret_20d"] == 0.0
 
-def test_load_volatility_features_falls_back_to_neutral_when_factor_missing():
+def test_load_volatility_features_falls_back_to_neutral_when_factor_missing(caplog):
     price_rows = [{"symbol": "600000", "trade_date": f"202601{i+1:02d}", "open": 20.0, "high": 21.0, "low": 19.0, "close": 20.0} for i in range(20)]
     price_rows.append({"symbol": "600000", "trade_date": "20260121", "open": 10.0, "high": 10.5, "low": 9.5, "close": 10.0})
     # Factor source exists but has no row for the split date.
     adj_rows = [{"symbol": "600000", "trade_date": f"202601{i+1:02d}", "adj_factor": 1.0} for i in range(20)]
 
+    caplog.set_level("WARNING", logger=portfolio_plans.__name__)
     features = portfolio_plans._load_volatility_features_by_symbol(
         {
             "volume_price": _Collection(price_rows),
@@ -9058,6 +9059,52 @@ def test_load_volatility_features_falls_back_to_neutral_when_factor_missing():
     )
 
     assert features["600000"]["ret_20d"] is None
+    # The neutral-cap fallback must not be silent.
+    assert "neutral volatility cap" in caplog.text
+
+def test_load_volatility_features_skips_intraday_bar_without_adj_factor(caplog):
+    # Intraday the miniQMT bridge writes today's unfinished bar, while
+    # stock_adj_factor only syncs after the close (17:35). The direction return
+    # must come from the last 21 completed bars instead of collapsing to None.
+    price_rows = [
+        {
+            "symbol": "600000",
+            "trade_date": f"202601{i+1:02d}",
+            "open": 20.0,
+            "high": 21.0,
+            "low": 19.0,
+            "close": 20.0 + i * 0.5,
+        }
+        for i in range(21)
+    ]
+    price_rows.append(
+        {
+            "symbol": "600000",
+            "trade_date": "20260122",
+            "open": 15.0,
+            "high": 15.5,
+            "low": 14.5,
+            "close": 15.0,
+        }
+    )
+    adj_rows = [
+        {"symbol": "600000", "trade_date": f"202601{i+1:02d}", "adj_factor": 1.0}
+        for i in range(21)
+    ]
+
+    caplog.set_level("WARNING", logger=portfolio_plans.__name__)
+    features = portfolio_plans._load_volatility_features_by_symbol(
+        {
+            "volume_price": _Collection(price_rows),
+            "stock_adj_factor": _Collection(adj_rows),
+        },
+        ["600000"],
+        base_date="20260122",
+    )
+
+    expected = price_rows[20]["close"] / price_rows[0]["close"] - 1.0
+    assert features["600000"]["ret_20d"] == pytest.approx(expected)
+    assert "neutral volatility cap" not in caplog.text
 
 def test_load_volatility_features_falls_back_to_neutral_when_adj_source_missing():
     price_rows = [{"symbol": "600000", "trade_date": f"202601{i+1:02d}", "open": 20.0, "high": 21.0, "low": 19.0, "close": 20.0} for i in range(20)]
