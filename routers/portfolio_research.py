@@ -1123,6 +1123,9 @@ PRESET_PARAM_KEYS = {
     "cash_buffer",
     "initial_capital",
     "trailing_stop_pct",
+    # Exit policy is lineage identity (see shared.strategies.PLAN_PARAM_KEYS):
+    # a take-profit book is a different strategy from a hold-to-rebalance book.
+    "exit_policy",
     "candidate_pool_enabled",
     # weighted_score recipes (dimension -> weight). Added 2026-10-03 when
     # weighted publish was productized; existing growth_cycle presets never
@@ -2313,6 +2316,7 @@ LINEAGE_PARAM_KEYS = {
     "construction_mode",
     "max_industry_weight",
     "entry_vol_cap",
+    "exit_policy",
 }
 
 
