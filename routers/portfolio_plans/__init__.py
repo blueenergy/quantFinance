@@ -2842,6 +2842,21 @@ DEFAULT_LIVE_RISK_GATE: Dict[str, Any] = {
     "abnormal_intraday_range": True,
 }
 
+# A gate may split the vol cap by the stock's recent direction: high vol after a
+# deep drop (reversal) and high vol after a big rally (chase) are different risks.
+# See ``live_risk_gate.vol_after_drawdown_max`` / ``vol_after_rally_max``.
+DEFAULT_TREND_SPLIT_PCT: Dict[str, float] = {"drawdown": -10.0, "rally": 10.0}
+LIVE_RISK_GATE_KEYS = frozenset(
+    {
+        "vol_20d_annual_max",
+        "vol_after_drawdown_max",
+        "vol_after_rally_max",
+        "atr_pct_20d_max",
+        "abnormal_intraday_range",
+        "trend_split_pct",
+    }
+)
+
 
 def _resolve_live_risk_gate(params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Merge a plan's ``live_risk_gate`` over the global default gate.
@@ -2851,14 +2866,44 @@ def _resolve_live_risk_gate(params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     the global default, so strategies that never opt in behave exactly as before.
     ``abnormal_intraday_range`` is an execution-feasibility guard and should
     normally stay on even when the vol cap is relaxed.
+
+    Direction caps default to ``vol_20d_annual_max``: a strategy that only sets
+    the neutral cap keeps a single threshold in both directions. ``trend_split_pct``
+    thresholds are in **percent** (e.g. -10 means the prior 20-day return ≤ -10%).
     """
     gate = dict(DEFAULT_LIVE_RISK_GATE)
     override = (params or {}).get("live_risk_gate")
     if isinstance(override, dict):
-        for key in DEFAULT_LIVE_RISK_GATE:
+        for key in LIVE_RISK_GATE_KEYS:
             if key in override:
                 gate[key] = override[key]
+    if "vol_after_drawdown_max" not in gate:
+        gate["vol_after_drawdown_max"] = gate.get("vol_20d_annual_max")
+    if "vol_after_rally_max" not in gate:
+        gate["vol_after_rally_max"] = gate.get("vol_20d_annual_max")
+    split = dict(DEFAULT_TREND_SPLIT_PCT)
+    raw_split = gate.get("trend_split_pct")
+    if isinstance(raw_split, dict):
+        for key in DEFAULT_TREND_SPLIT_PCT:
+            if key in raw_split:
+                split[key] = raw_split[key]
+    gate["trend_split_pct"] = split
     return gate
+
+
+def _ret_20d_from_window(rows: List[Dict[str, Any]]) -> Optional[float]:
+    """Close-to-close 20-bar return (fraction) from ascending OHLCV rows."""
+    closes = []
+    for row in rows:
+        try:
+            close = float(row.get("close"))
+        except (TypeError, ValueError):
+            continue
+        if close > 0:
+            closes.append(close)
+    if len(closes) < 21:
+        return None
+    return closes[-1] / closes[-21] - 1.0
 
 
 def _load_volatility_features_by_symbol(
@@ -2902,7 +2947,10 @@ def _load_volatility_features_by_symbol(
         try:
             window = sorted(symbol_rows, key=lambda row: str(row.get("trade_date") or ""))[-320:]
             if window:
-                out[symbol] = compute_volatility_features(window)
+                features = compute_volatility_features(window)
+                if features:
+                    features["ret_20d"] = _ret_20d_from_window(window)
+                out[symbol] = features
         except Exception:
             continue
     return out
@@ -2914,8 +2962,21 @@ def _volatility_buy_blockers(
 ) -> List[str]:
     if not features:
         return []
-    resolved = gate or DEFAULT_LIVE_RISK_GATE
-    vol_cap = resolved.get("vol_20d_annual_max")
+    resolved = gate or _resolve_live_risk_gate(None)
+    split = resolved.get("trend_split_pct") or {}
+    drawdown_thr = float(split.get("drawdown", -10.0)) / 100.0
+    rally_thr = float(split.get("rally", 10.0)) / 100.0
+    prior = features.get("ret_20d")
+    if isinstance(prior, (int, float)):
+        if float(prior) <= drawdown_thr:
+            vol_cap = resolved.get("vol_after_drawdown_max")
+        elif float(prior) >= rally_thr:
+            vol_cap = resolved.get("vol_after_rally_max")
+        else:
+            vol_cap = resolved.get("vol_20d_annual_max")
+    else:
+        # No prior-return context: keep the neutral cap rather than guessing.
+        vol_cap = resolved.get("vol_20d_annual_max")
     atr_cap = resolved.get("atr_pct_20d_max")
     block_abnormal = bool(resolved.get("abnormal_intraday_range", True))
     blockers: List[str] = []

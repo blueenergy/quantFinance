@@ -338,9 +338,17 @@ def test_load_volatility_features_batches_queries_and_keeps_recent_window(monkey
     )
 
     assert volume_price.find_count == 1
-    assert features["000001.SZ"] == {"row_count": 320, "first_trade_date": "20240003"}
+    assert features["000001.SZ"] == {
+        "row_count": 320,
+        "first_trade_date": "20240003",
+        "ret_20d": 0.0,
+    }
     assert seen["000001.SZ"][-1] == "20240322"
-    assert features["000002.SZ"] == {"row_count": 1, "first_trade_date": "20240101"}
+    assert features["000002.SZ"] == {
+        "row_count": 1,
+        "first_trade_date": "20240101",
+        "ret_20d": None,
+    }
 
 
 def _sort_key(value):
