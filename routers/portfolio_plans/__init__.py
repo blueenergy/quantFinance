@@ -243,6 +243,9 @@ PLAN_SNAPSHOT_PARAM_KEYS = PLAN_PARAM_KEYS | {
     "regime_rule",
     "rebalance_band_pct",
     "min_trade_amount",
+    # Per-strategy live publish risk gate (vol/ATR caps). Operational, not
+    # lineage identity: it never enters params_hash.
+    "live_risk_gate",
 }
 DEFAULT_STRATEGY_TEMPLATES = (
     {
@@ -2828,8 +2831,34 @@ def _load_stock_guard_docs(data_collections: Dict[str, Any], symbols: List[str])
 
 
 # Live publish hard blocks for extreme single-stock volatility (annualized fraction).
+# These are the *global defaults*; a strategy may opt into its own gate via
+# ``params_snapshot.live_risk_gate`` (see ``_resolve_live_risk_gate``).
 VOL_LIVE_BLOCK_ANNUAL = 1.0
 VOL_LIVE_BLOCK_ATR_PCT = 0.15
+
+DEFAULT_LIVE_RISK_GATE: Dict[str, Any] = {
+    "vol_20d_annual_max": VOL_LIVE_BLOCK_ANNUAL,
+    "atr_pct_20d_max": VOL_LIVE_BLOCK_ATR_PCT,
+    "abnormal_intraday_range": True,
+}
+
+
+def _resolve_live_risk_gate(params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Merge a plan's ``live_risk_gate`` over the global default gate.
+
+    Only known keys are read. ``None`` means "no cap on this dimension"
+    (``vol_20d_annual_max: None`` disables the vol blocker); an absent key keeps
+    the global default, so strategies that never opt in behave exactly as before.
+    ``abnormal_intraday_range`` is an execution-feasibility guard and should
+    normally stay on even when the vol cap is relaxed.
+    """
+    gate = dict(DEFAULT_LIVE_RISK_GATE)
+    override = (params or {}).get("live_risk_gate")
+    if isinstance(override, dict):
+        for key in DEFAULT_LIVE_RISK_GATE:
+            if key in override:
+                gate[key] = override[key]
+    return gate
 
 
 def _load_volatility_features_by_symbol(
@@ -2879,17 +2908,32 @@ def _load_volatility_features_by_symbol(
     return out
 
 
-def _volatility_buy_blockers(features: Optional[Dict[str, Any]]) -> List[str]:
+def _volatility_buy_blockers(
+    features: Optional[Dict[str, Any]],
+    gate: Optional[Dict[str, Any]] = None,
+) -> List[str]:
     if not features:
         return []
+    resolved = gate or DEFAULT_LIVE_RISK_GATE
+    vol_cap = resolved.get("vol_20d_annual_max")
+    atr_cap = resolved.get("atr_pct_20d_max")
+    block_abnormal = bool(resolved.get("abnormal_intraday_range", True))
     blockers: List[str] = []
     vol_20 = features.get("vol_20d_annual")
     atr_pct_20 = features.get("atr_pct_20d")
-    if isinstance(vol_20, (int, float)) and float(vol_20) >= VOL_LIVE_BLOCK_ANNUAL:
+    if (
+        vol_cap is not None
+        and isinstance(vol_20, (int, float))
+        and float(vol_20) >= float(vol_cap)
+    ):
         blockers.append("extreme_volatility")
-    if isinstance(atr_pct_20, (int, float)) and float(atr_pct_20) >= VOL_LIVE_BLOCK_ATR_PCT:
+    if (
+        atr_cap is not None
+        and isinstance(atr_pct_20, (int, float))
+        and float(atr_pct_20) >= float(atr_cap)
+    ):
         blockers.append("extreme_atr_volatility")
-    if features.get("abnormal_range_flag"):
+    if block_abnormal and features.get("abnormal_range_flag"):
         blockers.append("abnormal_intraday_range")
     return blockers
 

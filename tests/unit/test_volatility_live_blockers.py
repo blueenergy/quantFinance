@@ -1,6 +1,9 @@
+from routers import portfolio_plans
 from routers.portfolio_plans import (
+    DEFAULT_LIVE_RISK_GATE,
     VOL_LIVE_BLOCK_ANNUAL,
     VOL_LIVE_BLOCK_ATR_PCT,
+    _resolve_live_risk_gate,
     _volatility_buy_blockers,
 )
 
@@ -25,3 +28,84 @@ def test_volatility_buy_blockers_none_when_normal():
         {"vol_20d_annual": 0.35, "atr_pct_20d": 0.05, "abnormal_range_flag": False}
     )
     assert blockers == []
+
+
+def test_resolve_live_risk_gate_defaults_when_absent():
+    assert _resolve_live_risk_gate(None) == DEFAULT_LIVE_RISK_GATE
+    assert _resolve_live_risk_gate({}) == DEFAULT_LIVE_RISK_GATE
+
+
+def test_resolve_live_risk_gate_merges_known_keys_only():
+    gate = _resolve_live_risk_gate(
+        {"live_risk_gate": {"vol_20d_annual_max": 1.5, "unknown_key": 9}}
+    )
+    assert gate["vol_20d_annual_max"] == 1.5
+    # Untouched dimensions keep the global default.
+    assert gate["atr_pct_20d_max"] == VOL_LIVE_BLOCK_ATR_PCT
+    assert gate["abnormal_intraday_range"] is True
+    assert "unknown_key" not in gate
+
+
+def test_live_risk_gate_relaxes_vol_cap_for_one_strategy():
+    gate = _resolve_live_risk_gate({"live_risk_gate": {"vol_20d_annual_max": 1.5}})
+    # 1.32 used to be blocked by the global 1.0 cap (the 12/7 raw5 episode).
+    assert "extreme_volatility" not in _volatility_buy_blockers(
+        {"vol_20d_annual": 1.32}, gate
+    )
+    assert "extreme_volatility" in _volatility_buy_blockers(
+        {"vol_20d_annual": 1.6}, gate
+    )
+
+
+def test_live_risk_gate_can_disable_vol_cap_but_keeps_execution_guards():
+    gate = _resolve_live_risk_gate({"live_risk_gate": {"vol_20d_annual_max": None}})
+    assert _volatility_buy_blockers({"vol_20d_annual": 2.5}, gate) == []
+    # ATR and the single-day abnormal-range guard are still execution-feasibility
+    # checks; they are not disabled by clearing only the vol cap.
+    assert "extreme_atr_volatility" in _volatility_buy_blockers(
+        {"atr_pct_20d": 0.2}, gate
+    )
+    assert "abnormal_intraday_range" in _volatility_buy_blockers(
+        {"abnormal_range_flag": True}, gate
+    )
+
+
+def test_partition_publishable_live_signals_forwards_plan_to_risk_report(monkeypatch):
+    captured = {}
+
+    def fake_build(**kwargs):
+        captured.update(kwargs)
+        return {"items": [], "blocked_count": 0}
+
+    monkeypatch.setattr(portfolio_plans, "_build_live_publish_risk_report", fake_build)
+    from routers.portfolio_plans.publishing import _partition_publishable_live_signals
+
+    _partition_publishable_live_signals(
+        finance_collections={},
+        data_collections={},
+        account={},
+        signals=[],
+        user_id="u",
+        plan={"plan_id": "p", "params_snapshot": {"live_risk_gate": {"vol_20d_annual_max": 1.5}}},
+    )
+    assert captured["plan"]["plan_id"] == "p"
+
+
+def test_plan_live_risk_gate_prefers_snapshot_and_falls_back_to_override():
+    from routers.portfolio_plans.publishing import _plan_live_risk_gate
+
+    snapshot_gate = _plan_live_risk_gate(
+        {"params_snapshot": {"live_risk_gate": {"vol_20d_annual_max": 1.5}}}
+    )
+    assert snapshot_gate["vol_20d_annual_max"] == 1.5
+
+    fallback_gate = _plan_live_risk_gate(
+        {
+            "params_snapshot": {},
+            "params_override": {"live_risk_gate": {"vol_20d_annual_max": None}},
+        }
+    )
+    assert fallback_gate["vol_20d_annual_max"] is None
+
+    default_gate = _plan_live_risk_gate({})
+    assert default_gate["vol_20d_annual_max"] == VOL_LIVE_BLOCK_ANNUAL
