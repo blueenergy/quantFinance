@@ -3669,8 +3669,49 @@ def test_publish_live_signals_partial_renormalizes_surviving_buys(monkeypatch):
     assert items["000001"]["delta_shares"] == 0
     plan = collections["portfolio_trade_plans"].docs[0]
     assert plan["reprice_summary"]["renormalize"]["applied"] is True
+    # The preview rows and the top-level signals must show the final sizes too.
+    preview = {row["symbol"]: row for row in plan["reprice_summary"]["items"]}
+    assert preview["600000"]["new_target_shares"] == 1600
+    assert preview["600000"]["new_delta_shares"] == 1600
+    assert preview["000001"]["new_delta_shares"] == 0
+    assert plan["reprice_summary"]["turnover_drift_pct"] < 0
+    published = {row["symbol"]: row for row in data["signals"]}
+    assert published["600000"]["size"] == 1600
     ops = [row for row in collections["portfolio_plan_operation_logs"].docs if row.get("operation_type") == "publish_renormalize"]
     assert ops and ops[0]["payload"]["redistributed_amount"] == 18000.0
+
+
+def test_publish_live_signals_partial_capped_back_still_persists_skipped_hold(monkeypatch):
+    collections = _partial_publish_collections()
+    finance = _finance_collections()
+    # The cap rounds the survivor's redistributed target straight back to its
+    # original 100 shares, so renormalize reports applied=False. The blocked buy
+    # was never published, so its plan item must still be persisted as hold.
+    finance["securities_accounts"].docs[0]["risk_limits"]["max_order_amount"] = 1200
+    monkeypatch.setattr(portfolio_plans, "get_trading_db_collections", lambda: collections)
+    monkeypatch.setattr(portfolio_plans, "get_db_collections", lambda: finance)
+    monkeypatch.setattr(portfolio_plans, "get_data_db", _data_collections)
+
+    response = asyncio.run(
+        portfolio_plans.publish_portfolio_plan_live_signals(
+            "plan-user-1",
+            portfolio_plans.PublishLiveSignalsRequest(
+                securities_account_id="acct-1", dry_run=False, allow_partial=True
+            ),
+            current_user={"id": "user-1"},
+        )
+    )
+
+    data = response["data"]
+    assert data["renormalize"]["applied"] is False
+    assert [doc["symbol"] for doc in finance["trade_signals"].docs] == ["600000"]
+    assert finance["trade_signals"].docs[0]["size"] == 100
+    items = {row["symbol"]: row for row in collections["portfolio_trade_plan_items"].docs}
+    assert items["000001"]["action"] == "hold"
+    assert items["000001"]["target_shares"] == 0
+    assert items["000001"]["delta_shares"] == 0
+    assert items["600000"]["action"] == "buy"
+    assert items["600000"]["delta_shares"] == 100
 
 
 def test_publish_live_signals_partial_skips_renormalize_after_a_buy_published(monkeypatch):
@@ -3684,6 +3725,7 @@ def test_publish_live_signals_partial_skips_renormalize_after_a_buy_published(mo
             "user_id": "user-1",
             "plan_id": "plan-user-1",
             "action": "buy",
+            "mode": "live",
             "status": "filled",
         }
     )
@@ -9308,3 +9350,58 @@ def test_publish_live_signals_ignores_control_account_when_no_live_signals(monke
 
     assert response["success"] is True
     assert response["data"]["signals"][0]["securities_account_id"] == "acct-1"
+
+
+def _publish_partial_with_prior_buy(monkeypatch, prior_buy):
+    collections = _partial_publish_collections()
+    finance = _finance_collections()
+    finance["trade_signals"].docs.append(prior_buy)
+    monkeypatch.setattr(portfolio_plans, "get_trading_db_collections", lambda: collections)
+    monkeypatch.setattr(portfolio_plans, "get_db_collections", lambda: finance)
+    monkeypatch.setattr(portfolio_plans, "get_data_db", _data_collections)
+    response = asyncio.run(
+        portfolio_plans.publish_portfolio_plan_live_signals(
+            "plan-user-1",
+            portfolio_plans.PublishLiveSignalsRequest(
+                securities_account_id="acct-1", dry_run=False, allow_partial=True
+            ),
+            current_user={"id": "user-1"},
+        )
+    )
+    return response["data"], finance
+
+
+def test_publish_skips_renormalize_when_prior_buy_is_partial_cancelled(monkeypatch):
+    # partial_cancelled means partially filled then cancelled: money is already
+    # out, so a retry must not re-amplify the survivors.
+    data, finance = _publish_partial_with_prior_buy(
+        monkeypatch,
+        {
+            "order_id": "prior",
+            "user_id": "user-1",
+            "plan_id": "plan-user-1",
+            "action": "buy",
+            "mode": "live",
+            "status": "partial_cancelled",
+            "filled_qty": 100,
+        },
+    )
+    assert data["renormalize"]["applied"] is False
+    assert finance["trade_signals"].docs[-1]["size"] == 100
+
+
+def test_publish_skips_renormalize_when_cancelled_buy_has_a_fill(monkeypatch):
+    data, finance = _publish_partial_with_prior_buy(
+        monkeypatch,
+        {
+            "order_id": "prior",
+            "user_id": "user-1",
+            "plan_id": "plan-user-1",
+            "action": "buy",
+            "mode": "live",
+            "status": "cancelled",
+            "filled_qty": 50,
+        },
+    )
+    assert data["renormalize"]["applied"] is False
+    assert finance["trade_signals"].docs[-1]["size"] == 100

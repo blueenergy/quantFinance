@@ -1138,6 +1138,47 @@ async def live_rebalance_portfolio(
     }
 
 
+def _refresh_reprice_summary_after_renormalize(
+    summary: Dict[str, Any],
+    items: List[Dict[str, Any]],
+    *,
+    int_value,
+    numeric,
+) -> Dict[str, Any]:
+    """Rewrite the reprice preview rows to the post-renormalization sizes.
+
+    The summary was built before blocked buys were redistributed, so its
+    ``new_target_shares`` / ``new_delta_shares`` and turnover drift no longer
+    match the signals that will actually be published (and persisted).
+    """
+    by_symbol = {str(item.get("symbol")): item for item in items}
+    rows = list(summary.get("items") or [])
+    old_turnover = 0.0
+    new_turnover = 0.0
+    for row in rows:
+        item = by_symbol.get(str(row.get("symbol")))
+        if item is None:
+            continue
+        price = (
+            numeric(item.get("estimated_price"))
+            or numeric(row.get("new_estimated_price"))
+            or numeric(row.get("old_estimated_price"))
+        )
+        old_delta = int_value(row.get("old_delta_shares"))
+        new_delta = int_value(item.get("delta_shares"))
+        if price > 0:
+            old_turnover += abs(old_delta * price)
+            new_turnover += abs(new_delta * price)
+        row["new_target_shares"] = int_value(item.get("target_shares"))
+        row["new_delta_shares"] = new_delta
+        row["estimated_amount"] = item.get("estimated_amount")
+        row["blockers"] = item.get("blockers") or []
+    if old_turnover > 0:
+        summary["turnover_drift_pct"] = (new_turnover - old_turnover) / old_turnover * 100.0
+    summary["items"] = rows
+    return summary
+
+
 def _persist_repriced_plan_items(
     trading_collections: Dict[str, Any],
     *,
@@ -1167,6 +1208,10 @@ def _persist_repriced_plan_items(
             "estimated_price_at_approval": item.get("estimated_price"),
             "updated_at": now,
         }
+        if item.get("renormalized_from_shares") is not None:
+            set_fields["renormalized_from_shares"] = _int_value(
+                item.get("renormalized_from_shares")
+            )
         if existing and not existing.get("estimated_price_at_generation"):
             set_fields["estimated_price_at_generation"] = existing.get("estimated_price")
         trading_collections["portfolio_trade_plan_items"].update_one(query, {"$set": set_fields})
@@ -1404,9 +1449,8 @@ def publish_portfolio_plan_live_signals(
 
     partial = bool(skipped_by_risk) and bool(publish_new_signals)
     # A partial publish drops blocked buys *after* the plan was sized. Re-spread
-    # their budget across the surviving buys so the lineage stays near
-    # ``equity * (1 - cash_buffer)`` instead of parking 20-40% of the book in
-    # cash. Skipped buys are reset to current shares, so this is also what keeps
+    # their budget across the surviving buys so the freed cash is not parked
+    # idle. Skipped buys are reset to current shares, so this is also what keeps
     # a manual plan from recording them as acted. Only run on a first publish
     # (no existing signals) so a retry cannot emit a second, differently sized
     # order under a new order_id.
@@ -1421,11 +1465,25 @@ def publish_portfolio_plan_live_signals(
                 "user_id": user_id,
                 "plan_id": plan_id,
                 "action": "buy",
-                # A fully rejected/cancelled prior buy deployed nothing, so a retry
-                # may still renormalize; anything else means money is already out.
-                "status": {
-                    "$nin": ["rejected", "cancelled", "canceled", "partial_cancelled", "failed"]
-                },
+                # Only a published live buy should disable renormalization;
+                # mirror ``active_signal_query_for_order_ids`` and stay robust
+                # to any non-live row that may share the same plan_id.
+                "mode": "live",
+                # A buy may have deployed money even when it is not "filled":
+                # ``partial_cancelled`` means partially filled then cancelled,
+                # and a cancelled row can still carry a partial fill. Treat any
+                # non-zero fill as already out; only a truly zero-fill
+                # rejection/cancel is safe to retry.
+                "$or": [
+                    {
+                        "status": {
+                            "$nin": ["rejected", "cancelled", "canceled", "failed"]
+                        }
+                    },
+                    {"filled_qty": {"$gt": 0}},
+                    {"filled_size": {"$gt": 0}},
+                    {"filled_quantity": {"$gt": 0}},
+                ],
             }
         )
     if (
@@ -1439,12 +1497,22 @@ def publish_portfolio_plan_live_signals(
         total_assets = _numeric(
             account_snapshot.get("total_assets") or account_snapshot.get("total_asset")
         )
+        # Same basis the risk re-check uses: account position market value, so
+        # the per-name cap does not overstate headroom on an existing position.
+        positions_by_key = _pp._position_snapshots_by_symbol(
+            finance_collections, signals=new_signals, user_id=user_id
+        )
+        current_market_value_by_symbol: Dict[str, float] = {}
+        for (acct_id, position_symbol), position in positions_by_key.items():
+            if acct_id and acct_id != securities_account_id:
+                continue
+            current_market_value_by_symbol[_symbol_key(position_symbol)] = _numeric(
+                position.get("market_value")
+            )
         updated_items, renormalize_summary = renormalize_partial_buy_items(
             items=repriced_items,
             skipped_items=skipped_by_risk,
             lot_size=lot_size,
-            equity=plan_equity,
-            cash_buffer=_numeric(params_snapshot.get("cash_buffer", 0.03)),
             max_order_amount=_numeric(
                 risk_limits.get("max_order_amount") or account.get("max_order_amount"),
                 float("inf"),
@@ -1453,13 +1521,35 @@ def publish_portfolio_plan_live_signals(
                 risk_limits.get("max_position_pct") or account.get("max_position_pct")
             ),
             total_assets=total_assets,
-            current_market_value_by_symbol={},
+            current_market_value_by_symbol=current_market_value_by_symbol,
             redistributable_blockers=_SYMBOL_INTRINSIC_BLOCKERS,
             budget_blockers=_BUDGET_BLOCKERS,
             int_value=_int_value,
             numeric=_numeric,
             symbol_key=_symbol_key,
         )
+        # Blocked buys are pinned to ``hold`` on every renormalize exit path.
+        # Keep that even when the redistribution itself does not apply (no freed
+        # budget, no survivor, everything capped back, or a failed risk
+        # re-check); otherwise the persisted plan keeps showing an unexecuted
+        # ``buy`` target for an order that was never published.
+        skipped_buy_keys = {
+            _symbol_key(row.get("symbol"))
+            for row in skipped_by_risk
+            if str(row.get("action") or "buy") == "buy"
+        }
+        hold_by_symbol = {
+            _symbol_key(item.get("symbol")): item
+            for item in updated_items
+            if str(item.get("action") or "") == "hold"
+            and _symbol_key(item.get("symbol")) in skipped_buy_keys
+        }
+        if hold_by_symbol:
+            repriced_items = [
+                hold_by_symbol.get(_symbol_key(item.get("symbol")), item)
+                for item in repriced_items
+            ]
+            items = repriced_items
         if renormalize_summary.get("applied"):
             skipped_keys = {
                 (_symbol_key(row.get("symbol")), str(row.get("action") or ""))
@@ -1504,8 +1594,15 @@ def publish_portfolio_plan_live_signals(
                 }
             else:
                 items = repriced_items = updated_items
+                signals = rebuilt_signals
                 new_signals = rebuilt_signals
                 publish_new_signals = rebuilt_signals
+                reprice_summary = _refresh_reprice_summary_after_renormalize(
+                    reprice_summary,
+                    updated_items,
+                    int_value=_int_value,
+                    numeric=_numeric,
+                )
                 merged_items = list(recheck["items"]) + list(skipped_by_risk)
                 merged_items.sort(
                     key=lambda row: (

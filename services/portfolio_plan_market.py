@@ -573,8 +573,6 @@ def renormalize_partial_buy_items(
     items: List[Dict[str, Any]],
     skipped_items: List[Dict[str, Any]],
     lot_size: int,
-    equity: float,
-    cash_buffer: float,
     max_order_amount: Optional[float],
     max_position_pct: Optional[float],
     total_assets: Optional[float],
@@ -587,11 +585,10 @@ def renormalize_partial_buy_items(
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Redistribute the buy budget freed by risk-skipped symbols.
 
-    A partial live publish drops blocked buys *after* the plan was sized at
-    ``equity * (1 - cash_buffer)``. Without this step the freed budget stays in
-    cash and the lineage runs persistently under-invested. Here the surviving
-    buy items are scaled up pro-rata, snapped to board lots, and capped by the
-    per-order and per-position limits. Skipped buy items are reset to their
+    A partial live publish drops blocked buys *after* the plan was sized. Without
+    this step the freed budget stays in cash and the lineage runs persistently
+    under-invested. Here the surviving buy items are scaled up pro-rata, snapped
+    to board lots, and capped by the per-order and per-position limits. Skipped buy items are reset to their
     current shares so they are neither republished nor recorded as acted.
 
     Only *symbol-intrinsic* blockers free budget. Symbols dropped for a budget
@@ -602,7 +599,9 @@ def renormalize_partial_buy_items(
     budget = {str(x) for x in (budget_blockers or ())}
     working = [dict(item) for item in items]
     by_symbol: Dict[str, Dict[str, Any]] = {
-        symbol_key(item.get("symbol")): item for item in working
+        symbol_key(item.get("symbol")): item
+        for item in working
+        if str(item.get("action") or "buy") == "buy"
     }
 
     skipped_buys: Dict[str, Dict[str, Any]] = {}
@@ -618,6 +617,20 @@ def renormalize_partial_buy_items(
             if amount <= 0:
                 amount = abs(numeric(row.get("size")) * numeric(row.get("price")))
             redistributable_amount += amount
+
+    # Every skipped buy keeps its current shares: not republished, not marked
+    # acted. Do this before any early return below so the caller can persist the
+    # ``hold`` rows even when no budget can be redistributed (budget blockers,
+    # no survivor, or an all-capped renormalize).
+    for key in skipped_buys:
+        item = by_symbol.get(key)
+        if not item:
+            continue
+        current = int_value(item.get("current_shares"))
+        item["target_shares"] = current
+        item["delta_shares"] = 0
+        item["estimated_amount"] = None
+        item["action"] = "hold"
 
     summary: Dict[str, Any] = {
         "applied": False,
@@ -647,14 +660,14 @@ def renormalize_partial_buy_items(
         return working, summary
 
     lot = max(1, int(lot_size or 1))
+    # The reprice step already cash-capped the original buy total (plan cash +
+    # sell proceeds); redistributing a symbol-intrinsic skip restores exactly
+    # that total, so there is no separate equity-based cap here (it would
+    # double-count existing holdings). The post-renormalize risk re-check is the
+    # final guard on account cash and per-name limits.
     target_total = current_amount + redistributable_amount
-    if equity and float(equity) > 0:
-        buffer = numeric(cash_buffer) if cash_buffer is not None else 1.0
-        cap_total = float(equity) * max(0.0, 1.0 - buffer)
-        if cap_total > current_amount:
-            target_total = min(target_total, cap_total)
     if target_total <= current_amount:
-        summary["reason"] = "budget_cap_reached"
+        summary["reason"] = "nothing_to_redistribute"
         return working, summary
 
     scale = target_total / current_amount
@@ -687,10 +700,12 @@ def renormalize_partial_buy_items(
             and total_assets
             and float(total_assets) > 0
         ):
-            headroom = (
-                float(max_position_pct) / 100.0 * float(total_assets)
-                - numeric(mv_by_symbol.get(symbol_key(symbol)))
-            )
+            existing_mv = numeric(mv_by_symbol.get(symbol_key(symbol)))
+            if existing_mv <= 0 and current > 0:
+                # Position snapshot lacks market_value: fall back to the
+                # lineage's own book so the cap is not computed against zero.
+                existing_mv = current * price
+            headroom = float(max_position_pct) / 100.0 * float(total_assets) - existing_mv
             cap_values.append(max(0.0, headroom))
         if cap_values:
             max_shares = int(min(cap_values) // price)
@@ -713,17 +728,6 @@ def renormalize_partial_buy_items(
             set([*(item.get("warnings") or []), "renormalized"])
         )
         redistributed += (new_delta - old_delta) * price
-
-    # Every skipped buy keeps its current shares: not republished, not marked acted.
-    for key in skipped_buys:
-        item = by_symbol.get(key)
-        if not item:
-            continue
-        current = int_value(item.get("current_shares"))
-        item["target_shares"] = current
-        item["delta_shares"] = 0
-        item["estimated_amount"] = None
-        item["action"] = "hold"
 
     new_total = sum(
         int_value(item.get("delta_shares")) * numeric(item.get("estimated_price"))
