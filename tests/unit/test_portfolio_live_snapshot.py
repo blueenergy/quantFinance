@@ -843,3 +843,46 @@ def test_rebuild_live_snapshot_does_not_double_count_attributed_fill():
     # 200 bought - 100 attributed sell = 100 shares, not 0.
     rows = [row for row in doc["positions"] if row["symbol"] == "000001.SZ"]
     assert rows and int(rows[0]["shares"]) == 100
+
+
+def test_rebuild_live_snapshot_prefers_sync_enabled_subaccount_table():
+    """An onboarded subaccount's table wins; book cash still comes from the replay."""
+    trading = _trading_collections()
+    finance = _finance_collections()
+    plan = trading["portfolio_trade_plans"].docs[0]
+    trading["portfolio_subaccounts"] = _Collection(
+        [{"subaccount_id": "sa_a", "legacy_params_hash": "hx", "user_id": "user-1", "sync_enabled": True}]
+    )
+    trading["portfolio_subaccount_positions"] = _Collection(
+        [
+            {"subaccount_id": "sa_a", "symbol": "000001.SZ", "shares": 700, "avg_cost": 10.5},
+            {"subaccount_id": "sa_a", "symbol": "600900.SH", "shares": 100, "avg_cost": 30.0},
+        ]
+    )
+
+    doc = rebuild_live_snapshot(trading, finance, plan, "user-1", reason="table")
+
+    rows = {row["symbol"]: row for row in doc["positions"]}
+    assert set(rows) == {"000001.SZ", "600900.SH"}
+    assert rows["000001.SZ"]["shares"] == 700
+    assert rows["600900.SH"]["cost_basis"] == 3000.0
+    # cash unaffected by the table (replay: 1,000,000 - 100*10)
+    assert doc["book_equity"]["cash"] == 999_000.0
+
+
+def test_rebuild_live_snapshot_ignores_table_when_not_enabled():
+    trading = _trading_collections()
+    finance = _finance_collections()
+    plan = trading["portfolio_trade_plans"].docs[0]
+    trading["portfolio_subaccounts"] = _Collection(
+        [{"subaccount_id": "sa_b", "legacy_params_hash": "hx", "user_id": "user-1"}]
+    )
+    trading["portfolio_subaccount_positions"] = _Collection(
+        [{"subaccount_id": "sa_b", "symbol": "600900.SH", "shares": 999, "avg_cost": 1.0}]
+    )
+
+    doc = rebuild_live_snapshot(trading, finance, plan, "user-1", reason="replay")
+
+    rows = {row["symbol"]: row for row in doc["positions"]}
+    assert set(rows) == {"000001.SZ"}
+    assert rows["000001.SZ"]["shares"] == 100

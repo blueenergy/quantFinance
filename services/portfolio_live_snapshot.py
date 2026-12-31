@@ -162,6 +162,54 @@ def _replay_executions_with_attributions(
     return group_executions_by_order(_merge_book_attributions(list(grouped_executions), attributed, params_hash))
 
 
+def _subaccount_table_positions(
+    trading_collections: Dict[str, Any],
+    *,
+    user_id: str,
+    params_hash: str,
+) -> Optional[List[Dict[str, Any]]]:
+    """Structurally identical positions from ``portfolio_subaccount_positions``.
+
+    Returns ``None`` unless the lineage has a ``sync_enabled`` subaccount row,
+    so lineages that are not onboarded keep replaying their executions. For an
+    onboarded subaccount the table is authoritative: it is seeded from
+    broker-verified holdings and kept current by the position sync, while the
+    replay only sees fills that carry a signal or a book attribution.
+    """
+    subaccounts = (trading_collections or {}).get("portfolio_subaccounts")
+    positions_coll = (trading_collections or {}).get("portfolio_subaccount_positions")
+    if subaccounts is None or positions_coll is None:
+        return None
+    row = subaccounts.find_one(
+        {"legacy_params_hash": params_hash, "user_id": user_id},
+        {"_id": 0, "subaccount_id": 1, "sync_enabled": 1},
+    )
+    if not row:
+        row = subaccounts.find_one(
+            {"legacy_params_hash": params_hash}, {"_id": 0, "subaccount_id": 1, "sync_enabled": 1}
+        )
+    if not row or not row.get("sync_enabled"):
+        return None
+    out: List[Dict[str, Any]] = []
+    for pos in positions_coll.find({"subaccount_id": row["subaccount_id"]}, {"_id": 0}):
+        symbol = str(pos.get("symbol") or "").strip()
+        shares = int(pos.get("shares") or 0)
+        if not symbol or shares <= 0:
+            continue
+        avg_cost = _numeric(pos.get("avg_cost"))
+        out.append(
+            {
+                "symbol": symbol,
+                "name": pos.get("name") or "",
+                "shares": shares,
+                "avg_cost": round(avg_cost, 4),
+                "cost_basis": round(avg_cost * shares, 2),
+                "realized_pnl": 0.0,
+            }
+        )
+    return out
+
+
 def rebuild_live_snapshot(
     trading_collections: Dict[str, Any],
     finance_collections: Dict[str, Any],
@@ -203,6 +251,12 @@ def rebuild_live_snapshot(
         _replay_executions_with_attributions(grouped, finance_collections, user_id=user_id, params_hash=params_hash),
         name_map=name_map,
     )
+    replay_positions = positions
+    table_positions = _subaccount_table_positions(
+        trading_collections, user_id=user_id, params_hash=params_hash
+    )
+    if table_positions is not None:
+        positions = table_positions
 
     account_executions = fetch_account_level_executions(
         finance_collections,
@@ -212,8 +266,12 @@ def rebuild_live_snapshot(
     account_positions = _structural_account_positions(account_executions)
 
     initial_capital = _lineage_initial_capital(plan)
-    total_realized = sum(_numeric(row.get("realized_pnl")) for row in positions)
-    total_cost_basis = sum(_numeric(row.get("cost_basis")) for row in positions if int(row.get("shares") or 0) > 0)
+    # Book cash stays on the replay: the subaccount table carries shares/cost but
+    # not realised P&L, so mixing it in here would fabricate cash.
+    total_realized = sum(_numeric(row.get("realized_pnl")) for row in replay_positions)
+    total_cost_basis = sum(
+        _numeric(row.get("cost_basis")) for row in replay_positions if int(row.get("shares") or 0) > 0
+    )
     cash = initial_capital + total_realized - total_cost_basis
 
     now = datetime.utcnow()
