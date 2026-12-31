@@ -243,6 +243,9 @@ PLAN_SNAPSHOT_PARAM_KEYS = PLAN_PARAM_KEYS | {
     "regime_rule",
     "rebalance_band_pct",
     "min_trade_amount",
+    # Per-strategy live publish risk gate (vol/ATR caps). Operational, not
+    # lineage identity: it never enters params_hash.
+    "live_risk_gate",
 }
 DEFAULT_STRATEGY_TEMPLATES = (
     {
@@ -2828,8 +2831,200 @@ def _load_stock_guard_docs(data_collections: Dict[str, Any], symbols: List[str])
 
 
 # Live publish hard blocks for extreme single-stock volatility (annualized fraction).
+# These are the *global defaults*; a strategy may opt into its own gate via
+# ``params_snapshot.live_risk_gate`` (see ``_resolve_live_risk_gate``).
 VOL_LIVE_BLOCK_ANNUAL = 1.0
 VOL_LIVE_BLOCK_ATR_PCT = 0.15
+
+DEFAULT_LIVE_RISK_GATE: Dict[str, Any] = {
+    "vol_20d_annual_max": VOL_LIVE_BLOCK_ANNUAL,
+    "atr_pct_20d_max": VOL_LIVE_BLOCK_ATR_PCT,
+    "abnormal_intraday_range": True,
+}
+
+# A gate may split the vol cap by the stock's recent direction: high vol after a
+# deep drop (reversal) and high vol after a big rally (chase) are different risks.
+# See ``live_risk_gate.vol_after_drawdown_max`` / ``vol_after_rally_max``.
+DEFAULT_TREND_SPLIT_PCT: Dict[str, float] = {"drawdown": -10.0, "rally": 10.0}
+LIVE_RISK_GATE_KEYS = frozenset(
+    {
+        "vol_20d_annual_max",
+        "vol_after_drawdown_max",
+        "vol_after_rally_max",
+        "atr_pct_20d_max",
+        "abnormal_intraday_range",
+        "trend_split_pct",
+    }
+)
+
+
+def _coerce_gate_cap(value: Any, default: Any) -> Any:
+    """Parse a gate cap: None disables it, invalid values fall back to *default*."""
+    if value is None:
+        return None
+    try:
+        cap = float(value)
+    except (TypeError, ValueError):
+        return default
+    if cap != cap or cap <= 0:  # NaN or non-positive
+        return default
+    return cap
+
+
+def _coerce_gate_split(value: Any, default: float) -> float:
+    try:
+        split = float(value)
+    except (TypeError, ValueError):
+        return default
+    if math.isnan(split) or math.isinf(split):
+        # ``inf`` would make every name match the drawdown branch; NaN breaks
+        # both comparisons. Treat either as an unset threshold.
+        return default
+    return split
+
+
+def _resolve_live_risk_gate(params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Merge a plan's ``live_risk_gate`` over the global default gate.
+
+    Only known keys are read. ``None`` means "no cap on this dimension"
+    (``vol_20d_annual_max: None`` disables the vol blocker); an absent key keeps
+    the global default, so strategies that never opt in behave exactly as before.
+    ``abnormal_intraday_range`` is an execution-feasibility guard and should
+    normally stay on even when the vol cap is relaxed.
+
+    Direction caps default to ``vol_20d_annual_max``: a strategy that only sets
+    the neutral cap keeps a single threshold in both directions. ``trend_split_pct``
+    thresholds are in **percent** (e.g. -10 means the prior 20-day return ≤ -10%).
+    """
+    raw_override = (params or {}).get("live_risk_gate")
+    override = raw_override if isinstance(raw_override, dict) else {}
+    gate = dict(DEFAULT_LIVE_RISK_GATE)
+    for key in LIVE_RISK_GATE_KEYS:
+        if key in override:
+            gate[key] = override[key]
+
+    # Config is data (activation params_override); coerce here so a bad value
+    # falls back to the default instead of raising ValueError on the publish
+    # hot path. ``None`` still means "disable this dimension".
+    gate["vol_20d_annual_max"] = _coerce_gate_cap(
+        gate.get("vol_20d_annual_max"), VOL_LIVE_BLOCK_ANNUAL
+    )
+    gate["atr_pct_20d_max"] = _coerce_gate_cap(
+        gate.get("atr_pct_20d_max"), VOL_LIVE_BLOCK_ATR_PCT
+    )
+    if not isinstance(gate.get("abnormal_intraday_range"), bool):
+        gate["abnormal_intraday_range"] = True
+    neutral_cap = gate["vol_20d_annual_max"]
+    gate["vol_after_drawdown_max"] = (
+        _coerce_gate_cap(override["vol_after_drawdown_max"], neutral_cap)
+        if "vol_after_drawdown_max" in override
+        else neutral_cap
+    )
+    gate["vol_after_rally_max"] = (
+        _coerce_gate_cap(override["vol_after_rally_max"], neutral_cap)
+        if "vol_after_rally_max" in override
+        else neutral_cap
+    )
+
+    split = dict(DEFAULT_TREND_SPLIT_PCT)
+    raw_split = override.get("trend_split_pct")
+    if isinstance(raw_split, dict):
+        for key, fallback in DEFAULT_TREND_SPLIT_PCT.items():
+            if key in raw_split:
+                split[key] = _coerce_gate_split(raw_split[key], fallback)
+    if split["drawdown"] > split["rally"]:
+        # Inverted thresholds would apply the rally cap to drops and vice versa.
+        split = dict(DEFAULT_TREND_SPLIT_PCT)
+    gate["trend_split_pct"] = split
+    return gate
+
+
+def _ret_20d_from_window(
+    rows: List[Dict[str, Any]],
+    adj_by_date: Optional[Dict[str, float]] = None,
+) -> Optional[float]:
+    """Close-to-close 20-bar return (fraction) from ascending OHLCV rows.
+
+    ``volume_price`` is unadjusted, so a split/dividend inside the window reads
+    as a deep drop and would wrongly relax the direction gate. When
+    ``adj_by_date`` (trade_date -> cumulative adj factor) is given, prices are
+    multiplied through it. A date missing a factor returns ``None`` so the caller
+    falls back to the neutral cap instead of guessing a direction.
+    """
+    # Only the last 21 bars matter; the adj-factor map is loaded for exactly
+    # this span, so walking the full 320-bar window would falsely report a
+    # missing factor and disable the direction split.
+    if len(rows) < 21:
+        return None
+    closes = []
+    for row in rows[-21:]:
+        try:
+            close = float(row.get("close"))
+        except (TypeError, ValueError):
+            continue
+        if close <= 0:
+            continue
+        if adj_by_date is not None:
+            try:
+                factor = float(adj_by_date.get(str(row.get("trade_date"))))
+            except (TypeError, ValueError):
+                return None
+            if factor <= 0:
+                return None
+            close *= factor
+        closes.append(close)
+    if len(closes) < 21:
+        return None
+    return closes[-1] / closes[-21] - 1.0
+
+
+def _load_adj_factor_maps(
+    data_collections: Dict[str, Any],
+    symbols: List[str],
+    start_date: Optional[str],
+    end_date: Optional[str],
+) -> Optional[Dict[str, Dict[str, float]]]:
+    """Cumulative adj factor per symbol (trade_date -> factor) over a window.
+
+    Returns ``None`` when the factor source is unavailable or the query fails,
+    so callers drop the direction context (``ret_20d = None`` -> neutral cap)
+    instead of computing a raw return that a split/dividend would distort. A
+    sparse map is returned otherwise; a missing date makes
+    ``_ret_20d_from_window`` return ``None`` (neutral cap).
+    """
+    try:
+        coll = data_collections.get("stock_adj_factor")
+    except AttributeError:
+        return None
+    if coll is None or not symbols:
+        return None
+    query: Dict[str, Any] = {"symbol": {"$in": list(symbols)}}
+    date_query: Dict[str, Any] = {}
+    if start_date:
+        date_query["$gte"] = start_date
+    if end_date:
+        date_query["$lte"] = end_date
+    if date_query:
+        query["trade_date"] = date_query
+    try:
+        rows = coll.find(
+            query,
+            {"_id": 0, "symbol": 1, "trade_date": 1, "adj_factor": 1},
+        )
+    except Exception:
+        return None
+    maps: Dict[str, Dict[str, float]] = defaultdict(dict)
+    try:
+        for row in rows:
+            try:
+                factor = float(row.get("adj_factor"))
+            except (TypeError, ValueError):
+                continue
+            if factor > 0:
+                maps[str(row.get("symbol"))][str(row.get("trade_date"))] = factor
+    except Exception:
+        return None
+    return dict(maps)
 
 
 def _load_volatility_features_by_symbol(
@@ -2868,28 +3063,85 @@ def _load_volatility_features_by_symbol(
         if symbol in symbol_set:
             rows_by_symbol[symbol].append(row)
 
+    # Adjust the 20-day direction return; the vol/ATR gate itself stays on the
+    # raw series (pre-existing ``compute_volatility_features`` behavior).
+    window_starts = []
+    for symbol_rows in rows_by_symbol.values():
+        ordered = sorted(symbol_rows, key=lambda row: str(row.get("trade_date") or ""))
+        if len(ordered) >= 21:
+            start = str(ordered[-21].get("trade_date") or "")
+            if start:
+                window_starts.append(start)
+    adj_maps = _load_adj_factor_maps(
+        data_collections,
+        sorted(rows_by_symbol),
+        min(window_starts) if window_starts else None,
+        as_of,
+    )
+
     out: Dict[str, Dict[str, Any]] = {}
     for symbol, symbol_rows in rows_by_symbol.items():
         try:
             window = sorted(symbol_rows, key=lambda row: str(row.get("trade_date") or ""))[-320:]
             if window:
-                out[symbol] = compute_volatility_features(window)
+                features = compute_volatility_features(window)
+                if features:
+                    # None when the factor source is absent or the query failed:
+                    # fail closed to the neutral cap (ret_20d None) rather than
+                    # reading unadjusted prices, where a split/dividend looks
+                    # like a deep drop or rally. An empty map means this symbol
+                    # has no factor row -> ret_20d None -> neutral as well.
+                    if adj_maps is None:
+                        features["ret_20d"] = None
+                    else:
+                        features["ret_20d"] = _ret_20d_from_window(
+                            window, adj_maps.get(symbol) or {}
+                        )
+                out[symbol] = features
         except Exception:
             continue
     return out
 
 
-def _volatility_buy_blockers(features: Optional[Dict[str, Any]]) -> List[str]:
+def _volatility_buy_blockers(
+    features: Optional[Dict[str, Any]],
+    gate: Optional[Dict[str, Any]] = None,
+) -> List[str]:
     if not features:
         return []
+    resolved = gate or _resolve_live_risk_gate(None)
+    split = resolved.get("trend_split_pct") or {}
+    drawdown_thr = float(split.get("drawdown", -10.0)) / 100.0
+    rally_thr = float(split.get("rally", 10.0)) / 100.0
+    prior = features.get("ret_20d")
+    if isinstance(prior, (int, float)):
+        if float(prior) <= drawdown_thr:
+            vol_cap = resolved.get("vol_after_drawdown_max")
+        elif float(prior) >= rally_thr:
+            vol_cap = resolved.get("vol_after_rally_max")
+        else:
+            vol_cap = resolved.get("vol_20d_annual_max")
+    else:
+        # No prior-return context: keep the neutral cap rather than guessing.
+        vol_cap = resolved.get("vol_20d_annual_max")
+    atr_cap = resolved.get("atr_pct_20d_max")
+    block_abnormal = bool(resolved.get("abnormal_intraday_range", True))
     blockers: List[str] = []
     vol_20 = features.get("vol_20d_annual")
     atr_pct_20 = features.get("atr_pct_20d")
-    if isinstance(vol_20, (int, float)) and float(vol_20) >= VOL_LIVE_BLOCK_ANNUAL:
+    if (
+        vol_cap is not None
+        and isinstance(vol_20, (int, float))
+        and float(vol_20) >= float(vol_cap)
+    ):
         blockers.append("extreme_volatility")
-    if isinstance(atr_pct_20, (int, float)) and float(atr_pct_20) >= VOL_LIVE_BLOCK_ATR_PCT:
+    if (
+        atr_cap is not None
+        and isinstance(atr_pct_20, (int, float))
+        and float(atr_pct_20) >= float(atr_cap)
+    ):
         blockers.append("extreme_atr_volatility")
-    if features.get("abnormal_range_flag"):
+    if block_abnormal and features.get("abnormal_range_flag"):
         blockers.append("abnormal_intraday_range")
     return blockers
 

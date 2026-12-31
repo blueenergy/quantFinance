@@ -102,6 +102,21 @@ def _require_live_model_state(model_id: str) -> None:
         )
 
 
+def _plan_live_risk_gate(plan: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Resolve a plan's volatile-product gate, including the override fallback.
+
+    The snapshot is authoritative: an existing plan keeps the gate it was
+    generated with. The override is only a fallback for plans generated before
+    ``live_risk_gate`` joined PLAN_SNAPSHOT_PARAM_KEYS, so those still honour a
+    gate set on the activation.
+    """
+    plan_params = dict((plan or {}).get("params_snapshot") or {})
+    override = dict((plan or {}).get("params_override") or {})
+    if "live_risk_gate" not in plan_params and "live_risk_gate" in override:
+        plan_params["live_risk_gate"] = override["live_risk_gate"]
+    return _pp._resolve_live_risk_gate(plan_params)
+
+
 def _build_live_publish_risk_report(
     *,
     finance_collections: Dict[str, Any],
@@ -123,6 +138,9 @@ def _build_live_publish_risk_report(
     market_docs = _pp._load_stock_guard_docs(data_collections, [signal["symbol"] for signal in signals])
     buy_symbols = [signal["symbol"] for signal in signals if signal.get("action") == "buy" and signal.get("symbol")]
     vol_features_by_symbol = _pp._load_volatility_features_by_symbol(data_collections, buy_symbols)
+    # Per-strategy risk appetite: a plan may relax/disable the volatility gate
+    # via params_snapshot.live_risk_gate; absent means the global default.
+    live_risk_gate = _plan_live_risk_gate(plan)
     positions_by_key = _pp._position_snapshots_by_symbol(
         finance_collections,
         signals=signals,
@@ -151,7 +169,7 @@ def _build_live_publish_risk_report(
             blockers.append("max_daily_amount_exceeded")
         if signal.get("action") == "buy":
             blockers.extend(_pp._buy_blockers_from_market_doc(signal, market_docs.get(signal["symbol"], {})))
-            blockers.extend(_pp._volatility_buy_blockers(vol_features_by_symbol.get(signal.get("symbol"))))
+            blockers.extend(_pp._volatility_buy_blockers(vol_features_by_symbol.get(signal.get("symbol")), live_risk_gate))
             if available_cash and cash_reserved + amount > available_cash:
                 blockers.append("insufficient_cash")
             if total_assets > 0 and max_position_pct > 0:
@@ -282,6 +300,7 @@ def _partition_publishable_live_signals(
     account: Dict[str, Any],
     signals: List[Dict[str, Any]],
     user_id: str,
+    plan: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
     """Split *signals* into a publishable subset and a skipped list.
 
@@ -308,6 +327,7 @@ def _partition_publishable_live_signals(
             account=account,
             signals=current,
             user_id=user_id,
+            plan=plan,
         )
 
     guard = len(signals) * 2 + 5
@@ -993,6 +1013,7 @@ async def live_rebalance_portfolio(
             account=account,
             signals=signals,
             user_id=user_id,
+            plan=plan,
         )
         blocked = [item for item in risk_report["items"] if _live_signal_is_blocked(item)]
     else:
@@ -1434,6 +1455,7 @@ def publish_portfolio_plan_live_signals(
                 account=account,
                 signals=new_signals,
                 user_id=user_id,
+                plan=plan,
             )
             if not publish_new_signals and not request.dry_run:
                 raise HTTPException(
@@ -1892,6 +1914,7 @@ def replan_portfolio_plan_remainder(
         account=account,
         signals=signals,
         user_id=user_id,
+        plan=plan,
     )
     blocked = [item for item in risk_report["items"] if item["blockers"]]
     account_level_blocked = _risk_report_has_account_level_block(risk_report)
@@ -1924,6 +1947,7 @@ def replan_portfolio_plan_remainder(
             account=account,
             signals=signals,
             user_id=user_id,
+            plan=plan,
         )
         response_blocked = not publish_signals
         if not publish_signals and not request.dry_run:

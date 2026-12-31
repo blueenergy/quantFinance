@@ -11,7 +11,6 @@ from services.live_trade_signals import DEFAULT_SIGNAL_VALID_TTL_SECONDS
 def test_allowed_universe_indices_include_csi2000():
     assert "csi2000" in portfolio_plans.ALLOWED_UNIVERSE_INDICES
 
-
 def test_portfolio_param_summary_flags_csi1000_cash_overlay():
     assert portfolio_plans._portfolio_param_summary(
         {"universe_index": "csi1000", "top_n": 20, "rebalance_days": 20, "construction_mode": "top_n"}
@@ -36,12 +35,10 @@ def test_portfolio_param_summary_flags_csi1000_cash_overlay():
         }
     ) == "csi1000 · Top20 · 20d · top_n · 非牛空仓 · 量价择时"
 
-
 def test_validate_params_override_allows_regime_cash_on_any_universe():
     portfolio_plans._validate_params_override({"universe_index": "csi500", "regime_cash": True})
     portfolio_plans._validate_params_override({"universe_index": "csi1000", "regime_cash": True})
     portfolio_plans._validate_params_override({"universe_index": "hs300", "regime_cash": False})
-
 
 def test_normalize_live_target_shares_non_star_uses_legacy_lot_rounding():
     # No symbol -> legacy behavior (round-lot delta), unchanged.
@@ -50,7 +47,6 @@ def test_normalize_live_target_shares_non_star_uses_legacy_lot_rounding():
         400,
         ["below_lot_size"],
     )
-
 
 def test_normalize_live_target_shares_star_enforces_200_min_order():
     # STAR 100-share buy is bumped to 200 when cash is unknown/sufficient.
@@ -69,7 +65,6 @@ def test_normalize_live_target_shares_star_enforces_200_min_order():
     assert portfolio_plans._normalize_live_target_shares(
         250, 100, 100, symbol="688627.SH", price=560.0
     ) == (0, [])
-
 
 def test_live_publish_risk_report_batches_position_queries():
     trader_positions = _CountingCollection(
@@ -150,7 +145,6 @@ def test_live_publish_risk_report_batches_position_queries():
     assert report["blocked_count"] == 1
     assert report["items"][1]["blockers"] == ["insufficient_available_position"]
 
-
 def test_live_publish_risk_report_blocks_sell_above_lineage_position(monkeypatch):
     monkeypatch.setenv("LIVE_SELL_SIZING_BASIS", "lineage")
 
@@ -225,7 +219,6 @@ def test_live_publish_risk_report_blocks_sell_above_lineage_position(monkeypatch
     assert report["blocked_count"] == 1
     assert report["items"][0]["blockers"] == ["insufficient_lineage_position"]
 
-
 def test_live_publish_risk_report_falls_back_when_lineage_snapshot_missing(monkeypatch):
     monkeypatch.setenv("LIVE_SELL_SIZING_BASIS", "lineage")
 
@@ -288,7 +281,6 @@ def test_live_publish_risk_report_falls_back_when_lineage_snapshot_missing(monke
     assert report["blocked_count"] == 0
     assert report["items"][0]["blockers"] == []
 
-
 def test_load_volatility_features_batches_queries_and_keeps_recent_window(monkeypatch):
     from stock_data_access.indicators import volatility
 
@@ -338,10 +330,18 @@ def test_load_volatility_features_batches_queries_and_keeps_recent_window(monkey
     )
 
     assert volume_price.find_count == 1
-    assert features["000001.SZ"] == {"row_count": 320, "first_trade_date": "20240003"}
+    assert features["000001.SZ"] == {
+        "row_count": 320,
+        "first_trade_date": "20240003",
+        # No stock_adj_factor source -> no direction context -> neutral cap.
+        "ret_20d": None,
+    }
     assert seen["000001.SZ"][-1] == "20240322"
-    assert features["000002.SZ"] == {"row_count": 1, "first_trade_date": "20240101"}
-
+    assert features["000002.SZ"] == {
+        "row_count": 1,
+        "first_trade_date": "20240101",
+        "ret_20d": None,
+    }
 
 def _sort_key(value):
     """Type-stable sort key so the fake can order mixed/missing values without
@@ -505,7 +505,6 @@ class _CountingCollection(_Collection):
         self.find_count += 1
         return super().find(query, projection)
 
-
 def _collections():
     return {
         "portfolio_strategy_configs": _Collection(
@@ -554,7 +553,6 @@ def _collections():
         ),
     }
 
-
 def _finance_collections():
     return {
         "securities_accounts": _Collection(
@@ -582,14 +580,12 @@ def _finance_collections():
         "trader_positions": _Collection([{"user_id": "user-1", "securities_account_id": "acct-1", "symbol": "600000", "can_use_volume": 500}]),
     }
 
-
 def _data_collections():
     return {
         "stock_info": _Collection([{"symbol": "000001", "name": "平安银行"}, {"symbol": "600000", "name": "浦发银行"}]),
         "volume_price": _Collection(),
         "volume_price_realtime_latest": _Collection([{"symbol": "000001", "close": 10.0}, {"symbol": "600000", "close": 12.0}]),
     }
-
 
 def _analyzer_collections():
     return {
@@ -603,10 +599,10 @@ def _analyzer_collections():
 
 
 @pytest.fixture(autouse=True)
+
 def _stub_analyzer_db(monkeypatch):
     """Keep ledger/snapshot reads off live Mongo in router unit tests."""
     monkeypatch.setattr(portfolio_plans, "get_analyzer_db", _analyzer_collections)
-
 
 def test_bulk_reject_plan_items_enqueues_single_regeneration(monkeypatch):
     collections = _collections()
@@ -638,7 +634,6 @@ def test_bulk_reject_plan_items_enqueues_single_regeneration(monkeypatch):
     assert log["operation_type"] == "bulk_reject_symbols"
     assert log["operation_symbol"] is None
     assert log["payload"]["operation_symbols"] == ["000001", "600000"]
-
 
 def test_enqueue_portfolio_llm_risk_fans_out_by_industry_and_reuses_running_run(monkeypatch):
     collections = _collections()
@@ -716,7 +711,6 @@ def test_enqueue_portfolio_llm_risk_fans_out_by_industry_and_reuses_running_run(
     assert reused["data"]["run_id"] == data["run_id"]
     assert len(analysis_tasks.docs) == 2
 
-
 def test_enqueue_portfolio_llm_risk_supports_bench_scope(monkeypatch):
     collections = _collections()
     data_collections = _data_collections()
@@ -774,7 +768,6 @@ def test_enqueue_portfolio_llm_risk_supports_bench_scope(monkeypatch):
     assert task["params"]["target_scope"] == "bench"
     assert task["params"]["items"][0]["symbol"] == "000003.SZ"
     assert task["params"]["items"][0]["action"] == "bench"
-
 
 def test_plan_detail_enriches_latest_completed_llm_risk(monkeypatch):
     monkeypatch.setenv("SYMBOL_RISK_LEDGER_LEGACY_READ", "true")
@@ -881,7 +874,6 @@ def test_plan_detail_enriches_latest_completed_llm_risk(monkeypatch):
     assert summary["status"] == "completed_with_failures"
     assert summary["industries"][0]["industry"] == "银行"
 
-
 def test_plan_detail_enriches_ledger_llm_risk(monkeypatch):
     collections = _collections()
     plan = collections["portfolio_trade_plans"].docs[0]
@@ -927,7 +919,6 @@ def test_plan_detail_enriches_ledger_llm_risk(monkeypatch):
     summary = response["data"]["plan"]["summary"]["ai_risk_llm_summary"]
     assert summary["source"] == "ledger"
     assert summary["symbol_count"] == 1
-
 
 def test_enqueue_portfolio_llm_risk_includes_recent_ledger_symbols_for_worker_fingerprint(monkeypatch):
     collections = _collections()
@@ -1000,7 +991,6 @@ def test_enqueue_portfolio_llm_risk_includes_recent_ledger_symbols_for_worker_fi
     }
     assert symbols == {"000001", "600000", "300001"}
 
-
 def test_enqueue_portfolio_llm_risk_includes_recent_review_stamps_for_worker_fingerprint(monkeypatch):
     collections = _collections()
     plan = collections["portfolio_trade_plans"].docs[0]
@@ -1069,7 +1059,6 @@ def test_enqueue_portfolio_llm_risk_includes_recent_review_stamps_for_worker_fin
     }
     assert symbols == {"000001", "600000", "300001"}
 
-
 def test_review_plan_captures_risk_snapshot_on_approve(monkeypatch):
     collections = _collections()
     finance_collections = _finance_collections()
@@ -1108,7 +1097,6 @@ def test_review_plan_captures_risk_snapshot_on_approve(monkeypatch):
     assert snapshots[0]["items"][0]["symbol"] == "000001"
     assert snapshots[0]["items"][0]["llm"]["severity"] == "high"
 
-
 def test_bulk_reject_plan_items_rejects_empty_symbols(monkeypatch):
     collections = _collections()
     monkeypatch.setattr(portfolio_plans, "get_trading_db_collections", lambda: collections)
@@ -1124,7 +1112,6 @@ def test_bulk_reject_plan_items_rejects_empty_symbols(monkeypatch):
 
     assert exc.value.status_code == 400
     assert not collections["portfolio_plan_generation_tasks"].docs
-
 
 def test_bulk_reject_plan_items_requires_reselectable_status(monkeypatch):
     collections = _collections()
@@ -1142,7 +1129,6 @@ def test_bulk_reject_plan_items_requires_reselectable_status(monkeypatch):
 
     assert exc.value.status_code == 409
     assert not collections["portfolio_plan_generation_tasks"].docs
-
 
 def test_list_portfolio_plans_is_scoped_to_current_user(monkeypatch):
     collections = _collections()
@@ -1163,7 +1149,6 @@ def test_list_portfolio_plans_is_scoped_to_current_user(monkeypatch):
 
     assert [row["plan_id"] for row in response["data"]] == ["plan-template-1", "plan-user-1"]
 
-
 def test_list_portfolio_plans_filters_by_template(monkeypatch):
     collections = _collections()
     monkeypatch.setattr(portfolio_plans, "get_trading_db_collections", lambda: collections)
@@ -1182,7 +1167,6 @@ def test_list_portfolio_plans_filters_by_template(monkeypatch):
     )
 
     assert [row["plan_id"] for row in response["data"]] == ["plan-template-1", "plan-user-1"]
-
 
 def test_list_portfolio_plans_filters_by_params_hash(monkeypatch):
     """Lineage (params_hash) is the only axis that separates the combos: every
@@ -1226,7 +1210,6 @@ def test_list_portfolio_plans_filters_by_params_hash(monkeypatch):
 
     assert [row["plan_id"] for row in response["data"]] == ["plan-a"]
 
-
 def test_list_portfolio_strategies_returns_global_catalog(monkeypatch):
     collections = _collections()
     monkeypatch.setattr(portfolio_plans, "get_trading_db_collections", lambda: collections)
@@ -1234,7 +1217,6 @@ def test_list_portfolio_strategies_returns_global_catalog(monkeypatch):
     response = asyncio.run(portfolio_plans.list_portfolio_strategies(status=None, current_user={"id": "user-1"}))
 
     assert [row["strategy_template_id"] for row in response["data"]] == ["disabled-s1", "growth_cycle_index_enhanced", "s1", "s2"]
-
 
 def test_review_plan_rejects_cross_user_access(monkeypatch):
     collections = _collections()
@@ -1245,7 +1227,6 @@ def test_review_plan_rejects_cross_user_access(monkeypatch):
 
     assert exc.value.status_code == 404
     assert not collections["portfolio_plan_reviews"].docs
-
 
 def test_review_plan_writes_user_id(monkeypatch):
     collections = _collections()
@@ -1259,7 +1240,6 @@ def test_review_plan_writes_user_id(monkeypatch):
     assert collections["portfolio_plan_reviews"].docs[0]["user_id"] == "user-1"
     assert collections["portfolio_trade_plans"].find_one({"plan_id": "plan-user-1"})["status"] == "approved"
 
-
 def test_rejected_plan_can_be_approved_without_execution_trace(monkeypatch):
     collections = _collections()
     finance_collections = _finance_collections()
@@ -1272,7 +1252,6 @@ def test_rejected_plan_can_be_approved_without_execution_trace(monkeypatch):
     assert response["success"] is True
     assert collections["portfolio_trade_plans"].find_one({"plan_id": "plan-user-1"})["status"] == "approved"
     assert collections["portfolio_plan_reviews"].docs[0]["decision"] == "approved"
-
 
 def test_rejected_plan_approval_rejects_live_signals(monkeypatch):
     collections = _collections()
@@ -1298,7 +1277,6 @@ def test_rejected_plan_approval_rejects_live_signals(monkeypatch):
     assert collections["portfolio_trade_plans"].find_one({"plan_id": "plan-user-1"})["status"] == "rejected"
     assert not collections["portfolio_plan_reviews"].docs
 
-
 def test_review_plan_rejects_paper_executed_status_flip(monkeypatch):
     collections = _collections()
     finance_collections = _finance_collections()
@@ -1316,7 +1294,6 @@ def test_review_plan_rejects_paper_executed_status_flip(monkeypatch):
     assert "paper executions" in exc.value.detail
     assert collections["portfolio_trade_plans"].find_one({"plan_id": "plan-user-1"})["status"] == "approved"
     assert not collections["portfolio_plan_reviews"].docs
-
 
 def test_reject_approved_plan_cancels_unfilled_live_signals(monkeypatch):
     collections = _collections()
@@ -1347,7 +1324,6 @@ def test_reject_approved_plan_cancels_unfilled_live_signals(monkeypatch):
     assert log["payload"]["previous_status"] == "approved"
     assert log["payload"]["cancelled_signal_count"] == 1
 
-
 def test_reject_approved_plan_rejects_live_fills(monkeypatch):
     collections = _collections()
     finance_collections = _finance_collections()
@@ -1373,7 +1349,6 @@ def test_reject_approved_plan_rejects_live_fills(monkeypatch):
     assert collections["portfolio_trade_plans"].find_one({"plan_id": "plan-user-1"})["status"] == "approved"
     assert not collections["portfolio_plan_reviews"].docs
 
-
 def test_cancel_plan_cancels_unfilled_live_signals(monkeypatch):
     collections = _collections()
     finance_collections = _finance_collections()
@@ -1397,7 +1372,6 @@ def test_cancel_plan_cancels_unfilled_live_signals(monkeypatch):
     assert collections["portfolio_plan_reviews"].docs[0]["decision"] == "cancelled"
     assert finance_collections["trade_signals"].find_one({"order_id": "order-1"})["status"] == "cancelled"
     assert collections["portfolio_plan_operation_logs"].docs[0]["operation_type"] == "cancel_plan"
-
 
 def test_cancel_plan_rejects_live_fills(monkeypatch):
     collections = _collections()
@@ -1423,7 +1397,6 @@ def test_cancel_plan_rejects_live_fills(monkeypatch):
     assert "live fills" in exc.value.detail
     assert collections["portfolio_trade_plans"].find_one({"plan_id": "plan-user-1"})["status"] == "approved"
 
-
 def test_cancel_plan_allows_partially_executed_paper(monkeypatch):
     # A partially_executed (paper shortfall) plan always carries paper executions
     # but no live fills, so cancelling it must be allowed to escape the dead-end.
@@ -1442,7 +1415,6 @@ def test_cancel_plan_allows_partially_executed_paper(monkeypatch):
 
     assert response["success"] is True
     assert collections["portfolio_trade_plans"].find_one({"plan_id": "plan-user-1"})["status"] == "cancelled"
-
 
 def test_generate_portfolio_plan_uses_current_user(monkeypatch):
     collections = _collections()
@@ -1480,7 +1452,6 @@ def test_generate_portfolio_plan_uses_current_user(monkeypatch):
     assert stored_task["task_id"] == response["data"]["task_id"]
     assert stored_task["base_date"] == "20250104"
 
-
 def test_generate_portfolio_plan_rejects_disabled_strategy(monkeypatch):
     collections = _collections()
     monkeypatch.setattr(portfolio_plans, "get_trading_db_collections", lambda: collections)
@@ -1494,7 +1465,6 @@ def test_generate_portfolio_plan_rejects_disabled_strategy(monkeypatch):
         )
 
     assert exc.value.status_code == 400
-
 
 def test_get_portfolio_plan_generation_task_is_scoped_to_current_user(monkeypatch):
     collections = _collections()
@@ -1512,7 +1482,6 @@ def test_get_portfolio_plan_generation_task_is_scoped_to_current_user(monkeypatc
     with pytest.raises(portfolio_plans.HTTPException) as exc:
         asyncio.run(portfolio_plans.get_portfolio_plan_generation_task("task-2", current_user={"id": "user-1"}))
     assert exc.value.status_code == 404
-
 
 def test_list_portfolio_plan_generation_tasks_uses_light_projection(monkeypatch):
     class _ProjectingCollection(_Collection):
@@ -1552,7 +1521,6 @@ def test_list_portfolio_plan_generation_tasks_uses_light_projection(monkeypatch)
     assert task["worker_id"] == "worker-1"
     assert "result" not in task
 
-
 def test_list_portfolio_worker_status_returns_recent_workers(monkeypatch):
     collections = _collections()
     collections["portfolio_worker_status"].docs.extend(
@@ -1588,7 +1556,6 @@ def test_list_portfolio_worker_status_returns_recent_workers(monkeypatch):
     )
 
     assert [row["worker_id"] for row in response["data"]] == ["worker-new", "worker-old"]
-
 
 def test_get_portfolio_plan_generation_watermark_uses_strategy_universe(monkeypatch):
     collections = _collections()
@@ -1643,7 +1610,6 @@ def test_get_portfolio_plan_generation_watermark_uses_strategy_universe(monkeypa
     assert response["data"]["latest_available_score_source"] == "stock_scores"
     assert response["data"]["latest_available_score_scope"] == "index_codes"
 
-
 def test_get_portfolio_plan_generation_watermark_does_not_fall_back_to_global_scores(monkeypatch):
     collections = _collections()
     scoring_runs = _Collection()
@@ -1669,7 +1635,6 @@ def test_get_portfolio_plan_generation_watermark_does_not_fall_back_to_global_sc
     assert response["data"]["latest_available_score_date"] is None
     assert response["data"]["latest_available_score_count"] == 0
     assert response["data"]["latest_available_score_scope"] == "index_codes"
-
 
 def test_plan_execution_context_derives_phase_and_stamps_sell_settled():
     finance = _finance_collections()
@@ -1700,7 +1665,6 @@ def test_plan_execution_context_derives_phase_and_stamps_sell_settled():
     plan_doc = trading["portfolio_trade_plans"].find_one({"plan_id": "plan-user-1"})
     assert plan_doc.get("sell_settled_at") is not None
 
-
 def test_plan_execution_context_distinguishes_terminal_live_history():
     finance = _finance_collections()
     finance["trade_signals"] = _Collection(
@@ -1727,7 +1691,6 @@ def test_plan_execution_context_distinguishes_terminal_live_history():
     assert ctx["active_signal_count"] == 0
     assert ctx["status_summary"] == {"cancelled": 1, "failed": 1}
 
-
 def test_plan_execution_context_selling_does_not_stamp_sell_settled():
     finance = _finance_collections()
     finance["trade_signals"] = _Collection(
@@ -1752,7 +1715,6 @@ def test_plan_execution_context_selling_does_not_stamp_sell_settled():
     plan_doc = trading["portfolio_trade_plans"].find_one({"plan_id": "plan-user-1"})
     assert plan_doc.get("sell_settled_at") is None
 
-
 def _run_execution_context(finance, plan):
     import routers.portfolio_plans as pp
 
@@ -1767,7 +1729,6 @@ def _run_execution_context(finance, plan):
     finally:
         pp.get_trading_db_collections = orig
     return ctx, trading
-
 
 def test_plan_execution_context_stamps_executed_live_when_done():
     finance = _finance_collections()
@@ -1787,7 +1748,6 @@ def test_plan_execution_context_stamps_executed_live_when_done():
     assert plan.get("live_executed_at") is not None
     assert trading["portfolio_trade_plans"].find_one({"plan_id": "plan-user-1"})["status"] == "executed_live"
 
-
 def test_plan_execution_context_keeps_approved_while_signals_active():
     finance = _finance_collections()
     finance["trade_signals"] = _Collection(
@@ -1801,7 +1761,6 @@ def test_plan_execution_context_keeps_approved_while_signals_active():
 
     assert plan["status"] == "approved"
     assert trading["portfolio_trade_plans"].find_one({"plan_id": "plan-user-1"})["status"] == "approved"
-
 
 def test_plan_execution_context_expires_done_plan_without_fills():
     # All live signals terminal but zero fills (cancelled/rejected) -> the plan
@@ -1826,7 +1785,6 @@ def test_plan_execution_context_expires_done_plan_without_fills():
     assert plan_doc["status"] == "expired"
     assert plan_doc.get("expired_at") is not None
 
-
 def test_plan_execution_context_does_not_expire_while_signals_active():
     # A published plan with an in-flight signal must stay approved; it is not
     # expired until every signal has settled with zero fills.
@@ -1842,7 +1800,6 @@ def test_plan_execution_context_does_not_expire_while_signals_active():
 
     assert plan["status"] == "approved"
     assert trading["portfolio_trade_plans"].find_one({"plan_id": "plan-user-1"})["status"] == "approved"
-
 
 def test_plan_execution_context_does_not_expire_partially_filled_plan():
     # Mixed terminal outcome with at least one fill is executed_live, never expired.
@@ -1860,7 +1817,6 @@ def test_plan_execution_context_does_not_expire_partially_filled_plan():
     assert plan["status"] == "executed_live"
     assert trading["portfolio_trade_plans"].find_one({"plan_id": "plan-user-1"})["status"] == "executed_live"
 
-
 def test_plan_execution_context_does_not_expire_observation():
     # Only trade_plans run the lifecycle state machine; observations stay put.
     finance = _finance_collections()
@@ -1874,7 +1830,6 @@ def test_plan_execution_context_does_not_expire_observation():
 
     assert plan["status"] == "approved"
     assert trading["portfolio_trade_plans"].find_one({"plan_id": "plan-user-1"})["status"] == "approved"
-
 
 def test_plan_execution_context_reverts_executed_live_without_signals():
     finance = _finance_collections()
@@ -1894,7 +1849,6 @@ def test_plan_execution_context_reverts_executed_live_without_signals():
     plan_doc = trading["portfolio_trade_plans"].find_one({"plan_id": "plan-user-1"})
     assert plan_doc["status"] == "approved"
     assert "live_executed_at" not in plan_doc
-
 
 def test_plan_execution_context_fixes_extman_executed_live_to_filled():
     finance = _finance_collections()
@@ -1920,7 +1874,6 @@ def test_plan_execution_context_fixes_extman_executed_live_to_filled():
     assert plan_doc["record_kind"] == "ledger_event"
     assert plan_doc["plan_type"] == "manual"
 
-
 def test_plan_execution_context_does_not_stamp_executed_live_for_observation():
     finance = _finance_collections()
     finance["trade_signals"] = _Collection(
@@ -1934,7 +1887,6 @@ def test_plan_execution_context_does_not_stamp_executed_live_for_observation():
 
     # Only trade_plans run the lifecycle state machine.
     assert plan["status"] == "approved"
-
 
 def test_publish_live_signals_dry_run_builds_contract(monkeypatch):
     collections = _collections()
@@ -2029,7 +1981,6 @@ def test_publish_live_signals_dry_run_builds_contract(monkeypatch):
     assert response["data"]["reprice_summary"]["capital_basis"] == "account_equity"
     assert len(response["data"]["reprice_summary"]["items"]) == 2
 
-
 def test_publish_live_signals_emits_take_profit_price_from_params_snapshot(monkeypatch):
     collections = _collections()
     plan = collections["portfolio_trade_plans"].docs[0]
@@ -2088,7 +2039,6 @@ def test_publish_live_signals_emits_take_profit_price_from_params_snapshot(monke
     assert buy["take_profit_price"] == round(buy["reference_price"] * 1.09, 2)
     assert sell["take_profit_price"] is None
 
-
 def test_publish_live_signals_preserves_generated_delta_with_plan_equity(monkeypatch):
     collections = _collections()
     collections["portfolio_trade_plans"].docs[0].update(
@@ -2130,7 +2080,6 @@ def test_publish_live_signals_preserves_generated_delta_with_plan_equity(monkeyp
     row = response["data"]["reprice_summary"]["items"][0]
     assert row["new_target_shares"] == 100
     assert row["new_delta_shares"] == 100
-
 
 def test_publish_live_signals_falls_back_to_initial_capital_when_plan_baseline_missing(monkeypatch):
     collections = _collections()
@@ -2175,7 +2124,6 @@ def test_publish_live_signals_falls_back_to_initial_capital_when_plan_baseline_m
     row = response["data"]["reprice_summary"]["items"][0]
     assert row["new_target_shares"] == 100
     assert row["new_delta_shares"] == 100
-
 
 def test_publish_live_signals_blocks_confirm_when_plan_capital_missing(monkeypatch):
     collections = _collections()
@@ -2226,7 +2174,6 @@ def test_publish_live_signals_blocks_confirm_when_plan_capital_missing(monkeypat
     assert exc.value.status_code == 409
     assert "missing plan capital baseline" in exc.value.detail["message"]
 
-
 def test_publish_live_signals_dry_run_blocked_flag_reflects_capital_blocker(monkeypatch):
     # A sell-to-zero builds a signal even without a capital baseline, but the
     # dry-run response must still report blocked=True so the preview matches the
@@ -2265,7 +2212,6 @@ def test_publish_live_signals_dry_run_blocked_flag_reflects_capital_blocker(monk
     assert len(response["data"]["signals"]) == 1
     assert response["data"]["blocked"] is True
     assert "missing_plan_equity" in response["data"]["reprice_summary"]["blockers"]
-
 
 def test_publish_live_signals_reprice_blocks_missing_price(monkeypatch):
     collections = _collections()
@@ -2313,7 +2259,6 @@ def test_publish_live_signals_reprice_blocks_missing_price(monkeypatch):
         )
     assert "missing usable prices" in str(exc.value.detail["message"])
 
-
 def test_publish_live_signals_allows_missing_price_market_sell(monkeypatch):
     collections = _collections()
     collections["portfolio_trade_plans"].docs[0].update(
@@ -2355,7 +2300,6 @@ def test_publish_live_signals_allows_missing_price_market_sell(monkeypatch):
     assert response["data"]["signals"][0]["price"] is None
     assert response["data"]["reprice_summary"]["missing_price_symbols"] == []
 
-
 def test_publish_live_signals_risk_failure_does_not_persist_reprice(monkeypatch):
     collections = _collections()
     collections["portfolio_trade_plans"].docs[0]["status"] = "approved"
@@ -2393,7 +2337,6 @@ def test_publish_live_signals_risk_failure_does_not_persist_reprice(monkeypatch)
     assert "estimated_price_at_approval" not in item
     assert "repriced_at" not in plan
 
-
 def test_publish_live_signals_write_is_idempotent(monkeypatch):
     collections = _collections()
     collections["portfolio_trade_plans"].docs[0].update(
@@ -2424,7 +2367,6 @@ def test_publish_live_signals_write_is_idempotent(monkeypatch):
     assert second["data"]["inserted_count"] == 0
     assert second["data"]["existing_count"] == 1
     assert len(finance["trade_signals"].docs) == 1
-
 
 def test_publish_live_signals_records_publish_duration_ms(monkeypatch):
     collections = _collections()
@@ -2465,7 +2407,6 @@ def test_publish_live_signals_records_publish_duration_ms(monkeypatch):
     assert payload["signal_count"] == 1
     assert isinstance(payload["publish_duration_ms"], (int, float))
     assert payload["publish_duration_ms"] >= 0
-
 
 def test_publish_live_signals_rounds_protected_prices_to_tick(monkeypatch):
     collections = _collections()
@@ -2515,7 +2456,6 @@ def test_publish_live_signals_rounds_protected_prices_to_tick(monkeypatch):
     assert sell_signal["price_floor"] == 11.96
     assert sell_signal["effective_limit_price"] == 11.96
 
-
 def test_publish_live_signals_rejects_empty_signal_set(monkeypatch):
     collections = _collections()
     collections["portfolio_trade_plans"].docs[0].update(
@@ -2554,7 +2494,6 @@ def test_publish_live_signals_rejects_empty_signal_set(monkeypatch):
     assert exc.value.status_code == 409
     assert exc.value.detail["message"] == "no live signals could be built"
 
-
 def test_publish_live_signals_blocks_after_paper_execution(monkeypatch):
     collections = _collections()
     collections["portfolio_trade_plans"].docs[0]["status"] = "approved"
@@ -2576,7 +2515,6 @@ def test_publish_live_signals_blocks_after_paper_execution(monkeypatch):
 
     assert exc.value.status_code == 400
     assert "paper executions" in exc.value.detail
-
 
 def test_execute_paper_blocks_after_live_signal_publish(monkeypatch):
     collections = _collections()
@@ -2603,7 +2541,6 @@ def test_execute_paper_blocks_after_live_signal_publish(monkeypatch):
 
     assert exc.value.status_code == 400
     assert "live signals" in exc.value.detail
-
 
 def test_execute_paper_force_still_blocks_after_live_signal_publish(monkeypatch):
     collections = _collections()
@@ -2632,7 +2569,6 @@ def test_execute_paper_force_still_blocks_after_live_signal_publish(monkeypatch)
     assert exc.value.status_code == 400
     assert "live signals" in exc.value.detail
 
-
 def test_execute_paper_requires_execute_date(monkeypatch):
     collections = _collections()
     collections["portfolio_trade_plans"].docs[0].update(
@@ -2654,7 +2590,6 @@ def test_execute_paper_requires_execute_date(monkeypatch):
     assert exc.value.status_code == 400
     assert "缺少 execute_date" in exc.value.detail
 
-
 def test_paper_execution_status_missing_execute_date_is_not_ready():
     collections = _collections()
     plan = {
@@ -2670,7 +2605,6 @@ def test_paper_execution_status_missing_execute_date_is_not_ready():
     assert status["missing_execute_date"] is True
     assert status["open_price_ready"] is False
     assert status["effective_execute_date"] is None
-
 
 def test_attach_live_context_preserves_plan_current_without_live_signals():
     finance = _finance_collections()
@@ -2695,7 +2629,6 @@ def test_attach_live_context_preserves_plan_current_without_live_signals():
     assert enriched[0]["current_shares"] == 500
     assert enriched[0]["plan_current_shares"] == 500
 
-
 def test_external_manual_fill_requires_explicit_action():
     """Missing action must fail closed — never silently default to sell."""
     from pydantic import ValidationError
@@ -2715,7 +2648,6 @@ def test_external_manual_fill_requires_explicit_action():
         filled_price=12.5,
     )
     assert fill.action == "buy"
-
 
 def test_attach_live_context_excludes_cancelled_retry_from_remaining_gap():
     """Filled original + cancelled retry must not inflate live_remaining_qty."""
@@ -2771,7 +2703,6 @@ def test_attach_live_context_excludes_cancelled_retry_from_remaining_gap():
     assert enriched[0]["live_remaining_qty"] == 0
     assert enriched[0]["current_shares"] == 1400
 
-
 def test_attach_live_context_leaves_remaining_null_when_all_signals_cancelled():
     """All-terminal cancelled/failed with no fills → None so FE falls back to plan delta."""
     finance = _finance_collections()
@@ -2810,7 +2741,6 @@ def test_attach_live_context_leaves_remaining_null_when_all_signals_cancelled():
     assert enriched[0]["live_filled_qty"] == 0
     assert enriched[0]["live_remaining_qty"] is None
     assert enriched[0]["live_status"] == "cancelled"
-
 
 def test_execute_paper_inherits_lineage_positions(monkeypatch):
     collections = _collections()
@@ -2872,7 +2802,6 @@ def test_execute_paper_inherits_lineage_positions(monkeypatch):
     assert result["position_snapshot"]["cash"] == 100_100
     assert result["position_snapshot"]["positions"] == []
     assert collections["portfolio_paper_equity"].find_one({"plan_id": "child-plan"})["inherited_from_plan_id"] == "parent-plan"
-
 
 def test_execute_paper_sells_before_buys_avoids_spurious_partial(monkeypatch):
     # A rank-1 buy whose only funding is a rank-2 sell must fully fill: processing
@@ -2938,7 +2867,6 @@ def test_execute_paper_sells_before_buys_avoids_spurious_partial(monkeypatch):
     assert buy_exec["action"] == "buy"
     assert buy_exec["quantity"] == 500
 
-
 def test_execute_paper_falls_back_to_latest_close_when_open_missing(monkeypatch):
     collections = _collections()
     plan = {
@@ -2977,7 +2905,6 @@ def test_execute_paper_falls_back_to_latest_close_when_open_missing(monkeypatch)
     assert result["executions"][0]["price_source"] == "latest_close"
     assert result["executions"][0]["price_trade_date"] == "20250102"
     assert result["executions"][0]["price"] == 11.5
-
 
 def test_execute_paper_falls_back_to_estimated_price_when_market_missing(monkeypatch):
     collections = _collections()
@@ -3019,7 +2946,6 @@ def test_execute_paper_falls_back_to_estimated_price_when_market_missing(monkeyp
     assert result["executions"][0]["price_trade_date"] == "20250102"
     assert result["executions"][0]["price"] == 12.3
 
-
 def test_execute_paper_partial_when_execution_price_missing(monkeypatch):
     collections = _collections()
     plan = {
@@ -3057,7 +2983,6 @@ def test_execute_paper_partial_when_execution_price_missing(monkeypatch):
     assert result["executions"][0]["action"] == "blocked"
     assert result["executions"][0]["blocker"] == "missing_execution_price"
 
-
 def test_paper_execution_status_ready_without_open_price(monkeypatch):
     collections = _collections()
     plan = {
@@ -3077,7 +3002,6 @@ def test_paper_execution_status_ready_without_open_price(monkeypatch):
     assert status["execution_price_ready"] is True
     assert status["execution_price_fallback_count"] == 1
     assert status["execution_price_fallback_examples"] == ["000001"]
-
 
 def test_get_portfolio_plan_lineage_equity_returns_combo_rows(monkeypatch):
     collections = _collections()
@@ -3153,7 +3077,6 @@ def test_get_portfolio_plan_lineage_equity_returns_combo_rows(monkeypatch):
     assert response["data"]["rows"][2]["source"] == "position_snapshot"
     assert response["data"]["rows"][2]["equity"] == 102_000
 
-
 def test_plan_live_executions_are_scoped_to_plan_order_ids(monkeypatch):
     collections = _collections()
     finance = _finance_collections()
@@ -3200,7 +3123,6 @@ def test_plan_live_executions_are_scoped_to_plan_order_ids(monkeypatch):
     assert [row["order_id"] for row in response["data"]["signals"]] == ["plan-order-1"]
     assert [row["order_id"] for row in response["data"]["executions"]] == ["plan-order-1"]
     assert response["data"]["executions"][0]["execution_time"] == "1970-01-01 08:00:10"
-
 
 def test_plan_detail_enriches_strategy_and_account_positions_separately(monkeypatch):
     collections = _collections()
@@ -3264,7 +3186,6 @@ def test_plan_detail_enriches_strategy_and_account_positions_separately(monkeypa
     assert response["data"]["live_execution_context"]["has_live_signals"] is True
     assert response["data"]["live_execution_context"]["signal_count"] == 1
 
-
 def test_plan_detail_without_live_signals_marks_live_context_false(monkeypatch):
     collections = _collections()
     collections["portfolio_trade_plan_items"].docs.append(
@@ -3294,7 +3215,6 @@ def test_plan_detail_without_live_signals_marks_live_context_false(monkeypatch):
     assert response["data"]["execution_mode"] == "not_executed"
     assert response["data"]["live_execution_context"]["has_live_signals"] is False
     assert response["data"]["live_execution_context"]["signal_count"] == 0
-
 
 def test_plan_detail_fills_missing_item_metadata_from_score_snapshot(monkeypatch):
     collections = _collections()
@@ -3356,7 +3276,6 @@ def test_plan_detail_fills_missing_item_metadata_from_score_snapshot(monkeypatch
     assert item["estimated_amount"] == pytest.approx(8450.0)
     assert item["rank"] is None
 
-
 def test_score_snapshot_batch_falls_back_to_any_index(monkeypatch):
     # One symbol is scored under the plan's universe; another only exists under
     # a different index. The batched lookup must resolve both (universe-scoped
@@ -3392,7 +3311,6 @@ def test_score_snapshot_batch_falls_back_to_any_index(monkeypatch):
     assert by_symbol["000001.SZ"]["name"] == "平安银行"
     assert by_symbol["600000.SH"]["name"] == "浦发银行"  # resolved via any-index fallback
     assert by_symbol["600000.SH"]["industry"] == "银行"
-
 
 def test_paper_executed_plan_with_live_signals_prefers_live_context(monkeypatch):
     collections = _collections()
@@ -3436,7 +3354,6 @@ def test_paper_executed_plan_with_live_signals_prefers_live_context(monkeypatch)
     assert context["signal_count"] == 1
     assert context["has_paper_conflict"] is True
 
-
 def test_paper_executed_plan_without_live_signals_marks_paper(monkeypatch):
     collections = _collections()
     collections["portfolio_trade_plans"].docs[0]["status"] = "executed_paper"
@@ -3452,7 +3369,6 @@ def test_paper_executed_plan_without_live_signals_marks_paper(monkeypatch):
     assert context["has_live_signals"] is False
     assert context["signal_count"] == 0
     assert context["has_paper_conflict"] is False
-
 
 def test_plan_live_equity_returns_sorted_rows(monkeypatch):
     collections = _collections()
@@ -3476,7 +3392,6 @@ def test_plan_live_equity_returns_sorted_rows(monkeypatch):
 
     assert [row["date"] for row in response["data"]] == ["20250604", "20250605"]
     assert [row["equity"] for row in response["data"]] == [100000, 100200]
-
 
 def test_publish_live_signals_blocks_when_live_switch_is_off(monkeypatch):
     collections = _collections()
@@ -3510,7 +3425,6 @@ def test_publish_live_signals_blocks_when_live_switch_is_off(monkeypatch):
 
     assert exc.value.status_code == 409
     assert not finance["trade_signals"].docs
-
 
 def test_publish_live_signals_blocks_when_position_pct_exceeded(monkeypatch):
     collections = _collections()
@@ -3550,7 +3464,6 @@ def test_publish_live_signals_blocks_when_position_pct_exceeded(monkeypatch):
     assert "max_position_pct_exceeded" in blockers
     assert not finance["trade_signals"].docs
 
-
 def _partial_publish_collections():
     """Two buys: 000001 trips max_order_amount (30000 > 20000 cap), 600000 passes."""
     collections = _collections()
@@ -3585,7 +3498,6 @@ def _partial_publish_collections():
     )
     return collections
 
-
 def test_publish_live_signals_all_or_nothing_blocks_whole_plan(monkeypatch):
     collections = _partial_publish_collections()
     finance = _finance_collections()
@@ -3605,7 +3517,6 @@ def test_publish_live_signals_all_or_nothing_blocks_whole_plan(monkeypatch):
     assert exc.value.status_code == 409
     # Default (all-or-nothing): one blocked symbol stops the whole publish.
     assert not finance["trade_signals"].docs
-
 
 def test_publish_live_signals_partial_publishes_passing_and_skips_blocked(monkeypatch):
     collections = _partial_publish_collections()
@@ -3637,118 +3548,6 @@ def test_publish_live_signals_partial_publishes_passing_and_skips_blocked(monkey
     assert plan["live_signal_count"] == 1
     assert plan["live_signal_inserted_count"] == 1
 
-
-def test_publish_live_signals_partial_renormalizes_surviving_buys(monkeypatch):
-    collections = _partial_publish_collections()
-    finance = _finance_collections()
-    monkeypatch.setattr(portfolio_plans, "get_trading_db_collections", lambda: collections)
-    monkeypatch.setattr(portfolio_plans, "get_db_collections", lambda: finance)
-    monkeypatch.setattr(portfolio_plans, "get_data_db", _data_collections)
-
-    response = asyncio.run(
-        portfolio_plans.publish_portfolio_plan_live_signals(
-            "plan-user-1",
-            portfolio_plans.PublishLiveSignalsRequest(
-                securities_account_id="acct-1", dry_run=False, allow_partial=True
-            ),
-            current_user={"id": "user-1"},
-        )
-    )
-
-    data = response["data"]
-    assert data["renormalize"]["applied"] is True
-    assert data["renormalize"]["skipped_symbols"] == ["000001"]
-    # 000001's 30_000 buy budget moves to 600000, capped by max_order_amount 20_000:
-    # 20_000 / 12 = 1_666 -> 1_600 round lots.
-    assert finance["trade_signals"].docs[0]["symbol"] == "600000"
-    assert finance["trade_signals"].docs[0]["size"] == 1600
-    items = {row["symbol"]: row for row in collections["portfolio_trade_plan_items"].docs}
-    assert items["600000"]["target_shares"] == 1600
-    assert items["600000"]["delta_shares"] == 1600
-    assert items["000001"]["target_shares"] == 0
-    assert items["000001"]["delta_shares"] == 0
-    plan = collections["portfolio_trade_plans"].docs[0]
-    assert plan["reprice_summary"]["renormalize"]["applied"] is True
-    # The preview rows and the top-level signals must show the final sizes too.
-    preview = {row["symbol"]: row for row in plan["reprice_summary"]["items"]}
-    assert preview["600000"]["new_target_shares"] == 1600
-    assert preview["600000"]["new_delta_shares"] == 1600
-    assert preview["000001"]["new_delta_shares"] == 0
-    assert plan["reprice_summary"]["turnover_drift_pct"] < 0
-    published = {row["symbol"]: row for row in data["signals"]}
-    assert published["600000"]["size"] == 1600
-    ops = [row for row in collections["portfolio_plan_operation_logs"].docs if row.get("operation_type") == "publish_renormalize"]
-    assert ops and ops[0]["payload"]["redistributed_amount"] == 18000.0
-
-
-def test_publish_live_signals_partial_capped_back_still_persists_skipped_hold(monkeypatch):
-    collections = _partial_publish_collections()
-    finance = _finance_collections()
-    # The cap rounds the survivor's redistributed target straight back to its
-    # original 100 shares, so renormalize reports applied=False. The blocked buy
-    # was never published, so its plan item must still be persisted as hold.
-    finance["securities_accounts"].docs[0]["risk_limits"]["max_order_amount"] = 1200
-    monkeypatch.setattr(portfolio_plans, "get_trading_db_collections", lambda: collections)
-    monkeypatch.setattr(portfolio_plans, "get_db_collections", lambda: finance)
-    monkeypatch.setattr(portfolio_plans, "get_data_db", _data_collections)
-
-    response = asyncio.run(
-        portfolio_plans.publish_portfolio_plan_live_signals(
-            "plan-user-1",
-            portfolio_plans.PublishLiveSignalsRequest(
-                securities_account_id="acct-1", dry_run=False, allow_partial=True
-            ),
-            current_user={"id": "user-1"},
-        )
-    )
-
-    data = response["data"]
-    assert data["renormalize"]["applied"] is False
-    assert [doc["symbol"] for doc in finance["trade_signals"].docs] == ["600000"]
-    assert finance["trade_signals"].docs[0]["size"] == 100
-    items = {row["symbol"]: row for row in collections["portfolio_trade_plan_items"].docs}
-    assert items["000001"]["action"] == "hold"
-    assert items["000001"]["target_shares"] == 0
-    assert items["000001"]["delta_shares"] == 0
-    assert items["600000"]["action"] == "buy"
-    assert items["600000"]["delta_shares"] == 100
-
-
-def test_publish_live_signals_partial_skips_renormalize_after_a_buy_published(monkeypatch):
-    collections = _partial_publish_collections()
-    finance = _finance_collections()
-    # A prior run already published a buy for this plan; order_id embeds size, so
-    # a price-driven resize would not match it. Never renormalize/resend.
-    finance["trade_signals"].docs.append(
-        {
-            "order_id": "prior-buy",
-            "user_id": "user-1",
-            "plan_id": "plan-user-1",
-            "action": "buy",
-            "mode": "live",
-            "status": "filled",
-        }
-    )
-    monkeypatch.setattr(portfolio_plans, "get_trading_db_collections", lambda: collections)
-    monkeypatch.setattr(portfolio_plans, "get_db_collections", lambda: finance)
-    monkeypatch.setattr(portfolio_plans, "get_data_db", _data_collections)
-
-    response = asyncio.run(
-        portfolio_plans.publish_portfolio_plan_live_signals(
-            "plan-user-1",
-            portfolio_plans.PublishLiveSignalsRequest(
-                securities_account_id="acct-1", dry_run=False, allow_partial=True
-            ),
-            current_user={"id": "user-1"},
-        )
-    )
-
-    data = response["data"]
-    assert data["renormalize"]["applied"] is False
-    assert finance["trade_signals"].docs[-1]["symbol"] == "600000"
-    assert finance["trade_signals"].docs[-1]["size"] == 100
-
-
 def test_publish_live_signals_partial_dry_run_previews_partition(monkeypatch):
     collections = _partial_publish_collections()
     finance = _finance_collections()
@@ -3773,7 +3572,6 @@ def test_publish_live_signals_partial_dry_run_previews_partition(monkeypatch):
     assert data["blocked"] is False
     assert {row["symbol"] for row in data["skipped_by_risk"]} == {"000001"}
     assert not finance["trade_signals"].docs
-
 
 def test_publish_live_signals_partial_all_blocked_still_409(monkeypatch):
     collections = _collections()
@@ -3813,7 +3611,6 @@ def test_publish_live_signals_partial_all_blocked_still_409(monkeypatch):
     assert "nothing to publish" in exc.value.detail["message"]
     assert not finance["trade_signals"].docs
 
-
 def test_publish_live_signals_partial_account_block_is_hard(monkeypatch):
     # An account-level block (live trading disabled) applies to every signal, so
     # partial mode cannot rescue it -- confirm must still 409.
@@ -3837,7 +3634,6 @@ def test_publish_live_signals_partial_account_block_is_hard(monkeypatch):
 
     assert exc.value.status_code == 409
     assert not finance["trade_signals"].docs
-
 
 def _remainder_setup(monkeypatch):
     collections = _collections()
@@ -3888,7 +3684,6 @@ def _remainder_setup(monkeypatch):
     monkeypatch.setattr(portfolio_plans, "resolve_market_reference_price", lambda symbol: (10.0, "realtime"))
     return collections, finance
 
-
 def test_replan_remainder_dry_run_computes_gap(monkeypatch):
     collections, finance = _remainder_setup(monkeypatch)
 
@@ -3913,7 +3708,6 @@ def test_replan_remainder_dry_run_computes_gap(monkeypatch):
     assert signal["replaces_order_ids"] == ["live-plan-orig"]
     assert not finance["trade_signals"].docs[1:]  # nothing inserted
 
-
 def test_replan_remainder_confirm_inserts_and_is_idempotent(monkeypatch):
     collections, finance = _remainder_setup(monkeypatch)
     request = portfolio_plans.ReplanRemainderRequest(securities_account_id="acct-1", dry_run=False)
@@ -3934,7 +3728,6 @@ def test_replan_remainder_confirm_inserts_and_is_idempotent(monkeypatch):
     assert second["data"]["actionable_count"] == 0
     remainder = second["data"]["remainder"][0]
     assert "live_signal_active" in remainder["reasons"]
-
 
 def test_replan_remainder_partial_publishes_passing_and_skips_blocked(monkeypatch):
     collections, finance = _remainder_setup(monkeypatch)
@@ -3974,7 +3767,6 @@ def test_replan_remainder_partial_publishes_passing_and_skips_blocked(monkeypatc
     inserted_symbols = [doc["symbol"] for doc in finance["trade_signals"].docs if doc.get("source") == "plan_topup"]
     assert inserted_symbols == ["000001"]
 
-
 def _lineage_cash_remainder_setup(monkeypatch, *, broker_available_cash=100_000, active_buy=None):
     collections, finance = _remainder_setup(monkeypatch)
     plan = collections["portfolio_trade_plans"].docs[0]
@@ -4000,7 +3792,6 @@ def _lineage_cash_remainder_setup(monkeypatch, *, broker_available_cash=100_000,
         finance["trade_signals"].docs.append(active_buy)
     return collections, finance, plan
 
-
 def test_resolve_lineage_available_cash_without_executions(monkeypatch):
     collections = _collections()
     plan = collections["portfolio_trade_plans"].docs[0]
@@ -4022,7 +3813,6 @@ def test_resolve_lineage_available_cash_without_executions(monkeypatch):
     assert snapshot["frozen_buy_cash"] == 0
     assert snapshot["plan_available_cash"] == 250_000
     assert snapshot["cash_basis"] == "lineage_book"
-
 
 def test_resolve_lineage_available_cash_deducts_executed_buy_and_freezes_active_buy(monkeypatch):
     collections = _collections()
@@ -4093,7 +3883,6 @@ def test_resolve_lineage_available_cash_deducts_executed_buy_and_freezes_active_
     assert snapshot["frozen_buy_cash"] == 6_000
     assert snapshot["plan_available_cash"] == 90_000
 
-
 def test_resolve_lineage_available_cash_partial_filled_active_buy_only_freezes_remainder(monkeypatch):
     collections = _collections()
     plan = collections["portfolio_trade_plans"].docs[0]
@@ -4129,7 +3918,6 @@ def test_resolve_lineage_available_cash_partial_filled_active_buy_only_freezes_r
     assert snapshot["frozen_buy_cash"] == 6_000
     assert snapshot["plan_available_cash"] == 94_000
 
-
 def test_resolve_lineage_available_cash_missing_frozen_price_blocks(monkeypatch):
     collections = _collections()
     plan = collections["portfolio_trade_plans"].docs[0]
@@ -4164,7 +3952,6 @@ def test_resolve_lineage_available_cash_missing_frozen_price_blocks(monkeypatch)
     assert snapshot["missing_frozen_price_symbols"] == ["000001"]
     assert "missing_frozen_price" in snapshot["blockers"]
 
-
 def test_replan_remainder_uses_plan_cash_not_broker_aggregate(monkeypatch):
     collections, finance, _plan = _lineage_cash_remainder_setup(monkeypatch, broker_available_cash=5_000_000)
 
@@ -4183,7 +3970,6 @@ def test_replan_remainder_uses_plan_cash_not_broker_aggregate(monkeypatch):
     assert data["plan_available_cash"] == 96_000
     assert data["available_cash"] == 96_000
     assert data["signals"][0]["size"] == 600
-
 
 def test_replan_remainder_cash_capped_by_plan_available(monkeypatch):
     collections, finance, plan = _lineage_cash_remainder_setup(monkeypatch)
@@ -4209,7 +3995,6 @@ def test_replan_remainder_cash_capped_by_plan_available(monkeypatch):
     assert data["plan_available_cash"] == 1_000
     assert "cash_capped" in remainder["reasons"]
 
-
 def test_replan_remainder_blocked_when_broker_cash_insufficient(monkeypatch):
     collections, finance, _plan = _lineage_cash_remainder_setup(monkeypatch, broker_available_cash=1_000)
 
@@ -4226,7 +4011,6 @@ def test_replan_remainder_blocked_when_broker_cash_insufficient(monkeypatch):
     assert data["broker_available_cash"] == 1_000
     assert data["blocked"] is True
     assert "insufficient_cash" in data["risk_report"]["items"][0]["blockers"]
-
 
 def test_replan_remainder_dry_run_blocked_when_active_buy_missing_frozen_price(monkeypatch):
     collections, finance, _plan = _lineage_cash_remainder_setup(
@@ -4255,7 +4039,6 @@ def test_replan_remainder_dry_run_blocked_when_active_buy_missing_frozen_price(m
     data = response["data"]
     assert data["blocked"] is True
     assert "missing_frozen_price" in data["cash_blockers"]
-
 
 def test_replan_remainder_confirm_blocked_when_active_buy_missing_frozen_price(monkeypatch):
     collections, finance, _plan = _lineage_cash_remainder_setup(
@@ -4286,7 +4069,6 @@ def test_replan_remainder_confirm_blocked_when_active_buy_missing_frozen_price(m
     assert "missing_frozen_price" in exc.value.detail["cash_blockers"]
     # Nothing inserted: only the seed original + active buy remain.
     assert all(doc.get("source") != "plan_topup" for doc in finance["trade_signals"].docs)
-
 
 def test_replan_remainder_reports_frozen_cash_when_active_buy_blocks_symbol(monkeypatch):
     collections, finance, _plan = _lineage_cash_remainder_setup(
@@ -4319,13 +4101,11 @@ def test_replan_remainder_reports_frozen_cash_when_active_buy_blocks_symbol(monk
     assert data["actionable_count"] == 0
     assert "live_signal_active" in data["remainder"][0]["reasons"]
 
-
 def _patch_lineage_live_env(monkeypatch, cols, fin, data):
     monkeypatch.setattr(portfolio_plans, "get_trading_db_collections", lambda: cols)
     monkeypatch.setattr(portfolio_plans, "get_db_collections", lambda: fin)
     monkeypatch.setattr(portfolio_plans, "get_data_db", lambda: data)
     monkeypatch.setattr(portfolio_plans, "_attach_signal_names", lambda _dc, sigs: sigs)
-
 
 def test_resilient_record_kind_prefers_stamp_then_derives_then_none():
     # Stamped value wins.
@@ -4349,7 +4129,6 @@ def test_resilient_record_kind_prefers_stamp_then_derives_then_none():
     # Genuinely unclassifiable -> None (never raises, so the list view survives).
     assert portfolio_plans._resilient_record_kind({"plan_id": "x"}) is None
 
-
 def test_list_portfolios_survives_unstamped_plan(monkeypatch):
     # A freshly generated plan that missed record_kind stamping must NOT 500 the
     # whole portfolios list; it is counted via derivation instead.
@@ -4367,7 +4146,6 @@ def test_list_portfolios_survives_unstamped_plan(monkeypatch):
     ports = resp["data"]["portfolios"]
     assert len(ports) == 1
     assert ports[0]["plan_count"] == 2
-
 
 def test_list_live_portfolios_finds_lineage_with_live_signals(monkeypatch):
     cols = _collections()
@@ -4409,7 +4187,6 @@ def test_list_live_portfolios_finds_lineage_with_live_signals(monkeypatch):
     assert ports[0]["plan_count"] == 2
     assert ports[0]["latest_plan_id"] == "plb"
 
-
 def test_lineage_live_executions_spans_two_plans(monkeypatch):
     cols = _collections()
     fin = _finance_collections()
@@ -4434,7 +4211,6 @@ def test_lineage_live_executions_spans_two_plans(monkeypatch):
     assert len(trades) == 2
     assert {trade["symbol"] for trade in trades} == {"000001.SZ", "600000.SH"}
     assert resp["data"]["execution_count"] == 2
-
 
 def test_lineage_live_positions_aggregates_lineage_executions(monkeypatch):
     cols = _collections()
@@ -4461,7 +4237,6 @@ def test_lineage_live_positions_aggregates_lineage_executions(monkeypatch):
     assert pos[0]["symbol"] == "000001.SZ"
     assert pos[0]["shares"] == 200
     assert pos[0]["avg_cost"] == 11.0
-
 
 def test_lineage_live_positions_falls_back_when_realtime_is_stale(monkeypatch):
     cols = _collections()
@@ -4497,7 +4272,6 @@ def test_lineage_live_positions_falls_back_when_realtime_is_stale(monkeypatch):
     assert pos["day_pnl"] == 200.0
     assert resp["data"]["summary"]["total_day_pnl"] == 200.0
 
-
 def test_lineage_live_equity_dedupes_date_by_updated_at(monkeypatch):
     cols = _collections()
     fin = _finance_collections()
@@ -4528,7 +4302,6 @@ def test_lineage_live_equity_dedupes_date_by_updated_at(monkeypatch):
     book = resp["data"]["current_book_equity"]
     assert book["equity"] == book["initial_capital"]
     assert book["execution_count"] == 0
-
 
 def test_lineage_live_equity_uses_lineage_daily_equity_not_account_total(monkeypatch):
     cols = _collections()
@@ -4565,7 +4338,6 @@ def test_lineage_live_equity_uses_lineage_daily_equity_not_account_total(monkeyp
     assert [row["equity"] for row in resp["data"]["rows"]] == [1_000_000]
     assert resp["data"]["rows"][0]["plan_id"] == "pla"
     assert "account_ids" not in resp["data"]["rows"][0]
-
 
 def test_lineage_live_equity_rebuilds_daily_book_across_plans(monkeypatch):
     cols = _collections()
@@ -4660,7 +4432,6 @@ def test_lineage_live_equity_rebuilds_daily_book_across_plans(monkeypatch):
     assert rows[-1]["market_value"] == 2400
     assert rows[-1]["cash"] == 997800
 
-
 def test_get_portfolio_plan_live_summary_consolidates_payload(monkeypatch):
     cols = _collections()
     fin = _finance_collections()
@@ -4716,7 +4487,6 @@ def test_get_portfolio_plan_live_summary_consolidates_payload(monkeypatch):
     assert payload["snapshot_meta"]["stale"] is False
     assert payload["snapshot_meta"]["watermark"]["execution_count"] == 1
     assert payload["snapshot_meta"]["last_rebuild_reason"] == "build_on_miss"
-
 
 def test_list_portfolios_includes_live_and_paper_lineages(monkeypatch):
     cols = _collections()
@@ -4813,7 +4583,6 @@ def test_list_portfolios_includes_live_and_paper_lineages(monkeypatch):
     assert paper["latest_plan_id"] == "paper-b"
     assert paper["param_summary"] == "csi500 · Top30 · 10d · industry_capped"
 
-
 def test_list_portfolios_exposes_research_backtest_for_latest_preset(monkeypatch):
     cols = _collections()
     fin = _finance_collections()
@@ -4904,7 +4673,6 @@ def test_list_portfolios_exposes_research_backtest_for_latest_preset(monkeypatch
     assert research["metrics"]["annualized_return"] == 0.0907
     assert "unrelated_field" not in research["metrics"]
 
-
 def test_list_portfolios_keeps_research_metrics_when_job_was_deleted(monkeypatch):
     cols = _collections()
     fin = _finance_collections()
@@ -4953,7 +4721,6 @@ def test_list_portfolios_keeps_research_metrics_when_job_was_deleted(monkeypatch
     assert research["job_missing"] is True
     assert research["start_date"] == "20240101"
     assert research["metrics"]["cumulative_return"] == 0.5
-
 
 def test_list_portfolios_skips_cancelled_and_ledger_event_latest_plans(monkeypatch):
     # An abandoned off-cycle plan (e.g. a cancelled liquidation dated in the
@@ -5019,7 +4786,6 @@ def test_list_portfolios_skips_cancelled_and_ledger_event_latest_plans(monkeypat
     assert live["latest_plan_id"] == "live-b"
     assert live["latest_plan_status"] == "executed_live"
 
-
 def test_list_portfolios_treats_unfilled_live_signals_as_live(monkeypatch):
     cols = _collections()
     fin = _finance_collections()
@@ -5066,7 +4832,6 @@ class _RaisingSignalCollection(_Collection):
     def distinct(self, key, query=None):
         raise AssertionError("signals must not be distinct-scanned when control is materialized")
 
-
 def test_list_portfolios_reads_venue_and_account_from_control_without_replay(monkeypatch):
     cols = _collections()
     fin = _finance_collections()
@@ -5090,7 +4855,6 @@ def test_list_portfolios_reads_venue_and_account_from_control_without_replay(mon
     assert ports[0]["execution_venue"] == "live"
     assert ports[0]["securities_account_id"] == "acct-mat"
 
-
 def test_lineage_has_live_fills_uses_existence_probe(monkeypatch):
     cols = _collections()
     fin = _finance_collections()
@@ -5103,7 +4867,6 @@ def test_lineage_has_live_fills_uses_existence_probe(monkeypatch):
     assert portfolio_plans._lineage_has_live_fills(cols, fin, plan, "user-1") is True
     fin["trade_executions"].docs = [{"order_id": "o1", "user_id": "user-1", "filled_size": 0}]
     assert portfolio_plans._lineage_has_live_fills(cols, fin, plan, "user-1") is False
-
 
 def test_lineage_live_account_id_prefers_control(monkeypatch):
     cols = _collections()
@@ -5118,7 +4881,6 @@ def test_lineage_live_account_id_prefers_control(monkeypatch):
     fin["trade_executions"] = _FailingFindCollection()
     plan = {"plan_id": "pl1", "strategy_template_id": "sta", "params_hash": "ha"}
     assert portfolio_plans._lineage_live_account_id_from_fills(cols, fin, plan, "user-1") == "acct-ctrl"
-
 
 def test_lineage_paper_positions_uses_latest_snapshot(monkeypatch):
     cols = _collections()
@@ -5186,7 +4948,6 @@ def test_lineage_paper_positions_uses_latest_snapshot(monkeypatch):
     assert resp["data"]["summary"]["total_market_value"] == 1200.0
     assert resp["data"]["summary"]["total_day_pnl"] == 0.0
 
-
 def test_lineage_paper_positions_breaks_as_of_date_ties_by_updated_at(monkeypatch):
     # Same-day intraday rebalance: a manual snapshot shares as_of_date with the
     # morning strategy mark and must win the tie via the newer updated_at, so the
@@ -5240,7 +5001,6 @@ def test_lineage_paper_positions_breaks_as_of_date_ties_by_updated_at(monkeypatc
     assert resp["data"]["source_plan_id"] == "paper-manual-rebalance"
     assert resp["data"]["positions"] == []
     assert resp["data"]["summary"]["holding_count"] == 0
-
 
 def test_lineage_timeline_monitor_drift_and_action_required(monkeypatch):
     cols = _collections()
@@ -5386,7 +5146,6 @@ def test_lineage_timeline_monitor_drift_and_action_required(monkeypatch):
     assert reb2_brief["items"][0]["symbol"] == "000001.SZ"
     assert reb2_brief["items"][0]["delta_shares"] == 50
 
-
 def test_lineage_timeline_ignores_manual_records_for_rebalance_cadence(monkeypatch):
     cols = _collections()
     fin = _finance_collections()
@@ -5452,7 +5211,6 @@ def test_lineage_timeline_ignores_manual_records_for_rebalance_cadence(monkeypat
     manual_node = next(row for row in payload["timeline"] if row["plan_id"] == "manual-clear")
     assert manual_node["node_type"] == "manual"
 
-
 def test_lineage_timeline_manual_record_does_not_mask_pending_rebalance(monkeypatch):
     cols = _collections()
     fin = _finance_collections()
@@ -5511,7 +5269,6 @@ def test_lineage_timeline_manual_record_does_not_mask_pending_rebalance(monkeypa
     assert payload["operation_plan"]["plan_id"] == "reb-pending"
     assert payload["operation_plan"]["status"] == "needs_review"
 
-
 def test_lineage_timeline_monitor_can_trade_label(monkeypatch):
     cols = _collections()
     fin = _finance_collections()
@@ -5544,7 +5301,6 @@ def test_lineage_timeline_monitor_can_trade_label(monkeypatch):
     )
     assert resp["data"]["today_state"] == "观察日（已开启日内再平衡）：可交易，等待审核"
     assert resp["data"]["action_required"] is True
-
 
 def test_lineage_timeline_drift_summary_uses_items_when_monitor_summary_zero(monkeypatch):
     cols = _collections()
@@ -5598,7 +5354,6 @@ def test_lineage_timeline_drift_summary_uses_items_when_monitor_summary_zero(mon
     assert drift["estimated_buy_amount"] == 1000.0
     assert drift["estimated_turnover"] == pytest.approx(0.001)
 
-
 def test_lineage_timeline_exposes_record_kind_and_treats_manual_rebalance_as_plan(monkeypatch):
     cols = _collections()
     fin = _finance_collections()
@@ -5639,7 +5394,6 @@ def test_lineage_timeline_exposes_record_kind_and_treats_manual_rebalance_as_pla
     assert node["node_type"] == "rebalance"
     assert payload["operation_plan"]["record_kind"] == "trade_plan"
 
-
 def test_lineage_timeline_fails_loud_when_record_kind_missing(monkeypatch):
     cols = _collections()
     fin = _finance_collections()
@@ -5669,7 +5423,6 @@ def test_lineage_timeline_fails_loud_when_record_kind_missing(monkeypatch):
                 "no-kind", limit=60, offset=0, current_user={"id": "user-1"}
             )
         )
-
 
 def test_list_portfolios_includes_param_summary_and_paper_holdings(monkeypatch):
     cols = _collections()
@@ -5740,7 +5493,6 @@ def test_list_portfolios_includes_param_summary_and_paper_holdings(monkeypatch):
     summary = summary_resp["data"]
     assert summary["paper_holding_count"] == 1
     assert summary["paper_execution_mode"] == "manual_review"
-
 
 def test_list_portfolio_cards_batches_paper_and_live_summaries(monkeypatch):
     cols = _collections()
@@ -5888,7 +5640,6 @@ def test_list_portfolio_cards_batches_paper_and_live_summaries(monkeypatch):
     assert live["next_rebalance_date"] == "20250210"
     assert [row["equity"] for row in live["equity_rows"]] == [1_000_000, 1_020_000]
 
-
 def test_lineage_paper_positions_returns_latest_snapshot(monkeypatch):
     cols = _collections()
     fin = _finance_collections()
@@ -5934,7 +5685,6 @@ def test_lineage_paper_positions_returns_latest_snapshot(monkeypatch):
     assert data["source_plan_id"] == "paper-a"
     assert len(data["positions"]) == 1
     assert data["summary"]["holding_count"] == 1
-
 
 def test_lineage_paper_executions_returns_fifo_trades(monkeypatch):
     cols = _collections()
@@ -6014,7 +5764,6 @@ def test_lineage_paper_executions_returns_fifo_trades(monkeypatch):
     assert open_row["quantity"] == 60
     assert open_row["buy_price"] == 10.0
 
-
 def _live_rebalance_env():
     """Lineage (plan 'pla') holding 500 shares of 600000.SH from a live buy fill."""
     cols = _collections()
@@ -6052,7 +5801,6 @@ def _live_rebalance_env():
     ]
     return cols, fin, data
 
-
 def test_live_rebalance_dry_run_builds_sell_signals(monkeypatch):
     cols, fin, data = _live_rebalance_env()
     _patch_lineage_live_env(monkeypatch, cols, fin, data)
@@ -6081,7 +5829,6 @@ def test_live_rebalance_dry_run_builds_sell_signals(monkeypatch):
     assert len(fin["trade_signals"].docs) == 1
     assert fin["trade_signals"].docs[0]["order_id"] == "o-buy-1"
     assert not [p for p in cols["portfolio_trade_plans"].docs if p.get("origin") == "manual"]
-
 
 def test_live_rebalance_skips_sell_when_account_position_zero(monkeypatch):
     cols, fin, data = _live_rebalance_env()
@@ -6112,7 +5859,6 @@ def test_live_rebalance_skips_sell_when_account_position_zero(monkeypatch):
     assert dropped[0]["requested_target_shares"] == 0
     assert dropped[0]["account_available_shares"] == 0
 
-
 def test_live_rebalance_caps_sell_to_account_available(monkeypatch):
     cols, fin, data = _live_rebalance_env()
     fin["trader_positions"].docs = [
@@ -6141,7 +5887,6 @@ def test_live_rebalance_caps_sell_to_account_available(monkeypatch):
     assert item["account_available_shares"] == 200
     assert "account_position_capped" in item["blockers"]
     assert data_out["capped_symbols"] == ["600000.SH"]
-
 
 def test_live_rebalance_surfaces_sellable_divergence_without_changing_size(monkeypatch):
     """Phase 1 keeps legacy sizing; strict vs legacy only surfaces in metadata."""
@@ -6175,7 +5920,6 @@ def test_live_rebalance_surfaces_sellable_divergence_without_changing_size(monke
     assert item["sellable_shares_legacy"] == 500
     assert item["sellable_diverges"] is True
 
-
 def test_live_rebalance_stamps_intraday_t0_plan_type(monkeypatch):
     """T+0 legs must not look like a portfolio rebalance to downstream queries."""
     cols, fin, data = _live_rebalance_env()
@@ -6205,7 +5949,6 @@ def test_live_rebalance_stamps_intraday_t0_plan_type(monkeypatch):
     assert plan["record_kind"] == "trade_plan"
     assert portfolio_record_kind.classify_record(plan) == "trade_plan"
     assert portfolio_record_kind.require_record_kind(plan) == "trade_plan"
-
 
 def test_live_rebalance_stamps_t0_order_remark(monkeypatch):
     cols, fin, data = _live_rebalance_env()
@@ -6238,7 +5981,6 @@ def test_live_rebalance_stamps_t0_order_remark(monkeypatch):
     assert new_sell["order_id"]
     assert new_sell["order_id"] != new_sell["order_remark"]
 
-
 def test_live_rebalance_defaults_to_rebalance_plan_type(monkeypatch):
     cols, fin, data = _live_rebalance_env()
     _patch_lineage_live_env(monkeypatch, cols, fin, data)
@@ -6264,7 +6006,6 @@ def test_live_rebalance_defaults_to_rebalance_plan_type(monkeypatch):
     assert plan["basis"] == "lineage"
     assert plan["is_rebalance_day"] is True
 
-
 def test_live_rebalance_rejects_unknown_plan_type(monkeypatch):
     cols, fin, data = _live_rebalance_env()
     _patch_lineage_live_env(monkeypatch, cols, fin, data)
@@ -6285,7 +6026,6 @@ def test_live_rebalance_rejects_unknown_plan_type(monkeypatch):
 
     assert exc.value.status_code == 400
     assert "unsupported plan_type" in exc.value.detail
-
 
 def test_lineage_book_vs_account_flags_excess(monkeypatch):
     """A lineage book larger than the broker position must raise a diff."""
@@ -6319,7 +6059,6 @@ def test_lineage_book_vs_account_flags_excess(monkeypatch):
     assert diff["diff"] == -100
     assert diff["kind"] == "lineage_excess"
 
-
 def test_lineage_book_vs_account_treats_broker_extra_as_manual(monkeypatch):
     """A broker position larger than the lineage books is a manual/outside share."""
     cols, fin, data = _live_rebalance_env()
@@ -6352,7 +6091,6 @@ def test_lineage_book_vs_account_treats_broker_extra_as_manual(monkeypatch):
     assert manual["account_shares"] == 700
     assert manual["diff"] == 200
     assert manual["kind"] == "lineage_manual"
-
 
 def test_account_lineage_holdings_keeps_multiple_lineages_per_symbol(monkeypatch):
     """Account workbench gets one row per live lineage holding a symbol."""
@@ -6499,7 +6237,6 @@ def test_account_lineage_holdings_keeps_multiple_lineages_per_symbol(monkeypatch
     assert by_strategy["sty"]["paused"] is True
     assert all(row["strategy_template_id"] != "stz" for row in rows)
 
-
 def test_account_lineage_holdings_omits_manual_account_positions(monkeypatch):
     """Broker positions with no lineage control are manual/outside shares."""
     cols, fin, data = _live_rebalance_env()
@@ -6523,7 +6260,6 @@ def test_account_lineage_holdings_omits_manual_account_positions(monkeypatch):
 
     assert resp["data"]["holdings"] == []
 
-
 def test_account_lineage_holdings_rejects_foreign_account(monkeypatch):
     cols, fin, data = _live_rebalance_env()
     _patch_lineage_live_env(monkeypatch, cols, fin, data)
@@ -6537,7 +6273,6 @@ def test_account_lineage_holdings_rejects_foreign_account(monkeypatch):
         )
 
     assert exc.value.status_code == 404
-
 
 def test_live_rebalance_returns_lineage_book_warning(monkeypatch):
     """The dry-run preview carries the pre-order lineage-vs-account check."""
@@ -6570,7 +6305,6 @@ def test_live_rebalance_returns_lineage_book_warning(monkeypatch):
     assert check["diffs"][0]["kind"] == "lineage_excess"
     assert check["diffs"][0]["lineage_shares"] == 500
     assert check["diffs"][0]["account_shares"] == 400
-
 
 def test_live_rebalance_logs_lineage_book_mismatch(monkeypatch):
     """A confirmed order persists a warning operation log for Feishu/audit."""
@@ -6609,7 +6343,6 @@ def test_live_rebalance_logs_lineage_book_mismatch(monkeypatch):
     assert mismatch_logs[0]["status"] == "warning"
     assert mismatch_logs[0]["payload"]["diffs"][0]["kind"] == "lineage_excess"
 
-
 def test_live_rebalance_allows_account_basis_for_t0_and_persists_basis(monkeypatch):
     """T+0 is the only path allowed to read the whole account basis."""
     cols, fin, data = _live_rebalance_env()
@@ -6636,7 +6369,6 @@ def test_live_rebalance_allows_account_basis_for_t0_and_persists_basis(monkeypat
     )
     assert plan["basis"] == "account"
     assert plan["plan_type"] == "intraday_t0"
-
 
 def test_live_rebalance_rejects_targets_from_a_stale_holdings_read(monkeypatch):
     """Absolute targets against a moved basis must 409, not trade a wrong size."""
@@ -6671,7 +6403,6 @@ def test_live_rebalance_rejects_targets_from_a_stale_holdings_read(monkeypatch):
     # Nothing published: only the seed buy signal remains.
     assert len(fin["trade_signals"].docs) == 1
 
-
 def test_live_rebalance_accepts_targets_with_a_matching_basis(monkeypatch):
     cols, fin, data = _live_rebalance_env()
     _patch_lineage_live_env(monkeypatch, cols, fin, data)
@@ -6692,7 +6423,6 @@ def test_live_rebalance_accepts_targets_with_a_matching_basis(monkeypatch):
     item = resp["data"]["items"][0]
     assert item["delta_shares"] == -300
     assert item["target_shares"] == 200
-
 
 def test_live_rebalance_reports_partially_dropped_reduction(monkeypatch):
     """A reduction the broker cannot fill must surface even when others succeed."""
@@ -6740,7 +6470,6 @@ def test_live_rebalance_reports_partially_dropped_reduction(monkeypatch):
     assert any(row.get("reason_code") == "account_position_not_sellable" for row in data_out["skipped_items"])
     assert data_out["plan"]["summary"]["skip_count"] == 1
 
-
 def test_live_rebalance_records_symbol_absent_from_the_basis(monkeypatch):
     """A target for a symbol the basis cannot see must not read as "no change".
 
@@ -6776,7 +6505,6 @@ def test_live_rebalance_records_symbol_absent_from_the_basis(monkeypatch):
     assert dropped[0]["requested_target_shares"] == 0
     # skipped_items subsumes dropped targets so existing consumers see them too.
     assert any(row.get("reason_code") == "not_in_basis" for row in data_out["skipped_items"])
-
 
 def test_live_rebalance_basis_account_spans_lineages(monkeypatch):
     """basis="account" nets every lineage of the account; the default does not.
@@ -6863,7 +6591,6 @@ def test_live_rebalance_basis_account_spans_lineages(monkeypatch):
         }
     ]
 
-
 def test_live_rebalance_publish_flags_capped_sell_in_operation_log(monkeypatch):
     cols, fin, data = _live_rebalance_env()
     fin["trader_positions"].docs = [
@@ -6891,7 +6618,6 @@ def test_live_rebalance_publish_flags_capped_sell_in_operation_log(monkeypatch):
     assert log_row["status"] == "partial"
     assert log_row["payload"]["capped_symbols"] == ["600000.SH"]
     assert log_row["payload"]["dropped_targets"] == []
-
 
 def test_live_rebalance_liquidation_publishes_and_creates_manual_plan(monkeypatch):
     cols, fin, data = _live_rebalance_env()
@@ -6951,7 +6677,6 @@ def test_live_rebalance_liquidation_publishes_and_creates_manual_plan(monkeypatc
     assert items[0]["target_shares"] == 0
     assert items[0]["delta_shares"] == -500
 
-
 def test_live_rebalance_confirm_skips_complex_risk_report(monkeypatch):
     cols, fin, data = _live_rebalance_env()
     _patch_lineage_live_env(monkeypatch, cols, fin, data)
@@ -6976,7 +6701,6 @@ def test_live_rebalance_confirm_skips_complex_risk_report(monkeypatch):
     assert data_out["risk_report"]["skipped"] is True
     assert data_out["risk_report"]["skip_reason"] == "manual_confirm_after_preview"
     assert data_out["inserted_count"] == 1
-
 
 def test_external_manual_record_full_sell_clears_book_without_pausing_by_default(monkeypatch):
     cols, fin, data = _live_rebalance_env()
@@ -7036,7 +6760,6 @@ def test_external_manual_record_full_sell_clears_book_without_pausing_by_default
     assert positive_positions == []
     assert manual_plan["plan_id"] in positions_resp["data"]["lineage_plan_ids"]
 
-
 def test_external_manual_record_partial_sell_keeps_remainder(monkeypatch):
     cols, fin, data = _live_rebalance_env()
     _patch_lineage_live_env(monkeypatch, cols, fin, data)
@@ -7071,7 +6794,6 @@ def test_external_manual_record_partial_sell_keeps_remainder(monkeypatch):
     pos = next(row for row in positions_resp["data"]["positions"] if row["symbol"] == "600000.SH")
     assert pos["shares"] == 300
 
-
 def test_external_manual_record_rejects_oversell(monkeypatch):
     cols, fin, data = _live_rebalance_env()
     _patch_lineage_live_env(monkeypatch, cols, fin, data)
@@ -7099,7 +6821,6 @@ def test_external_manual_record_rejects_oversell(monkeypatch):
     assert not [p for p in cols["portfolio_trade_plans"].docs if p.get("manual_action") == "external_manual"]
     assert not [s for s in fin["trade_signals"].docs if s.get("source") == "external_manual_record"]
 
-
 def test_live_rebalance_partial_reduce(monkeypatch):
     cols, fin, data = _live_rebalance_env()
     _patch_lineage_live_env(monkeypatch, cols, fin, data)
@@ -7124,7 +6845,6 @@ def test_live_rebalance_partial_reduce(monkeypatch):
     assert item["action"] == "sell"
     assert item["target_shares"] == 200
     assert item["delta_shares"] == -300
-
 
 def test_live_rebalance_add_position_builds_buy(monkeypatch):
     cols, fin, data = _live_rebalance_env()
@@ -7154,7 +6874,6 @@ def test_live_rebalance_add_position_builds_buy(monkeypatch):
     assert item["target_shares"] == 700
     assert item["delta_shares"] == 200
 
-
 def test_live_rebalance_hard_block_when_live_disabled(monkeypatch):
     cols, fin, data = _live_rebalance_env()
     _patch_lineage_live_env(monkeypatch, cols, fin, data)
@@ -7175,7 +6894,6 @@ def test_live_rebalance_hard_block_when_live_disabled(monkeypatch):
     assert len(fin["trade_signals"].docs) == 1
     assert not [p for p in cols["portfolio_trade_plans"].docs if p.get("origin") == "manual"]
 
-
 def test_live_rebalance_no_targets_returns_400(monkeypatch):
     cols, fin, data = _live_rebalance_env()
     _patch_lineage_live_env(monkeypatch, cols, fin, data)
@@ -7190,7 +6908,6 @@ def test_live_rebalance_no_targets_returns_400(monkeypatch):
         )
 
     assert excinfo.value.status_code == 400
-
 
 def test_live_rebalance_no_change_returns_400(monkeypatch):
     cols, fin, data = _live_rebalance_env()
@@ -7208,7 +6925,6 @@ def test_live_rebalance_no_change_returns_400(monkeypatch):
         )
 
     assert excinfo.value.status_code == 400
-
 
 def _paper_rebalance_env():
     """Paper lineage (anchor 'pla') with a prior snapshot: 500 shares 600000.SH, 880k cash."""
@@ -7256,7 +6972,6 @@ def _paper_rebalance_env():
     )
     return cols, fin, data
 
-
 def test_paper_rebalance_clear_dry_run_does_not_persist(monkeypatch):
     cols, fin, data = _paper_rebalance_env()
     _patch_lineage_live_env(monkeypatch, cols, fin, data)
@@ -7281,7 +6996,6 @@ def test_paper_rebalance_clear_dry_run_does_not_persist(monkeypatch):
     # Nothing persisted on dry run.
     assert len(cols["portfolio_paper_positions"].docs) == 1
     assert not [p for p in cols["portfolio_trade_plans"].docs if p.get("origin") == "manual"]
-
 
 def test_paper_rebalance_clear_persists_snapshot_and_plan(monkeypatch):
     cols, fin, data = _paper_rebalance_env()
@@ -7309,7 +7023,6 @@ def test_paper_rebalance_clear_persists_snapshot_and_plan(monkeypatch):
     assert any(e["plan_id"] == plan_id for e in cols["portfolio_paper_equity"].docs)
     assert [ex for ex in cols["portfolio_paper_executions"].docs if ex["plan_id"] == plan_id]
 
-
 def test_paper_rebalance_partial_reduce(monkeypatch):
     cols, fin, data = _paper_rebalance_env()
     _patch_lineage_live_env(monkeypatch, cols, fin, data)
@@ -7330,7 +7043,6 @@ def test_paper_rebalance_partial_reduce(monkeypatch):
     sells = [ex for ex in data_out["executions"] if ex["action"] == "sell"]
     assert sells[0]["quantity"] == 300
 
-
 def test_paper_rebalance_add_new_symbol_builds_buy(monkeypatch):
     cols, fin, data = _paper_rebalance_env()
     _patch_lineage_live_env(monkeypatch, cols, fin, data)
@@ -7350,7 +7062,6 @@ def test_paper_rebalance_add_new_symbol_builds_buy(monkeypatch):
     buys = [ex for ex in data_out["executions"] if ex["action"] == "buy"]
     assert buys[0]["quantity"] == 300
 
-
 def test_paper_rebalance_no_targets_returns_400(monkeypatch):
     cols, fin, data = _paper_rebalance_env()
     _patch_lineage_live_env(monkeypatch, cols, fin, data)
@@ -7365,7 +7076,6 @@ def test_paper_rebalance_no_targets_returns_400(monkeypatch):
         )
 
     assert excinfo.value.status_code == 400
-
 
 def test_paper_rebalance_no_change_returns_400(monkeypatch):
     cols, fin, data = _paper_rebalance_env()
@@ -7382,12 +7092,10 @@ def test_paper_rebalance_no_change_returns_400(monkeypatch):
 
     assert excinfo.value.status_code == 400
 
-
 def test_weighted_growth_cycle_score_partial_weights():
     assert portfolio_plans._weighted_growth_cycle_score(80.0, None, 0.3, 0.7) == pytest.approx(80.0)
     assert portfolio_plans._weighted_growth_cycle_score(None, 60.0, 0.3, 0.7) == pytest.approx(60.0)
     assert portfolio_plans._weighted_growth_cycle_score(80.0, 60.0, 0.3, 0.7) == pytest.approx(66.0)
-
 
 def test_weighted_score_from_stock_row():
     row = {"value_score": 40.0, "fundamental_score": 80.0, "growth_score": None}
@@ -7398,12 +7106,10 @@ def test_weighted_score_from_stock_row():
     assert portfolio_plans._weighted_score_from_stock_row(None, row) is None
     assert portfolio_plans._weighted_score_from_stock_row(weights, {"value_score": None, "fundamental_score": None}) is None
 
-
 def test_score_value_from_stock_row_weighted_score(monkeypatch):
     row = {"value_score": 20.0, "fundamental_score": 100.0}
     config = {"score_type": "weighted_score", "score_weights": {"value": 0.5, "fundamental": 0.5}}
     assert portfolio_plans._score_value_from_stock_row(row, config) == pytest.approx(60.0)
-
 
 def test_get_portfolio_plan_bench_splits_starters_and_bench(monkeypatch):
     cols = _collections()
@@ -7471,7 +7177,6 @@ def test_get_portfolio_plan_bench_splits_starters_and_bench(monkeypatch):
     assert [row["symbol"] for row in payload["bench"]] == ["000003.SZ"]
     assert payload["bench"][0]["rank"] == 3
     assert payload["bench"][0]["latest_close"] == 15.5
-
 
 def test_get_portfolio_plan_bench_enriches_latest_bench_llm_risk(monkeypatch):
     monkeypatch.setenv("SYMBOL_RISK_LEDGER_LEGACY_READ", "true")
@@ -7567,7 +7272,6 @@ def test_get_portfolio_plan_bench_enriches_latest_bench_llm_risk(monkeypatch):
     assert payload["bench"][0]["ai_risk"]["llm"]["severity"] == "high"
     assert payload["ai_risk_llm_summary"]["run_id"] == "bench-run"
 
-
 def test_get_portfolio_plan_bench_enriches_running_bench_llm_risk(monkeypatch):
     monkeypatch.setenv("SYMBOL_RISK_LEDGER_LEGACY_READ", "true")
     cols = _collections()
@@ -7662,7 +7366,6 @@ def test_get_portfolio_plan_bench_enriches_running_bench_llm_risk(monkeypatch):
     assert payload["bench"][0]["ai_risk"]["llm"]["summary"] == "替补候选已有部分 LLM 结果"
     assert payload["ai_risk_llm_summary"]["status"] == "running"
 
-
 def test_current_lineage_holdings_live_empty_does_not_fallback_to_paper():
     cols = _collections()
     fin = _finance_collections()
@@ -7706,7 +7409,6 @@ def test_current_lineage_holdings_live_empty_does_not_fallback_to_paper():
     assert portfolio_plans._portfolio_execution_venue(cols, fin, plan, "user-1") == "live"
     assert portfolio_plans._current_lineage_holdings(cols, fin, data, plan, "user-1") == []
 
-
 def test_current_lineage_holdings_live_reads_snapshot_without_replay():
     # Live holdings must come from the materialized snapshot, not a full replay
     # of the lineage signals/executions bundle. trade_signals raises if scanned.
@@ -7744,7 +7446,6 @@ def test_current_lineage_holdings_live_reads_snapshot_without_replay():
 
     holdings = portfolio_plans._current_lineage_holdings(cols, fin, data, plan, "user-1")
     assert {row["symbol"] for row in holdings} == {"000001.SZ"}  # shares>0 only, from snapshot
-
 
 def test_enqueue_portfolio_bench_risk_enqueues_bench_symbols(monkeypatch):
     cols = _collections()
@@ -7814,7 +7515,6 @@ def test_enqueue_portfolio_bench_risk_enqueues_bench_symbols(monkeypatch):
     assert task["base_date"] == "20250110"
     assert task["task_id"] == data_payload["task_id"]
 
-
 def test_get_portfolio_plan_bench_excludes_live_holdings(monkeypatch):
     cols = _collections()
     data = _data_collections()
@@ -7879,7 +7579,6 @@ def test_get_portfolio_plan_bench_excludes_live_holdings(monkeypatch):
     # 000003 is held -> must not appear on the bench despite the suffix mismatch.
     assert all(row["symbol"] != "000003.SZ" for row in payload["bench"])
 
-
 def test_reconcile_portfolio_holdings_flags_mismatch(monkeypatch):
     cols = _collections()
     cols["portfolio_trade_plans"] = _Collection(
@@ -7934,7 +7633,6 @@ def test_reconcile_portfolio_holdings_flags_mismatch(monkeypatch):
     assert manual_by_symbol["000002.SZ"]["ledger_shares"] == 0
     assert manual_by_symbol["000002.SZ"]["account_shares"] == 500
 
-
 def test_reconcile_portfolio_holdings_in_sync(monkeypatch):
     cols = _collections()
     cols["portfolio_trade_plans"] = _Collection(
@@ -7968,7 +7666,6 @@ def test_reconcile_portfolio_holdings_in_sync(monkeypatch):
     assert data["in_sync"] is True
     assert data["diffs"] == []
 
-
 def _reconcile_shared_account_fixtures():
     cols = _collections()
     fin = _finance_collections()
@@ -7994,7 +7691,6 @@ def _reconcile_shared_account_fixtures():
         ]
     )
     return cols, fin, data
-
 
 def test_reconcile_live_holdings_shared_account_in_sync(monkeypatch):
     cols, fin, data = _reconcile_shared_account_fixtures()
@@ -8061,7 +7757,6 @@ def test_reconcile_live_holdings_shared_account_in_sync(monkeypatch):
     assert result["in_sync"] is True
     assert result["diffs"] == []
 
-
 def test_reconcile_live_holdings_same_symbol_aggregated_across_plans(monkeypatch):
     cols, fin, data = _reconcile_shared_account_fixtures()
     fin["trade_signals"].docs = [
@@ -8119,7 +7814,6 @@ def test_reconcile_live_holdings_same_symbol_aggregated_across_plans(monkeypatch
     assert result["applicable"] is True
     assert result["in_sync"] is True
     assert result["diffs"] == []
-
 
 def test_reconcile_live_holdings_flags_real_account_drift(monkeypatch):
     cols, fin, data = _reconcile_shared_account_fixtures()
@@ -8182,7 +7876,6 @@ def test_reconcile_live_holdings_flags_real_account_drift(monkeypatch):
     assert diff_by_symbol["000001.SZ"]["account_shares"] == 150
     assert diff_by_symbol["000001.SZ"]["diff"] == -50
 
-
 def test_reconcile_live_holdings_suppresses_recent_fill_before_sync(monkeypatch):
     # Simulate an in-app add: the ledger already reflects the fresh fill but the
     # broker position snapshot is stale (synced before the fill). This must NOT
@@ -8230,7 +7923,6 @@ def test_reconcile_live_holdings_suppresses_recent_fill_before_sync(monkeypatch)
     settling_by_symbol = {row["symbol"]: row for row in result["settling_diffs"]}
     assert settling_by_symbol["000001.SZ"]["diff"] == -100
 
-
 def test_reconcile_live_holdings_suppresses_inflight_signal(monkeypatch):
     # A working (non-terminal) order still settling at the broker must not flag a
     # mismatch even when the broker snapshot is fresher than the order timestamp.
@@ -8276,7 +7968,6 @@ def test_reconcile_live_holdings_suppresses_inflight_signal(monkeypatch):
     assert result["in_sync"] is True
     assert result["diffs"] == []
     assert {row["symbol"] for row in result["settling_diffs"]} == {"000001.SZ"}
-
 
 def test_reconcile_live_holdings_ignores_stale_snapshot_ledger(monkeypatch):
     # Regression: a UI manual rebalance is recorded in trade_executions and the
@@ -8361,7 +8052,6 @@ def test_reconcile_live_holdings_ignores_stale_snapshot_ledger(monkeypatch):
     assert result["in_sync"] is True
     assert result["diffs"] == []
 
-
 def test_reconcile_live_holdings_reports_pure_manual_position(monkeypatch):
     # A discretionary holding bought directly in miniQMT: the broker has the
     # shares, the system has no record of the symbol at all. That is a manual
@@ -8420,7 +8110,6 @@ def test_reconcile_live_holdings_reports_pure_manual_position(monkeypatch):
     assert manual_by_symbol["300655.SZ"]["ledger_shares"] == 0
     assert manual_by_symbol["300655.SZ"]["account_shares"] == 13000
     assert manual_by_symbol["300655.SZ"]["diff"] == 13000
-
 
 def test_reconcile_live_holdings_legacy_rejected_and_sell_only_records_are_manual(monkeypatch):
     # 600114 case: the only live records are a supervisor strategy's rejected
@@ -8518,7 +8207,6 @@ def test_reconcile_live_holdings_legacy_rejected_and_sell_only_records_are_manua
     assert manual_by_symbol["600114.SH"]["account_shares"] == 144100
     assert manual_by_symbol["600114.SH"]["diff"] == 144100
 
-
 def test_reconcile_live_holdings_manual_plan_fill_is_manual(monkeypatch):
     # 002050 case: the symbol does have ledger fills, but they all trace to a plan
     # that is not a strategy decision (origin=manual). Those shares are
@@ -8599,7 +8287,6 @@ def test_reconcile_live_holdings_manual_plan_fill_is_manual(monkeypatch):
     assert manual_by_symbol["002050.SZ"]["account_shares"] == 22200
     assert manual_by_symbol["002050.SZ"]["diff"] == 14800
 
-
 def test_reconcile_live_holdings_broker_extra_after_strategy_signal_is_manual(monkeypatch):
     # The strategy only owns trades that actually went through it. A broker
     # position larger than the recorded ledger is manual/outside shares even if
@@ -8638,7 +8325,6 @@ def test_reconcile_live_holdings_broker_extra_after_strategy_signal_is_manual(mo
     assert manual_by_symbol["002050.SZ"]["ledger_shares"] == 0
     assert manual_by_symbol["002050.SZ"]["account_shares"] == 22200
     assert manual_by_symbol["002050.SZ"]["diff"] == 22200
-
 
 def test_reconcile_live_holdings_dangling_plan_id_is_manual(monkeypatch):
     # Broker shares above the strategy ledger are never linked back to a
@@ -8706,7 +8392,6 @@ def test_reconcile_live_holdings_dangling_plan_id_is_manual(monkeypatch):
     assert manual_by_symbol["002050.SZ"]["account_shares"] == 22200
     assert manual_by_symbol["002050.SZ"]["diff"] == 22200
 
-
 def test_force_rebalance_enqueues_rebalance_task_with_lineage_params(monkeypatch):
     cols = _collections()
     cols["portfolio_trade_plans"] = _Collection(
@@ -8757,7 +8442,6 @@ def test_force_rebalance_enqueues_rebalance_task_with_lineage_params(monkeypatch
     assert "monitor_can_trade" not in task["params_override"]
     assert len(cols["portfolio_plan_generation_tasks"].docs) == 1
 
-
 def test_force_rebalance_defaults_base_date_to_beijing_business_day(monkeypatch):
     cols = _collections()
     cols["portfolio_trade_plans"] = _Collection(
@@ -8791,6 +8475,7 @@ def test_force_rebalance_defaults_base_date_to_beijing_business_day(monkeypatch)
 
 
 @pytest.mark.parametrize("open_status", ["needs_review", "approved"])
+
 def test_force_rebalance_blocks_when_lineage_has_open_trade_plan(monkeypatch, open_status):
     cols = _collections()
     cols["portfolio_trade_plans"] = _Collection(
@@ -8834,7 +8519,6 @@ def test_force_rebalance_blocks_when_lineage_has_open_trade_plan(monkeypatch, op
     assert exc.value.detail["plan_id"] == "open-plan"
     assert exc.value.detail["status"] == open_status
     assert not cols["portfolio_plan_generation_tasks"].docs
-
 
 def test_trailing_stop_run_endpoints(monkeypatch):
     cols = _collections()
@@ -8891,7 +8575,6 @@ def test_trailing_stop_run_endpoints(monkeypatch):
     )
     assert detail_resp["data"]["items"][0]["symbol"] == "000001"
 
-
 def test_update_trailing_stop_setting(monkeypatch):
     cols = _collections()
     cols["portfolio_trade_plans"].docs.append(
@@ -8934,7 +8617,6 @@ def test_update_trailing_stop_setting(monkeypatch):
     )
     assert control["trailing_stop_pct"] is None
 
-
 def test_update_take_profit_setting(monkeypatch):
     cols = _collections()
     cols["portfolio_trade_plans"].docs.append(
@@ -8976,7 +8658,6 @@ def test_update_take_profit_setting(monkeypatch):
         {"strategy_template_id": "s1", "params_hash": "hash-tp", "user_id": "user-1"}
     )
     assert control["take_profit_pct"] is None
-
 
 def test_update_live_execution_mode_setting(monkeypatch):
     cols = _collections()
@@ -9036,7 +8717,6 @@ def test_update_live_execution_mode_setting(monkeypatch):
         {"strategy_template_id": "s1", "params_hash": "hash-live", "user_id": "user-1"}
     )
     assert control["live_execution_mode"] == "manual_review"
-
 
 def test_update_live_execution_mode_rejects_paper_lineage_and_missing_account(monkeypatch):
     cols = _collections()
@@ -9100,7 +8780,6 @@ def test_update_live_execution_mode_rejects_paper_lineage_and_missing_account(mo
         )
     assert "no bound securities account" in str(exc_info.value.detail)
 
-
 def test_lineage_timeline_includes_trailing_stop_setting(monkeypatch):
     cols = _collections()
     fin = _finance_collections()
@@ -9157,7 +8836,6 @@ def test_lineage_timeline_includes_trailing_stop_setting(monkeypatch):
     assert live_setting["live_execution_mode"] == "auto_publish"
     assert live_setting["securities_account_id"] == "acct-live"
     assert live_setting["source"] == "lineage_controls"
-
 
 def test_distinct_trade_dates_skips_closed_calendar_rows():
     """trade_calendar now stores closed days too; they must not count as sessions."""
@@ -9251,7 +8929,6 @@ def _lineage_lock_setup(monkeypatch, *, bound_account="acct-1"):
     monkeypatch.setattr(portfolio_plans, "get_data_db", _data_collections)
     return collections, finance
 
-
 def test_publish_live_signals_rejects_other_account_once_lineage_has_signals(monkeypatch):
     collections, finance = _lineage_lock_setup(monkeypatch)
     before = len(finance["trade_signals"].docs)
@@ -9273,7 +8950,6 @@ def test_publish_live_signals_rejects_other_account_once_lineage_has_signals(mon
     assert len(finance["trade_signals"].docs) == before
     assert collections["portfolio_lineage_controls"].docs[0]["securities_account_id"] == "acct-1"
 
-
 def test_publish_live_signals_keeps_bound_account(monkeypatch):
     _, finance = _lineage_lock_setup(monkeypatch)
 
@@ -9287,7 +8963,6 @@ def test_publish_live_signals_keeps_bound_account(monkeypatch):
 
     assert response["success"] is True
     assert response["data"]["signals"][0]["securities_account_id"] == "acct-1"
-
 
 def test_replan_remainder_rejects_other_account_once_lineage_has_signals(monkeypatch):
     collections, finance = _lineage_lock_setup(monkeypatch)
@@ -9311,7 +8986,6 @@ def test_replan_remainder_rejects_other_account_once_lineage_has_signals(monkeyp
     assert exc.value.detail["bound_account_id"] == "acct-1"
     assert not [s for s in finance["trade_signals"].docs if s.get("source") == "plan_topup"]
 
-
 def test_publish_live_signals_allows_first_account_for_lineage_without_signals(monkeypatch):
     collections, finance = _lineage_lock_setup(monkeypatch, bound_account="acct-1")
     # No live signals yet: the lineage has never been published.
@@ -9332,7 +9006,6 @@ def test_publish_live_signals_allows_first_account_for_lineage_without_signals(m
     # The lineage follows the account of its first live signal.
     assert collections["portfolio_lineage_controls"].docs[0]["securities_account_id"] == "acct-2"
 
-
 def test_publish_live_signals_ignores_control_account_when_no_live_signals(monkeypatch):
     collections, finance = _lineage_lock_setup(monkeypatch, bound_account="acct-1")
     finance["trade_signals"].docs.clear()
@@ -9351,6 +9024,234 @@ def test_publish_live_signals_ignores_control_account_when_no_live_signals(monke
     assert response["success"] is True
     assert response["data"]["signals"][0]["securities_account_id"] == "acct-1"
 
+def test_load_volatility_features_adjusts_ret_20d_across_a_split():
+    # 20 bars at 20.0 then a 2-for-1 split to 10.0; adjusted return is flat.
+    price_rows = [{"symbol": "600000", "trade_date": f"202601{i+1:02d}", "open": 20.0, "high": 21.0, "low": 19.0, "close": 20.0} for i in range(20)]
+    price_rows.append({"symbol": "600000", "trade_date": "20260121", "open": 10.0, "high": 10.5, "low": 9.5, "close": 10.0})
+    adj_rows = [{"symbol": "600000", "trade_date": f"202601{i+1:02d}", "adj_factor": 1.0} for i in range(20)]
+    adj_rows.append({"symbol": "600000", "trade_date": "20260121", "adj_factor": 2.0})
+
+    features = portfolio_plans._load_volatility_features_by_symbol(
+        {
+            "volume_price": _Collection(price_rows),
+            "stock_adj_factor": _Collection(adj_rows),
+        },
+        ["600000"],
+        base_date="20260121",
+    )
+
+    assert features["600000"]["ret_20d"] == 0.0
+
+def test_load_volatility_features_falls_back_to_neutral_when_factor_missing():
+    price_rows = [{"symbol": "600000", "trade_date": f"202601{i+1:02d}", "open": 20.0, "high": 21.0, "low": 19.0, "close": 20.0} for i in range(20)]
+    price_rows.append({"symbol": "600000", "trade_date": "20260121", "open": 10.0, "high": 10.5, "low": 9.5, "close": 10.0})
+    # Factor source exists but has no row for the split date.
+    adj_rows = [{"symbol": "600000", "trade_date": f"202601{i+1:02d}", "adj_factor": 1.0} for i in range(20)]
+
+    features = portfolio_plans._load_volatility_features_by_symbol(
+        {
+            "volume_price": _Collection(price_rows),
+            "stock_adj_factor": _Collection(adj_rows),
+        },
+        ["600000"],
+        base_date="20260121",
+    )
+
+    assert features["600000"]["ret_20d"] is None
+
+def test_load_volatility_features_falls_back_to_neutral_when_adj_source_missing():
+    price_rows = [{"symbol": "600000", "trade_date": f"202601{i+1:02d}", "open": 20.0, "high": 21.0, "low": 19.0, "close": 20.0} for i in range(20)]
+    price_rows.append({"symbol": "600000", "trade_date": "20260121", "open": 10.0, "high": 10.5, "low": 9.5, "close": 10.0})
+
+    features = portfolio_plans._load_volatility_features_by_symbol(
+        {"volume_price": _Collection(price_rows)},
+        ["600000"],
+        base_date="20260121",
+    )
+
+    # Unadjusted prices read as -50%; without the factor source the direction
+    # return must be None so the gate keeps the neutral cap.
+    assert features["600000"]["ret_20d"] is None
+
+def test_load_volatility_features_falls_back_to_neutral_when_adj_query_fails():
+    price_rows = [{"symbol": "600000", "trade_date": f"202601{i+1:02d}", "open": 20.0, "high": 21.0, "low": 19.0, "close": 20.0} for i in range(20)]
+    price_rows.append({"symbol": "600000", "trade_date": "20260121", "open": 10.0, "high": 10.5, "low": 9.5, "close": 10.0})
+
+    class _FailingCollection:
+        def find(self, *args, **kwargs):
+            raise RuntimeError("query timeout")
+
+    features = portfolio_plans._load_volatility_features_by_symbol(
+        {
+            "volume_price": _Collection(price_rows),
+            "stock_adj_factor": _FailingCollection(),
+        },
+        ["600000"],
+        base_date="20260121",
+    )
+
+    assert features["600000"]["ret_20d"] is None
+
+def test_load_volatility_features_ret_20d_with_full_320_row_window():
+    price_rows = [
+        {
+            "symbol": "600000",
+            "trade_date": f"2024{i:04d}",
+            "open": 20.0,
+            "high": 21.0,
+            "low": 19.0,
+            "close": 20.0,
+        }
+        for i in range(1, 321)
+    ]
+    adj_rows = [
+        {"symbol": "600000", "trade_date": f"2024{i:04d}", "adj_factor": 1.0}
+        for i in range(1, 321)
+    ]
+    features = portfolio_plans._load_volatility_features_by_symbol(
+        {
+            "volume_price": _Collection(price_rows),
+            "stock_adj_factor": _Collection(adj_rows),
+        },
+        ["600000"],
+        base_date="20240320",
+    )
+    # Must not be None: the adj map covers the 21-bar tail, not the whole window.
+    assert features["600000"]["ret_20d"] == 0.0
+
+def test_replan_remainder_partial_passes_plan_to_partition(monkeypatch):
+    collections, finance, _plan = _lineage_cash_remainder_setup(
+        monkeypatch, broker_available_cash=1_000
+    )
+    captured = {}
+
+    def fake_partition(**kwargs):
+        captured.update(kwargs)
+        return kwargs["signals"], [], {"items": [], "blocked_count": 0}
+
+    import routers.portfolio_plans.publishing as publishing_module
+
+    monkeypatch.setattr(
+        publishing_module, "_partition_publishable_live_signals", fake_partition
+    )
+    asyncio.run(
+        portfolio_plans.replan_portfolio_plan_remainder(
+            "plan-user-1",
+            portfolio_plans.ReplanRemainderRequest(
+                securities_account_id="acct-1", dry_run=True, allow_partial=True
+            ),
+            current_user={"id": "user-1"},
+        )
+    )
+    assert captured["plan"]["plan_id"] == "plan-user-1"
+
+def test_publish_live_signals_partial_renormalizes_surviving_buys(monkeypatch):
+    collections = _partial_publish_collections()
+    finance = _finance_collections()
+    monkeypatch.setattr(portfolio_plans, "get_trading_db_collections", lambda: collections)
+    monkeypatch.setattr(portfolio_plans, "get_db_collections", lambda: finance)
+    monkeypatch.setattr(portfolio_plans, "get_data_db", _data_collections)
+
+    response = asyncio.run(
+        portfolio_plans.publish_portfolio_plan_live_signals(
+            "plan-user-1",
+            portfolio_plans.PublishLiveSignalsRequest(
+                securities_account_id="acct-1", dry_run=False, allow_partial=True
+            ),
+            current_user={"id": "user-1"},
+        )
+    )
+
+    data = response["data"]
+    assert data["renormalize"]["applied"] is True
+    assert data["renormalize"]["skipped_symbols"] == ["000001"]
+    # 000001's 30_000 buy budget moves to 600000, capped by max_order_amount 20_000:
+    # 20_000 / 12 = 1_666 -> 1_600 round lots.
+    assert finance["trade_signals"].docs[0]["symbol"] == "600000"
+    assert finance["trade_signals"].docs[0]["size"] == 1600
+    items = {row["symbol"]: row for row in collections["portfolio_trade_plan_items"].docs}
+    assert items["600000"]["target_shares"] == 1600
+    assert items["600000"]["delta_shares"] == 1600
+    assert items["000001"]["target_shares"] == 0
+    assert items["000001"]["delta_shares"] == 0
+    plan = collections["portfolio_trade_plans"].docs[0]
+    assert plan["reprice_summary"]["renormalize"]["applied"] is True
+    # The preview rows and the top-level signals must show the final sizes too.
+    preview = {row["symbol"]: row for row in plan["reprice_summary"]["items"]}
+    assert preview["600000"]["new_target_shares"] == 1600
+    assert preview["600000"]["new_delta_shares"] == 1600
+    assert preview["000001"]["new_delta_shares"] == 0
+    assert plan["reprice_summary"]["turnover_drift_pct"] < 0
+    published = {row["symbol"]: row for row in data["signals"]}
+    assert published["600000"]["size"] == 1600
+    ops = [row for row in collections["portfolio_plan_operation_logs"].docs if row.get("operation_type") == "publish_renormalize"]
+    assert ops and ops[0]["payload"]["redistributed_amount"] == 18000.0
+
+def test_publish_live_signals_partial_capped_back_still_persists_skipped_hold(monkeypatch):
+    collections = _partial_publish_collections()
+    finance = _finance_collections()
+    # The cap rounds the survivor's redistributed target straight back to its
+    # original 100 shares, so renormalize reports applied=False. The blocked buy
+    # was never published, so its plan item must still be persisted as hold.
+    finance["securities_accounts"].docs[0]["risk_limits"]["max_order_amount"] = 1200
+    monkeypatch.setattr(portfolio_plans, "get_trading_db_collections", lambda: collections)
+    monkeypatch.setattr(portfolio_plans, "get_db_collections", lambda: finance)
+    monkeypatch.setattr(portfolio_plans, "get_data_db", _data_collections)
+
+    response = asyncio.run(
+        portfolio_plans.publish_portfolio_plan_live_signals(
+            "plan-user-1",
+            portfolio_plans.PublishLiveSignalsRequest(
+                securities_account_id="acct-1", dry_run=False, allow_partial=True
+            ),
+            current_user={"id": "user-1"},
+        )
+    )
+
+    data = response["data"]
+    assert data["renormalize"]["applied"] is False
+    assert [doc["symbol"] for doc in finance["trade_signals"].docs] == ["600000"]
+    assert finance["trade_signals"].docs[0]["size"] == 100
+    items = {row["symbol"]: row for row in collections["portfolio_trade_plan_items"].docs}
+    assert items["000001"]["action"] == "hold"
+    assert items["000001"]["target_shares"] == 0
+    assert items["000001"]["delta_shares"] == 0
+    assert items["600000"]["action"] == "buy"
+    assert items["600000"]["delta_shares"] == 100
+
+def test_publish_live_signals_partial_skips_renormalize_after_a_buy_published(monkeypatch):
+    collections = _partial_publish_collections()
+    finance = _finance_collections()
+    # A prior run already published a buy for this plan; order_id embeds size, so
+    # a price-driven resize would not match it. Never renormalize/resend.
+    finance["trade_signals"].docs.append(
+        {
+            "order_id": "prior-buy",
+            "user_id": "user-1",
+            "plan_id": "plan-user-1",
+            "action": "buy",
+            "mode": "live",
+            "status": "filled",
+        }
+    )
+    monkeypatch.setattr(portfolio_plans, "get_trading_db_collections", lambda: collections)
+    monkeypatch.setattr(portfolio_plans, "get_db_collections", lambda: finance)
+    monkeypatch.setattr(portfolio_plans, "get_data_db", _data_collections)
+
+    response = asyncio.run(
+        portfolio_plans.publish_portfolio_plan_live_signals(
+            "plan-user-1",
+            portfolio_plans.PublishLiveSignalsRequest(
+                securities_account_id="acct-1", dry_run=False, allow_partial=True
+            ),
+            current_user={"id": "user-1"},
+        )
+    )
+
+    data = response["data"]
+    assert data["renormalize"]["applied"] is False
+    assert finance["trade_signals"].docs[-1]["symbol"] == "600000"
+    assert finance["trade_signals"].docs[-1]["size"] == 100
 
 def _publish_partial_with_prior_buy(monkeypatch, prior_buy):
     collections = _partial_publish_collections()
@@ -9370,7 +9271,6 @@ def _publish_partial_with_prior_buy(monkeypatch, prior_buy):
     )
     return response["data"], finance
 
-
 def test_publish_skips_renormalize_when_prior_buy_is_partial_cancelled(monkeypatch):
     # partial_cancelled means partially filled then cancelled: money is already
     # out, so a retry must not re-amplify the survivors.
@@ -9388,7 +9288,6 @@ def test_publish_skips_renormalize_when_prior_buy_is_partial_cancelled(monkeypat
     )
     assert data["renormalize"]["applied"] is False
     assert finance["trade_signals"].docs[-1]["size"] == 100
-
 
 def test_publish_skips_renormalize_when_cancelled_buy_has_a_fill(monkeypatch):
     data, finance = _publish_partial_with_prior_buy(
