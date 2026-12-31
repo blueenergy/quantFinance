@@ -164,7 +164,7 @@ def _synthetic_attribution_execution(
     order_id = str(execution.get("order_id") or "")
     symbol = str(execution.get("symbol") or "")
     try:
-        size = int(entry.get("filled_size") or entry.get("size") or 0)
+        size = int(entry.get("filled_size") or entry.get("size") or entry.get("shares") or 0)
     except (TypeError, ValueError):
         size = 0
     if size <= 0 or not symbol:
@@ -227,7 +227,7 @@ def _merge_book_attributions(
         if order_id:
             seen_orders.add(order_id)
         try:
-            size = int(entry.get("filled_size") or entry.get("size") or 0)
+            size = int(entry.get("filled_size") or entry.get("size") or entry.get("shares") or 0)
         except (TypeError, ValueError):
             size = 0
         if order_id and order_id in by_order:

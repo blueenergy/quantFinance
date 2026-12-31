@@ -10,6 +10,34 @@ from __future__ import annotations
 from typing import Any, Dict, List
 
 
+
+_UNFILLED_TERMINAL = {"cancelled", "canceled", "rejected", "failed", "expired"}
+_NON_FILL = _UNFILLED_TERMINAL | {
+    "pending",
+    "submitted",
+    "accepted",
+    "partially_submitted",
+    "retry",
+    "waiting",
+}
+
+
+def _ledger_fill_quantity(row: Dict[str, Any]) -> float:
+    for key in ("filled_size", "filled_qty"):
+        if row.get(key) is not None:
+            try:
+                return float(row[key])
+            except (TypeError, ValueError):
+                continue
+    status = str(row.get("status") or "").strip().lower()
+    if status in _NON_FILL:
+        return 0.0
+    try:
+        return float(row.get("quantity") or row.get("size") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def compute_realized_pnl_for_group(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Compute net position, realized P&L and average cost for one symbol group.
 
@@ -35,12 +63,12 @@ def compute_realized_pnl_for_group(trades: List[Dict[str, Any]]) -> Dict[str, An
         if side_raw not in ("BUY", "SELL"):
             continue
 
-        qty = (
-            t.get("filled_size")
-            or t.get("quantity")
-            or t.get("size")
-            or 0
-        )
+        # An explicit filled_size/filled_qty wins even when 0: a cancelled
+        # order carries size (the ordered qty) next to filled_size 0, and
+        # falling back to size inflated the ledger with phantom shares
+        # (2026-12-31: 002827 / 688048 from cancelled orders). quantity/size
+        # are only for legacy rows without fill fields, never for non-fills.
+        qty = _ledger_fill_quantity(t)
         price = (
             t.get("filled_price")
             or t.get("traded_price")
