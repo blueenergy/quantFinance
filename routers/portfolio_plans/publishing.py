@@ -42,6 +42,7 @@ from services.portfolio_risk_snapshots import capture_plan_risk_snapshot
 from services.account_sellable import LEGACY_MODE_OR_CHAIN, sellable_shares
 from services.portfolio_plan_market import (
     PRICE_SOURCE_DAILY_CLOSE,
+    renormalize_partial_buy_items,
     reprice_plan_items_for_publish,
 )
 from services.portfolio_plan_remainder import (
@@ -1402,6 +1403,123 @@ def publish_portfolio_plan_live_signals(
                 )
 
     partial = bool(skipped_by_risk) and bool(publish_new_signals)
+    # A partial publish drops blocked buys *after* the plan was sized. Re-spread
+    # their budget across the surviving buys so the lineage stays near
+    # ``equity * (1 - cash_buffer)`` instead of parking 20-40% of the book in
+    # cash. Skipped buys are reset to current shares, so this is also what keeps
+    # a manual plan from recording them as acted. Only run on a first publish
+    # (no existing signals) so a retry cannot emit a second, differently sized
+    # order under a new order_id.
+    renormalize_summary: Dict[str, Any] = {"applied": False}
+    existing_buy_signal = None
+    if skipped_by_risk and publish_new_signals and not existing_signals:
+        # order_id embeds size, so a retry at a different price would not be
+        # caught by ``existing_signals``. Guard on the plan's buys directly:
+        # never renormalize or resend once this plan has published a buy.
+        existing_buy_signal = finance_collections["trade_signals"].find_one(
+            {
+                "user_id": user_id,
+                "plan_id": plan_id,
+                "action": "buy",
+                # A fully rejected/cancelled prior buy deployed nothing, so a retry
+                # may still renormalize; anything else means money is already out.
+                "status": {
+                    "$nin": ["rejected", "cancelled", "canceled", "partial_cancelled", "failed"]
+                },
+            }
+        )
+    if (
+        skipped_by_risk
+        and publish_new_signals
+        and not existing_signals
+        and existing_buy_signal is None
+        and any(str(row.get("action") or "") == "buy" for row in skipped_by_risk)
+    ):
+        risk_limits = account.get("risk_limits") or {}
+        total_assets = _numeric(
+            account_snapshot.get("total_assets") or account_snapshot.get("total_asset")
+        )
+        updated_items, renormalize_summary = renormalize_partial_buy_items(
+            items=repriced_items,
+            skipped_items=skipped_by_risk,
+            lot_size=lot_size,
+            equity=plan_equity,
+            cash_buffer=_numeric(params_snapshot.get("cash_buffer", 0.03)),
+            max_order_amount=_numeric(
+                risk_limits.get("max_order_amount") or account.get("max_order_amount"),
+                float("inf"),
+            ),
+            max_position_pct=_numeric(
+                risk_limits.get("max_position_pct") or account.get("max_position_pct")
+            ),
+            total_assets=total_assets,
+            current_market_value_by_symbol={},
+            redistributable_blockers=_SYMBOL_INTRINSIC_BLOCKERS,
+            budget_blockers=_BUDGET_BLOCKERS,
+            int_value=_int_value,
+            numeric=_numeric,
+            symbol_key=_symbol_key,
+        )
+        if renormalize_summary.get("applied"):
+            skipped_keys = {
+                (_symbol_key(row.get("symbol")), str(row.get("action") or ""))
+                for row in skipped_by_risk
+            }
+            rebuilt_signals: List[Dict[str, Any]] = []
+            rebuild_failed = False
+            for item in updated_items:
+                try:
+                    rebuilt = build_portfolio_plan_live_signal(
+                        plan=plan, item=item, account=account, now=now
+                    )
+                except Exception:
+                    rebuild_failed = True
+                    break
+                if rebuilt is None:
+                    continue
+                row = rebuilt.to_mongo()
+                if (_symbol_key(row.get("symbol")), str(row.get("action") or "")) in skipped_keys:
+                    continue
+                rebuilt_signals.append(row)
+            recheck = _pp._build_live_publish_risk_report(
+                finance_collections=finance_collections,
+                data_collections=data_collections,
+                account=account,
+                signals=rebuilt_signals,
+                user_id=user_id,
+                trading_collections=trading_collections,
+                plan=plan,
+            )
+            recheck_blocked = not rebuilt_signals or any(
+                item.get("blockers") for item in recheck["items"]
+            )
+            if rebuild_failed or recheck_blocked:
+                renormalize_summary = {
+                    **renormalize_summary,
+                    "applied": False,
+                    "reason": (
+                        "signal_rebuild_failed" if rebuild_failed
+                        else "risk_blocker_after_renormalize"
+                    ),
+                }
+            else:
+                items = repriced_items = updated_items
+                new_signals = rebuilt_signals
+                publish_new_signals = rebuilt_signals
+                merged_items = list(recheck["items"]) + list(skipped_by_risk)
+                merged_items.sort(
+                    key=lambda row: (
+                        row.get("plan_item_rank")
+                        if row.get("plan_item_rank") is not None
+                        else 10 ** 6
+                    )
+                )
+                risk_report = {
+                    **recheck,
+                    "items": merged_items,
+                    "blocked_count": len(skipped_by_risk),
+                }
+    reprice_summary["renormalize"] = renormalize_summary
     # ``blocked`` means a confirm would publish nothing. Under all-or-nothing it
     # is any risk/reprice blocker; under allow_partial only a fully-empty publish
     # (or a hard account/capital block) counts, so a dry-run preview never shows
@@ -1443,6 +1561,16 @@ def publish_portfolio_plan_live_signals(
                 "publish_duration_ms": round((time.perf_counter() - _publish_started) * 1000.0, 1),
             },
         )
+        if renormalize_summary.get("applied"):
+            _pp._append_plan_operation_log(
+                trading_collections,
+                plan_id=plan_id,
+                user_id=user_id,
+                operation_type="publish_renormalize",
+                status="success",
+                message="blocked buy budget redistributed across surviving buys",
+                payload=renormalize_summary,
+            )
         if book_reconciliation.get("applicable") and not book_reconciliation.get("in_sync", True):
             _pp._append_plan_operation_log(
                 trading_collections,
@@ -1530,6 +1658,7 @@ def publish_portfolio_plan_live_signals(
                 "skipped_by_risk": skipped_by_risk,
                 "risk_report": risk_report,
                 "reprice_summary": reprice_summary,
+                "renormalize": renormalize_summary,
                 "inserted_count": inserted_count,
                 "existing_count": len(existing_signals),
                 "publishable_count": len(publish_new_signals),

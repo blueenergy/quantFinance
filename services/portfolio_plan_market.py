@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from stock_data_access.board_lots import is_star_market, normalize_board_target_shares
 
@@ -566,6 +566,179 @@ def reprice_plan_items_for_publish(
         "items": diff_rows,
     }
     return working_items, summary
+
+
+def renormalize_partial_buy_items(
+    *,
+    items: List[Dict[str, Any]],
+    skipped_items: List[Dict[str, Any]],
+    lot_size: int,
+    equity: float,
+    cash_buffer: float,
+    max_order_amount: Optional[float],
+    max_position_pct: Optional[float],
+    total_assets: Optional[float],
+    current_market_value_by_symbol: Optional[Dict[str, float]],
+    redistributable_blockers: Iterable[str],
+    budget_blockers: Iterable[str],
+    int_value: Callable[[Any, int], int],
+    numeric: Callable[[Any], float],
+    symbol_key: Callable[[Any], str],
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Redistribute the buy budget freed by risk-skipped symbols.
+
+    A partial live publish drops blocked buys *after* the plan was sized at
+    ``equity * (1 - cash_buffer)``. Without this step the freed budget stays in
+    cash and the lineage runs persistently under-invested. Here the surviving
+    buy items are scaled up pro-rata, snapped to board lots, and capped by the
+    per-order and per-position limits. Skipped buy items are reset to their
+    current shares so they are neither republished nor recorded as acted.
+
+    Only *symbol-intrinsic* blockers free budget. Symbols dropped for a budget
+    blocker (``insufficient_cash`` / ``max_daily_amount``) had no funding to
+    redistribute, so their amount is ignored.
+    """
+    redistributable = {str(x) for x in (redistributable_blockers or ())}
+    budget = {str(x) for x in (budget_blockers or ())}
+    working = [dict(item) for item in items]
+    by_symbol: Dict[str, Dict[str, Any]] = {
+        symbol_key(item.get("symbol")): item for item in working
+    }
+
+    skipped_buys: Dict[str, Dict[str, Any]] = {}
+    redistributable_amount = 0.0
+    for row in skipped_items or ():
+        if str(row.get("action") or "buy") != "buy":
+            continue
+        key = symbol_key(row.get("symbol"))
+        blockers = {str(b) for b in (row.get("blockers") or ())}
+        skipped_buys[key] = row
+        if blockers & redistributable and not (blockers & budget):
+            amount = numeric(row.get("estimated_amount"))
+            if amount <= 0:
+                amount = abs(numeric(row.get("size")) * numeric(row.get("price")))
+            redistributable_amount += amount
+
+    summary: Dict[str, Any] = {
+        "applied": False,
+        "factor": 1.0,
+        "redistributed_amount": 0.0,
+        "skipped_symbols": sorted(
+            str((row or {}).get("symbol") or "") for row in skipped_buys.values()
+        ),
+    }
+    if redistributable_amount <= 0:
+        summary["reason"] = "no_redistributable_budget"
+        return working, summary
+
+    survivors = [
+        item
+        for item in working
+        if str(item.get("action") or "") == "buy"
+        and int_value(item.get("delta_shares")) > 0
+        and symbol_key(item.get("symbol")) not in skipped_buys
+    ]
+    current_amount = sum(
+        int_value(item.get("delta_shares")) * numeric(item.get("estimated_price"))
+        for item in survivors
+    )
+    if not survivors or current_amount <= 0:
+        summary["reason"] = "no_surviving_buys"
+        return working, summary
+
+    lot = max(1, int(lot_size or 1))
+    target_total = current_amount + redistributable_amount
+    if equity and float(equity) > 0:
+        buffer = numeric(cash_buffer) if cash_buffer is not None else 1.0
+        cap_total = float(equity) * max(0.0, 1.0 - buffer)
+        if cap_total > current_amount:
+            target_total = min(target_total, cap_total)
+    if target_total <= current_amount:
+        summary["reason"] = "budget_cap_reached"
+        return working, summary
+
+    scale = target_total / current_amount
+    mv_by_symbol = current_market_value_by_symbol or {}
+    capped_symbols: List[str] = []
+    redistributed = 0.0
+    for item in survivors:
+        symbol = str(item.get("symbol") or "")
+        price = numeric(item.get("estimated_price"))
+        if price <= 0:
+            continue
+        current = int_value(item.get("current_shares"))
+        old_delta = int_value(item.get("delta_shares"))
+        desired_delta = max(old_delta, int(old_delta * scale))
+        if is_star_market(symbol):
+            target, _ = normalize_board_target_shares(
+                current, current + desired_delta, price, lot, symbol
+            )
+            new_delta = max(old_delta, target - current)
+        else:
+            new_delta = max(old_delta, (desired_delta // lot) * lot)
+
+        cap_values: List[float] = []
+        order_cap = float(max_order_amount) if max_order_amount else 0.0
+        if 0 < order_cap < float("inf"):
+            cap_values.append(order_cap)
+        if (
+            max_position_pct
+            and float(max_position_pct) > 0
+            and total_assets
+            and float(total_assets) > 0
+        ):
+            headroom = (
+                float(max_position_pct) / 100.0 * float(total_assets)
+                - numeric(mv_by_symbol.get(symbol_key(symbol)))
+            )
+            cap_values.append(max(0.0, headroom))
+        if cap_values:
+            max_shares = int(min(cap_values) // price)
+            if is_star_market(symbol):
+                capped_delta = max_shares
+            else:
+                capped_delta = (max_shares // lot) * lot
+            if capped_delta < new_delta:
+                new_delta = max(old_delta, capped_delta)
+                capped_symbols.append(symbol)
+
+        if new_delta <= old_delta:
+            continue
+        item["renormalized_from_shares"] = int_value(item.get("target_shares"))
+        item["target_shares"] = current + new_delta
+        item["delta_shares"] = new_delta
+        item["estimated_amount"] = new_delta * price
+        item["action"] = "buy"
+        item["warnings"] = sorted(
+            set([*(item.get("warnings") or []), "renormalized"])
+        )
+        redistributed += (new_delta - old_delta) * price
+
+    # Every skipped buy keeps its current shares: not republished, not marked acted.
+    for key in skipped_buys:
+        item = by_symbol.get(key)
+        if not item:
+            continue
+        current = int_value(item.get("current_shares"))
+        item["target_shares"] = current
+        item["delta_shares"] = 0
+        item["estimated_amount"] = None
+        item["action"] = "hold"
+
+    new_total = sum(
+        int_value(item.get("delta_shares")) * numeric(item.get("estimated_price"))
+        for item in survivors
+    )
+    summary.update(
+        {
+            "applied": redistributed > 1e-6,
+            "factor": round(new_total / current_amount, 4) if current_amount else 1.0,
+            "redistributed_amount": round(redistributed, 2),
+            "target_total_amount": round(new_total, 2),
+            "capped_symbols": sorted(capped_symbols),
+        }
+    )
+    return working, summary
 
 
 def _target_slot_amount(plan: Dict[str, Any], top_n: int, numeric: Callable[[Any], float]) -> Optional[float]:
