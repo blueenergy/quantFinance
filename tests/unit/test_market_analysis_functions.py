@@ -452,6 +452,58 @@ class TestGenerateMarketAnalysisTask:
 
 
 @pytest.mark.unit
+class TestGenerateGlobalAnalysisTask:
+    """scheduler.generate_global_analysis_task — holiday guard + enqueue."""
+
+    @staticmethod
+    def _patch(monkeypatch, fake_tasks_col, fake_users_coll, is_open):
+        def fake_get_collections():
+            return {
+                "analysis_tasks": fake_tasks_col,
+                "users": fake_users_coll,
+            }
+
+        import db
+
+        monkeypatch.setattr(db, "get_db_collections", fake_get_collections)
+        monkeypatch.setattr(db, "get_data_db", lambda: {"trade_calendar": MagicMock()})
+
+        import scheduler as sched_mod
+
+        monkeypatch.setattr(sched_mod, "is_sse_open_day", lambda calendar, day: is_open)
+        return sched_mod
+
+    def test_schedules_on_trading_day(self, monkeypatch):
+        from scheduler import generate_global_analysis_task
+
+        fake_tasks_col = MagicMock()
+        fake_tasks_col.find_one.return_value = None
+        fake_tasks_col.insert_one.return_value.inserted_id = "global-id"
+        fake_users_col = MagicMock()
+        fake_users_col.find_one.return_value = {"_id": "admin-id"}
+
+        self._patch(monkeypatch, fake_tasks_col, fake_users_col, True)
+
+        generate_global_analysis_task("global_analysis_0830")
+
+        fake_tasks_col.insert_one.assert_called_once()
+        inserted = fake_tasks_col.insert_one.call_args[0][0]
+        assert inserted["type"] == "global_analysis"
+        assert inserted["params"]["job_id"] == "global_analysis_0830"
+
+    def test_skips_non_trading_day(self, monkeypatch):
+        from scheduler import generate_global_analysis_task
+
+        fake_tasks_col = MagicMock()
+        fake_users_col = MagicMock()
+        self._patch(monkeypatch, fake_tasks_col, fake_users_col, False)
+
+        generate_global_analysis_task("global_analysis_0830")
+
+        fake_tasks_col.insert_one.assert_not_called()
+
+
+@pytest.mark.unit
 class TestMarketInsightFocusReviewSchedule:
     def test_task_map_registers_focus_review_job(self):
         import scheduler as sched_mod
