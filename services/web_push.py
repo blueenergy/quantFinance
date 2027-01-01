@@ -98,7 +98,11 @@ def _valid_tab(value: Any) -> Optional[str]:
     return text if text in VALID_TABS else None
 
 
-def build_push_payload(notification: Dict[str, Any], notification_id: Optional[str] = None) -> Dict[str, Any]:
+def build_push_payload(
+    notification: Dict[str, Any],
+    notification_id: Optional[str] = None,
+    unread_count: Optional[int] = None,
+) -> Dict[str, Any]:
     """Build the JSON payload consumed by the mobile service worker."""
     ntype = str(notification.get("type") or "")
     data = notification.get("data") if isinstance(notification.get("data"), dict) else {}
@@ -123,6 +127,11 @@ def build_push_payload(notification: Dict[str, Any], notification_id: Optional[s
     }
     if notification_id:
         payload["notification_id"] = str(notification_id)
+    if unread_count is not None:
+        try:
+            payload["unread"] = max(0, int(unread_count))
+        except (TypeError, ValueError):
+            pass
     return payload
 
 
@@ -285,6 +294,18 @@ def send_web_push(
     return {"ok": True, "status": 201, "gone": False, "error": None}
 
 
+def _unread_count(collections: Dict[str, Any], uid: str) -> Optional[int]:
+    """Unread notifications for the user, used for the PWA icon badge."""
+    notifications_coll = collections.get("notifications")
+    if notifications_coll is None:
+        return None
+    try:
+        return int(notifications_coll.count_documents({"user_id": uid, "is_read": False}))
+    except Exception:
+        logger.exception("web_push: failed to count unread notifications")
+        return None
+
+
 def send_push_to_user(
     collections: Dict[str, Any],
     user_id: Any,
@@ -315,7 +336,11 @@ def send_push_to_user(
         return {"sent": 0, "failed": 0, "gone": 0, "skipped": "no_store"}
 
     subscriptions: List[Dict[str, Any]] = list(subs_coll.find({"user_id": uid}))
-    payload = build_push_payload(notification, notification_id)
+    payload = build_push_payload(
+        notification,
+        notification_id,
+        unread_count=_unread_count(collections, uid),
+    )
     sent = failed = gone = 0
     for sub in subscriptions:
         result = send_web_push(collections, sub, payload)

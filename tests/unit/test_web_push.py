@@ -90,6 +90,41 @@ def test_build_payload_maps_type_to_tab_and_truncates():
     assert len(payload["body"]) == web_push.MAX_BODY_CHARS
 
 
+def test_build_payload_includes_unread_count_for_badge():
+    payload = web_push.build_push_payload(
+        {"type": "system_alert", "title": "t", "message": "m"},
+        unread_count=7,
+    )
+    assert payload["unread"] == 7
+    assert "unread" not in web_push.build_push_payload({"type": "system_alert"})
+    assert web_push.build_push_payload({"type": "x"}, unread_count=-3)["unread"] == 0
+
+
+def test_dispatch_sends_current_unread_count(monkeypatch, fake_collections):
+    for key, value in VAPID_ENV.items():
+        monkeypatch.setenv(key, value)
+    _enable_push(fake_collections)
+    _subscribe(fake_collections)
+    fake_collections["notifications"].insert_many(
+        [
+            {"user_id": USER_ID, "is_read": False, "type": "signal_generated"},
+            {"user_id": USER_ID, "is_read": False, "type": "signal_generated"},
+            {"user_id": USER_ID, "is_read": True, "type": "signal_generated"},
+            {"user_id": "other", "is_read": False, "type": "signal_generated"},
+        ]
+    )
+    calls = []
+    monkeypatch.setattr(web_push, "_call_webpush", lambda **kwargs: calls.append(kwargs))
+
+    web_push.dispatch_push_for_notification(
+        fake_collections,
+        {"user_id": USER_ID, "type": "signal_generated", "title": "t", "message": "m"},
+        notification_id="nid",
+    )
+
+    assert '"unread": 2' in calls[0]["data"]
+
+
 def test_event_notification_types_map_to_categories_and_tabs():
     assert web_push.category_for_type("national_team") == "signal"
     assert web_push.category_for_type("watchlist_mover") == "signal"
