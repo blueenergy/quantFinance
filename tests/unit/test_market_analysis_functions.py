@@ -342,6 +342,26 @@ class TestGenerateMarketAnalysisTask:
         import db
 
         monkeypatch.setattr(db, "get_db_collections", fake_get_collections)
+        monkeypatch.setattr(db, "get_data_db", lambda: {"trade_calendar": MagicMock()})
+
+        import scheduler as sched_mod
+
+        monkeypatch.setattr(sched_mod, "is_sse_open_day", lambda calendar, day: True)
+
+    def test_skips_non_trading_day(self, monkeypatch):
+        from scheduler import generate_market_analysis_task
+
+        fake_tasks_col = MagicMock()
+        fake_users_coll = MagicMock()
+        self._patch_collections(monkeypatch, fake_tasks_col, fake_users_coll)
+
+        import scheduler as sched_mod
+
+        monkeypatch.setattr(sched_mod, "is_sse_open_day", lambda calendar, day: False)
+
+        generate_market_analysis_task("market_analysis_1130")
+
+        fake_tasks_col.insert_one.assert_not_called()
 
     def test_schedule_success(self, monkeypatch):
         from scheduler import generate_market_analysis_task

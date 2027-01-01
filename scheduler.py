@@ -193,10 +193,15 @@ def generate_market_analysis_task(job_id: str):
     - market_analysis_1130: Intraday (午盘 11:30)
     - market_analysis_1630: Post-market (收盘 16:30) - includes THS money flow
     """
-    from db import get_db_collections
+    from db import get_data_db, get_db_collections
     from services.analysis_tasks import build_task_doc
-    
+
     try:
+        today_ymd = datetime.now().strftime('%Y%m%d')
+        if not is_sse_open_day(get_data_db()["trade_calendar"], today_ymd):
+            log.info(f"[Market Analysis] {today_ymd} is not an SSE trading day, skipping.")
+            return
+
         collections = get_db_collections()
         tasks_col = collections["analysis_tasks"]
         users_coll = collections["users"]
