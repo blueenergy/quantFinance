@@ -548,6 +548,51 @@ class TestMarketInsightFocusReviewSchedule:
 
 
 @pytest.mark.unit
+class TestMarketInsightExpectancySchedule:
+    def test_task_map_registers_expectancy_job(self):
+        import scheduler as sched_mod
+
+        assert "market_insight_expectancy_2030" in sched_mod.TASK_MAP
+        config = sched_mod.DEFAULT_SCHEDULES["market_insight_expectancy_2030"]
+        assert config["type"] == "cron"
+        assert config["hour"] == 20
+        assert config["minute"] == 30
+        assert config["day_of_week"] == "mon-fri"
+        assert config["is_active"] is True
+
+    def test_expectancy_task_calls_builder(self, monkeypatch):
+        import scheduler as sched_mod
+        from services import market_insight_expectancy
+
+        captured = {}
+
+        def fake_build(**kwargs):
+            captured.update(kwargs)
+            return {"episodes": 1, "computed": 1, "expectancy_count": 2}
+
+        monkeypatch.setattr(market_insight_expectancy, "build_market_insight_expectancy", fake_build)
+        monkeypatch.setattr(sched_mod, "_acquire_scheduler_job_lock", lambda job_id: True)
+        monkeypatch.setattr(sched_mod, "_release_scheduler_job_lock", lambda job_id: None)
+
+        sched_mod.market_insight_expectancy_task()
+
+        assert captured["apply"] is True
+        assert len(captured["start_date"]) == 8
+
+    def test_expectancy_task_skips_without_lock(self, monkeypatch):
+        import scheduler as sched_mod
+        from services import market_insight_expectancy
+
+        build = MagicMock()
+        monkeypatch.setattr(market_insight_expectancy, "build_market_insight_expectancy", build)
+        monkeypatch.setattr(sched_mod, "_acquire_scheduler_job_lock", lambda job_id: False)
+
+        sched_mod.market_insight_expectancy_task()
+
+        build.assert_not_called()
+
+
+@pytest.mark.unit
 class TestT0SignalEvaluationSchedule:
     def test_task_map_registers_t0_signal_evaluation_job(self):
         import scheduler as sched_mod

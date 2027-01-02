@@ -203,6 +203,106 @@ def test_get_market_insight_focus_prioritizes_high_value_events(monkeypatch):
 
 
 @pytest.mark.unit
+def test_get_market_insight_focus_sorts_by_expectancy_and_splits_risks(monkeypatch):
+    finance = {
+        "market_insight_events": FakeCollection(
+            [
+                {
+                    "_id": "a",
+                    "trade_date": "20260515",
+                    "snapshot_time": "202605151030",
+                    "event_type": "SECTOR_DIFFUSION",
+                    "severity": "medium",
+                    "confidence": 95.0,
+                    "subject_type": "sector",
+                    "subject_code": "801011.SI",
+                    "subject_name": "银行",
+                    "level": "L2",
+                    "title": "银行扩散",
+                    "summary": "银行扩散。",
+                },
+                {
+                    "_id": "b",
+                    "trade_date": "20260515",
+                    "snapshot_time": "202605151031",
+                    "event_type": "COUNTER_TREND_SECTOR_STRENGTH",
+                    "severity": "high",
+                    "confidence": 60.0,
+                    "subject_type": "sector",
+                    "subject_code": "801012.SI",
+                    "subject_name": "机器人",
+                    "level": "L2",
+                    "title": "机器人逆势扩散",
+                    "summary": "机器人逆势扩散。",
+                },
+                {
+                    "_id": "c",
+                    "trade_date": "20260515",
+                    "snapshot_time": "202605151032",
+                    "event_type": "SECTOR_FALSE_STRENGTH",
+                    "severity": "medium",
+                    "confidence": 90.0,
+                    "subject_type": "sector",
+                    "subject_code": "801013.SI",
+                    "subject_name": "券商",
+                    "level": "L2",
+                    "title": "券商假强",
+                    "summary": "券商假强。",
+                },
+            ]
+        ),
+        "market_insight_expectancy": FakeCollection(
+            [
+                {
+                    "dimension": "event_type_level",
+                    "dimension_key": "event_type_level:COUNTER_TREND_SECTOR_STRENGTH|L2",
+                    "n": 100,
+                    "score": 0.002,
+                    "direction": "opportunity",
+                    "horizon": 1,
+                    "metrics": {"1": {"n": 100, "mean": 0.0025}},
+                },
+                {
+                    "dimension": "event_type_level",
+                    "dimension_key": "event_type_level:SECTOR_DIFFUSION|L2",
+                    "n": 100,
+                    "score": 0.0002,
+                    "direction": "neutral",
+                    "horizon": 1,
+                    "metrics": {"1": {"n": 100, "mean": 0.0002}},
+                },
+                {
+                    "dimension": "event_type_level",
+                    "dimension_key": "event_type_level:SECTOR_FALSE_STRENGTH|L2",
+                    "n": 100,
+                    "score": -0.001,
+                    "direction": "risk",
+                    "horizon": 1,
+                    "metrics": {"1": {"n": 100, "mean": -0.001}},
+                },
+            ]
+        ),
+    }
+    monkeypatch.setattr(engine, "get_db_collections", lambda: finance)
+
+    result = engine.get_market_insight_focus("2026-05-15", limit=5)
+
+    assert result["sort"] == "expectancy"
+    assert result["data"][0]["primary_event"]["event_type"] == "COUNTER_TREND_SECTOR_STRENGTH"
+    assert result["data"][0]["expectancy_score"] == pytest.approx(0.002)
+    assert "expectancy" in result["data"][0]["why_focus"]
+    assert result["data"][1]["primary_event"]["event_type"] == "SECTOR_DIFFUSION"
+    assert result["risks"][0]["primary_event"]["event_type"] == "SECTOR_FALSE_STRENGTH"
+    assert result["risks"][0]["direction"] == "risk"
+    assert "风险提示" in result["risks"][0]["why_focus"]
+
+    attention = engine.get_market_insight_focus("2026-05-15", limit=5, sort="attention")
+    assert attention["sort"] == "attention"
+    assert attention["data"][0]["primary_event"]["event_type"] == "SECTOR_FALSE_STRENGTH"
+    assert attention["risks"] == []
+
+
+@pytest.mark.unit
 def test_get_market_insight_focus_boosts_user_relevant_sectors(monkeypatch):
     finance = {
         "market_insight_events": FakeCollection(

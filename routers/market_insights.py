@@ -70,10 +70,16 @@ def event_types(
 def focus(
     trade_date: Optional[str] = Query(None, description="YYYYMMDD or YYYY-MM-DD"),
     limit: int = Query(5, ge=1, le=10),
+    sort: str = Query("expectancy", pattern="^(attention|expectancy)$"),
     current_user: dict = Depends(get_current_active_user),
 ):
     _require_insights_access(current_user)
-    return get_market_insight_focus(trade_date=trade_date, limit=limit, user_id=str(current_user["id"]))
+    return get_market_insight_focus(
+        trade_date=trade_date,
+        limit=limit,
+        user_id=str(current_user["id"]),
+        sort=sort,
+    )
 
 
 @router.post("/focus/feedback")

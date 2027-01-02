@@ -101,7 +101,26 @@ def test_focus_passes_trade_date_and_limit_to_engine(monkeypatch):
 
     assert res.status_code == 200
     assert res.json()["count"] == 1
-    assert captured == {"trade_date": "2026-05-15", "limit": 3, "user_id": "u1"}
+    assert captured == {"trade_date": "2026-05-15", "limit": 3, "user_id": "u1", "sort": "expectancy"}
+
+
+@pytest.mark.unit
+def test_focus_accepts_attention_sort(monkeypatch):
+    captured = {}
+
+    def fake_focus(**kwargs):
+        captured.update(kwargs)
+        return {"success": True, "trade_date": kwargs["trade_date"], "count": 0, "data": []}
+
+    monkeypatch.setattr(market_insights, "get_market_insight_focus", fake_focus)
+
+    res = _client().get(
+        "/api/market-insights/focus",
+        params={"trade_date": "2026-05-15", "sort": "attention"},
+    )
+
+    assert res.status_code == 200
+    assert captured["sort"] == "attention"
 
 
 @pytest.mark.unit

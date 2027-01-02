@@ -759,11 +759,14 @@ def get_market_insight_focus(
     trade_date: Optional[str] = None,
     limit: int = 5,
     user_id: Optional[str] = None,
+    sort: str = "expectancy",
 ) -> Dict[str, Any]:
     td = _compact_trade_date(trade_date)
     rows = list_market_insight_events(trade_date=td, limit=200)
     if not rows:
-        return {"success": True, "trade_date": td, "count": 0, "data": []}
+        return {"success": True, "trade_date": td, "sort": sort, "count": 0, "data": [], "risks": []}
+
+    from services.market_insight_expectancy import expectancy_for_event, get_expectancy_context
 
     latest_snapshot = max(str(row.get("snapshot_time") or "") for row in rows)
     relevance_context = _build_user_relevance_context(user_id)
@@ -771,6 +774,12 @@ def get_market_insight_focus(
     review_context = _build_focus_review_context(td)
     preference_context = _build_user_preference_context(user_id)
     quality_context = _build_global_quality_context()
+    expectancy_collection = (
+        get_db_collections().get("market_insight_expectancy") if sort == "expectancy" else None
+    )
+    expectancy_context = (
+        get_expectancy_context(expectancy_collection) if expectancy_collection is not None else {}
+    )
     by_subject: Dict[str, Dict[str, Any]] = {}
     for row in rows:
         focus = _build_focus_item(
@@ -781,10 +790,11 @@ def get_market_insight_focus(
             review_context,
             preference_context,
             quality_context,
+            expectancy_context if sort == "expectancy" else None,
         )
         key = _focus_subject_key(row)
         current = by_subject.get(key)
-        if not current or focus["attention_score"] > current["attention_score"]:
+        if not current or _focus_sort_value(focus, sort) > _focus_sort_value(current, sort):
             by_subject[key] = focus
         else:
             current["related_event_count"] += 1
@@ -792,12 +802,56 @@ def get_market_insight_focus(
                 set(current["related_event_types"] + [str(row.get("event_type") or "")])
             )
 
-    focus_items = sorted(
-        by_subject.values(),
-        key=lambda item: (item["attention_score"], item["primary_event"].get("snapshot_time") or ""),
+    if sort != "expectancy":
+        focus_items = sorted(
+            by_subject.values(),
+            key=lambda item: (item["attention_score"], item["primary_event"].get("snapshot_time") or ""),
+            reverse=True,
+        )[:limit]
+        return {
+            "success": True,
+            "trade_date": td,
+            "sort": "attention",
+            "count": len(focus_items),
+            "data": focus_items,
+            "risks": [],
+        }
+
+    items = list(by_subject.values())
+    risks = [item for item in items if item.get("direction") == "risk"]
+    others = [item for item in items if item.get("direction") != "risk"]
+    others.sort(
+        key=lambda item: (
+            item.get("expectancy_score") or 0.0,
+            item["attention_score"],
+            item["primary_event"].get("snapshot_time") or "",
+        ),
         reverse=True,
-    )[:limit]
-    return {"success": True, "trade_date": td, "count": len(focus_items), "data": focus_items}
+    )
+    risks.sort(
+        key=lambda item: (
+            item.get("expectancy_score") or 0.0,
+            -item["attention_score"],
+            item["primary_event"].get("snapshot_time") or "",
+        )
+    )
+    focus_items = others[:limit]
+    risk_items = risks[:limit]
+    return {
+        "success": True,
+        "trade_date": td,
+        "sort": "expectancy",
+        "count": len(focus_items),
+        "data": focus_items,
+        "risks": risk_items,
+        "risk_count": len(risk_items),
+    }
+
+
+def _focus_sort_value(item: Dict[str, Any], sort: str) -> Any:
+    if sort == "expectancy":
+        return (item.get("expectancy_score") or 0.0, item["attention_score"])
+    return (item["attention_score"],)
 
 
 def _focus_subject_key(event: Dict[str, Any]) -> str:
@@ -816,6 +870,7 @@ def _build_focus_item(
     review_context: Optional[Dict[str, Any]] = None,
     preference_context: Optional[Dict[str, Any]] = None,
     quality_context: Optional[Dict[str, Any]] = None,
+    expectancy_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     event_type = str(event.get("event_type") or "")
     confidence = _num(event.get("confidence"), 0.0) or 0.0
@@ -848,15 +903,38 @@ def _build_focus_item(
         ),
     )
     metadata = EVENT_TYPE_METADATA.get(event_type, {})
+    expectancy = None
+    if expectancy_context is not None:
+        from services.market_insight_expectancy import expectancy_for_event
+
+        expectancy = expectancy_for_event(event, expectancy_context)
+    expectancy_score = float(expectancy.get("score") or 0.0) if expectancy else 0.0
+    direction = str(expectancy.get("direction") or "unknown") if expectancy else "unknown"
+    why_focus = _focus_reason(event, metadata, attention_score, preference_weight, global_quality_weight)
+    if expectancy:
+        metrics_1d = (expectancy.get("metrics") or {}).get("1") or {}
+        if direction == "opportunity":
+            why_focus = (
+                f"历史同类事件次日相对同层级指数平均 {metrics_1d.get('mean', 0):+.2%}，"
+                f"按 expectancy 排序靠前。"
+            )
+        elif direction == "risk":
+            why_focus = (
+                f"历史同类事件后续相对收益偏弱（次日 {metrics_1d.get('mean', 0):+.2%}），"
+                "属于风险提示。"
+            )
     return {
         "focus_key": focus_key,
         "attention_score": round(attention_score, 1),
+        "expectancy": expectancy,
+        "expectancy_score": round(expectancy_score, 6),
+        "direction": direction,
         "subject_name": event.get("subject_name") or "全市场",
         "event_label": metadata.get("label") or event_type,
         "category": metadata.get("category") or "",
         "title": event.get("title") or metadata.get("label") or event_type,
         "summary": event.get("summary") or metadata.get("meaning") or "",
-        "why_focus": _focus_reason(event, metadata, attention_score, preference_weight, global_quality_weight),
+        "why_focus": why_focus,
         "next_action": _focus_next_action(event, metadata),
         "score_breakdown": {
             "confidence_component": round(confidence * 0.55, 1),

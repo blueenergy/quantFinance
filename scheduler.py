@@ -594,6 +594,29 @@ def market_insight_focus_review_task():
         _release_scheduler_job_lock(job_id)
 
 
+def market_insight_expectancy_task():
+    """Update multi-day forward-return expectancy for Fire Eye events."""
+    from services.market_insight_expectancy import build_market_insight_expectancy
+
+    job_id = "market_insight_expectancy_2030"
+    if not _acquire_scheduler_job_lock(job_id):
+        log.info("[Market Insight Expectancy] Another scheduler instance owns the lock, skipping.")
+        return
+    try:
+        start_date = (datetime.now() - timedelta(days=20)).strftime("%Y%m%d")
+        result = build_market_insight_expectancy(start_date=start_date, apply=True)
+        log.info(
+            "[Market Insight Expectancy] episodes=%s computed=%s expectancy=%s",
+            result.get("episodes", 0),
+            result.get("computed", 0),
+            result.get("expectancy_count", 0),
+        )
+    except Exception as e:
+        log.error(f"[Market Insight Expectancy] failed: {e}", exc_info=True)
+    finally:
+        _release_scheduler_job_lock(job_id)
+
+
 def t0_signal_evaluation_task():
     """盘后评估 T+0 信号（5/15/30/60m、close、t1_open/t1_max，幂等 upsert）。
 
@@ -1283,6 +1306,7 @@ TASK_MAP = {
         'theme_lag_validation_subscribe_1630'
     ),
     'market_insight_focus_review_1530': market_insight_focus_review_task,
+    'market_insight_expectancy_2030': market_insight_expectancy_task,
     'strategy_lab_loop_tick': strategy_lab_loop_tick_task,
     't0_signal_evaluation': t0_signal_evaluation_task,
     'equity_snapshot_close': equity_snapshot_close_task,
@@ -1425,6 +1449,14 @@ DEFAULT_SCHEDULES = {
         'name': "火眼金睛焦点盘后验证 (15:30)",
         'type': "cron",
         'hour': 15,
+        'minute': 30,
+        'day_of_week': 'mon-fri',
+        'is_active': True,
+    },
+    'market_insight_expectancy_2030': {
+        'name': "火眼金睛多日 expectancy 更新 (20:30)",
+        'type': "cron",
+        'hour': 20,
         'minute': 30,
         'day_of_week': 'mon-fri',
         'is_active': True,
