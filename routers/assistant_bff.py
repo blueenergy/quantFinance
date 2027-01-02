@@ -237,6 +237,25 @@ def _finance_collections() -> Dict[str, Any]:
         return {}
 
 
+def _suggestion_collections() -> Dict[str, Any]:
+    """Extra read-only collections used only by data-aware suggestions.
+
+    Kept separate from ``_finance_collections`` so the market/realtime/analyzer
+    DBs stay out of callers that only need the finance collections.
+    """
+    out: Dict[str, Any] = {}
+    try:
+        from db import get_analyzer_db, get_data_db
+
+        data = get_data_db()
+        out["market_regime_reports"] = data.get("market_regime_reports")
+        out["volume_price_realtime_latest"] = data.get("volume_price_realtime_latest")
+        out["market_analysis_cache"] = get_analyzer_db().get("market_analysis_cache")
+    except Exception:  # noqa: BLE001
+        return {}
+    return out
+
+
 def _require_chat_collections() -> Tuple[Any, Any]:
     try:
         conversations, messages = _chat_collections()
@@ -1153,6 +1172,7 @@ async def get_assistant_suggestions(
         user_id=uid,
         finance_cols=cols,
         data_cols=cols,
+        extra_cols=_suggestion_collections(),
     )
     return {
         "suggestions": suggestions,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -36,14 +37,20 @@ class MemoryCollection:
         self.docs.append(dict(doc))
         return SimpleNamespace(inserted_id=doc.get("_id"))
 
-    def find(self, query=None, projection=None):
-        return [dict(d) for d in self.docs if self._matches(d, query)]
+    def find(self, query=None, projection=None, **kwargs):
+        rows = [dict(d) for d in self.docs if self._matches(d, query)]
+        sort = kwargs.get("sort")
+        if sort:
+            for key, direction in reversed(list(sort)):
+                rows.sort(
+                    key=lambda d: (d.get(key) is None, d.get(key)),
+                    reverse=direction < 0,
+                )
+        return rows
 
-    def find_one(self, query=None, projection=None):
-        for d in self.docs:
-            if self._matches(d, query):
-                return dict(d)
-        return None
+    def find_one(self, query=None, projection=None, **kwargs):
+        rows = self.find(query, projection, **kwargs)
+        return rows[0] if rows else None
 
     def update_one(self, query, update):
         updated = 0
@@ -89,6 +96,7 @@ def _no_real_mongo(monkeypatch):
         "_finance_collections",
         lambda: {"users": users, "module_requests": requests},
     )
+    monkeypatch.setattr(assistant_bff, "_suggestion_collections", lambda: {})
 
 
 @pytest.fixture
@@ -192,6 +200,216 @@ def test_suggestions_page_profiles_cover_non_key_tabs(app_and_client):
     )
     assert invalid.status_code == 200
     assert "details" not in invalid.json()["context"]
+
+
+def _today_cst() -> datetime:
+    return datetime.now(timezone(timedelta(hours=8)))
+
+
+def test_suggestions_market_use_latest_regime_and_mood(monkeypatch, app_and_client):
+    _, client, _ = app_and_client
+    today = _today_cst()
+    extra = {
+        "market_regime_reports": MemoryCollection(
+            [{"scan_date": today.strftime("%Y%m%d"), "composite_alert": "high"}]
+        ),
+        "market_analysis_cache": MemoryCollection(
+            [
+                {
+                    "analysis_date": today.strftime("%Y-%m-%d"),
+                    "time_slot": "1630",
+                    "analysis_result": {
+                        "mood": "谨慎乐观",
+                        "analysisType": "盘后复盘",
+                    },
+                }
+            ]
+        ),
+    }
+    monkeypatch.setattr(assistant_bff, "_suggestion_collections", lambda: extra)
+
+    resp = client.get("/api/assistant/suggestions?tab=market-analysis")
+    assert resp.status_code == 200
+    texts = [s["text"] for s in resp.json()["suggestions"]]
+    assert len(texts) == 4
+    assert "温度计" in texts[0] and "高风险" in texts[0]
+    assert any("谨慎乐观" in text for text in texts)
+
+
+def test_suggestions_portfolio_use_selected_account(monkeypatch, app_and_client):
+    _, client, _ = app_and_client
+    dummy = {
+        "trader_accounts": MemoryCollection(
+            [
+                {
+                    "user_id": "user-1",
+                    "securities_account_id": "acc1",
+                    "account_id": "A1",
+                    "synced_at": "2027-01-01T10:00:00",
+                    "total_asset": 100000,
+                    "cash": 40000,
+                },
+                {
+                    "user_id": "user-1",
+                    "securities_account_id": "acc2",
+                    "account_id": "A2",
+                    "synced_at": "2027-01-02T10:00:00",
+                    "total_asset": 500000,
+                    "cash": 1000,
+                },
+            ]
+        ),
+        "trader_positions": MemoryCollection(
+            [
+                {
+                    "user_id": "user-1",
+                    "securities_account_id": "acc1",
+                    "symbol": "600114.SH",
+                    "qty": 1000,
+                    "market_value": 100000,
+                    "avg_price": 30,
+                    "last_price": 21,
+                    "unrealized_pnl_pct": -29.0,
+                },
+                {
+                    "user_id": "user-1",
+                    "securities_account_id": "acc2",
+                    "symbol": "000001.SZ",
+                    "qty": 100,
+                    "market_value": 900000,
+                    "avg_price": 10,
+                    "last_price": 12,
+                    "unrealized_pnl_pct": 20.0,
+                },
+            ]
+        ),
+        "stock_info": MemoryCollection(
+            [
+                {"symbol": "600114.SH", "name": "东睦股份"},
+                {"symbol": "000001.SZ", "name": "平安银行"},
+            ]
+        ),
+    }
+    monkeypatch.setattr(assistant_bff, "_finance_collections", lambda: dummy)
+
+    resp = client.get(
+        "/api/assistant/suggestions",
+        params={
+            "tab": "securities",
+            "details": json.dumps(
+                {"securities_account_id": "acc1", "unknown": "drop"}
+            ),
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    texts = [s["text"] for s in body["suggestions"]]
+    assert len(texts) == 4
+    assert "东睦股份" in texts[0] and "浮亏约 29%" in texts[0]
+    assert "平安银行" not in " ".join(texts)
+    assert any("现金占比约 40%" in text for text in texts)
+    assert body["context"]["details"] == {"securities_account_id": "acc1"}
+
+
+def test_suggestions_stock_use_score_and_user_holding(monkeypatch, app_and_client):
+    _, client, _ = app_and_client
+    today = _today_cst().strftime("%Y%m%d")
+    dummy = {
+        "stock_info": MemoryCollection(
+            [{"symbol": "600114.SH", "name": "东睦股份"}]
+        ),
+        "stock_scores": MemoryCollection(
+            [
+                {
+                    "symbol": "600114.SH",
+                    "name": "东睦股份",
+                    "score_date": today,
+                    "composite_score": {"balanced": 52.69},
+                    "overall_rating": "⚠️ 不推荐",
+                    "technical_score": 42.0,
+                    "fundamental_score": 56.3,
+                    "money_flow_score": 48.0,
+                    "recommendations": {"risk_level": "高风险"},
+                }
+            ]
+        ),
+        "trader_positions": MemoryCollection(
+            [
+                {
+                    "user_id": "user-1",
+                    "symbol": "600114.SH",
+                    "qty": 1000,
+                    "market_value": 20000,
+                    "avg_price": 30,
+                    "last_price": 21,
+                    "unrealized_pnl_pct": -29.0,
+                },
+                {
+                    "user_id": "someone-else",
+                    "symbol": "600114.SH",
+                    "qty": 999,
+                    "market_value": 999999,
+                    "avg_price": 1,
+                    "last_price": 100,
+                    "unrealized_pnl_pct": 9900.0,
+                },
+            ]
+        ),
+    }
+    monkeypatch.setattr(assistant_bff, "_finance_collections", lambda: dummy)
+
+    resp = client.get(
+        "/api/assistant/suggestions?tab=stock-workbench&symbol=600114"
+    )
+    assert resp.status_code == 200
+    texts = [s["text"] for s in resp.json()["suggestions"]]
+    assert len(texts) == 4
+    assert "综合评分 53 分" in texts[0] and "不推荐" in texts[0]
+    assert any("技术面" in text for text in texts)
+    assert any("你持有" in text and "浮亏约 29%" in text for text in texts)
+
+
+def test_suggestions_watchlist_use_realtime_leader_and_laggard(
+    monkeypatch, app_and_client
+):
+    _, client, _ = app_and_client
+    today = _today_cst().strftime("%Y%m%d")
+    dummy = {
+        "user_watchlists": MemoryCollection(
+            [
+                {
+                    "user_id": "user-1",
+                    "symbols": ["600114.SH", "600389.SH", "000001.SZ"],
+                }
+            ]
+        ),
+        "stock_info": MemoryCollection(
+            [
+                {"symbol": "600114.SH", "name": "东睦股份"},
+                {"symbol": "600389.SH", "name": "江山股份"},
+                {"symbol": "000001.SZ", "name": "平安银行"},
+            ]
+        ),
+    }
+    extra = {
+        "volume_price_realtime_latest": MemoryCollection(
+            [
+                {"symbol": "600114.SH", "pct_chg": 3.2, "trade_date": today},
+                {"symbol": "600389.SH", "pct_chg": -4.1, "trade_date": today},
+                {"symbol": "000001.SZ", "pct_chg": 0.4, "trade_date": today},
+            ]
+        )
+    }
+    monkeypatch.setattr(assistant_bff, "_finance_collections", lambda: dummy)
+    monkeypatch.setattr(assistant_bff, "_suggestion_collections", lambda: extra)
+
+    resp = client.get("/api/assistant/suggestions?tab=watchlist")
+    assert resp.status_code == 200
+    texts = [s["text"] for s in resp.json()["suggestions"]]
+    assert len(texts) == 4
+    assert "领涨" in texts[0] and "东睦股份" in texts[0]
+    assert "领跌" in texts[1] and "江山股份" in texts[1]
+    assert any("3 只" in text for text in texts)
 
 
 def test_conversation_crud_is_user_scoped(memory_store, app_and_client):

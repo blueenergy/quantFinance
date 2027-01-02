@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from services import assistant_pages as chat_pages
+from services import assistant_suggestion_data as suggestion_data
 
 DEFAULT_TITLE = "新对话"
 MAX_TITLE_CHARS = 36
@@ -365,6 +366,27 @@ def _item(slug: str, text: str) -> Dict[str, str]:
     return {"id": slug, "text": text}
 
 
+def _merge_suggestions(
+    primary: List[Dict[str, str]],
+    defaults: List[Dict[str, str]],
+    limit: int = 4,
+) -> List[Dict[str, str]]:
+    """Put data-aware questions first, then fill from the static defaults."""
+    out: List[Dict[str, str]] = []
+    seen = set()
+    for item in list(primary or []) + list(defaults or []):
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text") or "").strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        out.append(item)
+        if len(out) >= limit:
+            break
+    return out
+
+
 def _stock_suggestions(symbol: str, name: str) -> List[Dict[str, str]]:
     sym = normalize_symbol(symbol)
     if not sym:
@@ -422,6 +444,7 @@ def build_suggestions(
     user_id: str = "",
     finance_cols: Any = None,
     data_cols: Any = None,
+    extra_cols: Any = None,
 ) -> List[Dict[str, str]]:
     """Return 3-4 deterministic questions for the current dashboard page."""
     tab_id = str(tab or "").strip()
@@ -433,17 +456,25 @@ def build_suggestions(
     profile = chat_pages.get_profile(tab_id)
 
     if tab_id in ("stock-workbench", "chart") and sym:
-        return _stock_suggestions(sym, stock_name)
+        defaults = _stock_suggestions(sym, stock_name)
+        dynamic = suggestion_data.stock_dynamic(
+            sym, stock_name, user_id, finance_cols, data_cols
+        )
+        return _merge_suggestions(dynamic, defaults) if dynamic else defaults
 
     if tab_id == "watchlist":
         count = _watchlist_count(finance_cols, user_id)
         count_text = f" {count} 只" if count > 0 else ""
-        return [
+        defaults = [
             _item("watchlist-review", f"复盘我自选股池{count_text}今日整体表现"),
             _item("watchlist-movers", "自选股里哪些标的今天出现明显异动？"),
             _item("watchlist-pick", "结合评分和资金流，帮我挑出 3 只最值得跟踪的自选股"),
             _item("watchlist-risk", "自选股中有哪些触及止损或需要重新评估？"),
         ]
+        dynamic = suggestion_data.watchlist_dynamic(
+            user_id, finance_cols, data_cols, extra_cols
+        )
+        return _merge_suggestions(dynamic, defaults) if dynamic else defaults
 
     if tab_id == "limit-up-ladder":
         return [
@@ -484,11 +515,17 @@ def build_suggestions(
         ]
 
     if tab_id in ("portfolio-overview", "portfolio-plans", "securities"):
-        return [
+        defaults = [
             _item("portfolio-review", "帮我复盘当前持仓的集中度、浮盈亏和主要风险"),
             _item("portfolio-adjust", "结合最新策略信号，给出当前持仓的调整建议"),
             _item("portfolio-plan", "最近组合交易计划有哪些变化需要我确认？"),
         ]
+        if tab_id == "securities":
+            dynamic = suggestion_data.portfolio_dynamic(
+                user_id, finance_cols, data_cols, detail_map
+            )
+            return _merge_suggestions(dynamic, defaults) if dynamic else defaults
+        return defaults
 
     if tab_id == "portfolio-research" and detail_map.get("job_id"):
         job_id = detail_map["job_id"]
@@ -563,11 +600,13 @@ def build_suggestions(
         ]
 
     if tab_id in ("market-analysis", "market-insights"):
-        return [
+        defaults = [
             _item("market-summary", "总结今天大盘和板块主线"),
             _item("market-risk", "今天市场有哪些需要警惕的风险？"),
             _item("market-ladder", "连板天梯和短线情绪现在什么情况？"),
         ]
+        dynamic = suggestion_data.market_dynamic(extra_cols)
+        return _merge_suggestions(dynamic, defaults) if dynamic else defaults
 
     if tab_id == "data-catalog":
         entry_key = detail_map.get("entry_key", "")

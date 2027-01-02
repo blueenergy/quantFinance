@@ -635,6 +635,7 @@ PAGE_PROFILES: Dict[str, Dict[str, Any]] = {
         "trading",
         "证券账户资产、持仓、资金与账户风险",
         "可读取组合快照（portfolio_snapshot）与账户相关数据；仅按当前用户权限。",
+        allowed_details={"securities_account_id": 64},
     ),
 
     # 数据
