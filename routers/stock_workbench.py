@@ -2486,6 +2486,20 @@ def get_stock_workbench_trading(
     }
 
 
+@router.get("/{symbol}/workbench/swing-decision")
+def get_stock_workbench_swing_decision(
+    symbol: str,
+    current_user: Dict[str, Any] = Depends(get_current_active_user),
+):
+    """1-5 day swing decision card for empty and holding positions."""
+    from services.stock_swing_decision import build_swing_decision
+
+    return {
+        "success": True,
+        "data": _json_safe(build_swing_decision(symbol, current_user.get("id"))),
+    }
+
+
 @router.get("/{symbol}/workbench/shareholders")
 def get_stock_workbench_shareholders(
     symbol: str,
