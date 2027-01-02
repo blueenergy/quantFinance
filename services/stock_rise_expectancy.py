@@ -375,15 +375,17 @@ def build_stock_rise_expectancy(
         latest = bars.find_one({}, {"trade_date": 1}, sort=[("trade_date", -1)]) if bars is not None else None
         end_date = str((latest or {}).get("trade_date") or start_date)
     end_date = _compact(end_date) or start_date
+    run_started = time.time()
     frame = _build_frame(start_date, end_date)
     docs = _aggregate(frame)
     written = 0
     if apply and docs:
         coll = get_db_collections()[COLLECTION]
-        run_started = time.time()
         for doc in docs:
             coll.update_one({"dimension_key": doc["dimension_key"]}, {"$set": doc}, upsert=True)
-        coll.delete_many({"updated_at": {"$lt": run_started - 1.0}})
+        # ``_aggregate`` stamps updated_at after run_started, so older cells
+        # from a previous build are removed while this build's rows survive.
+        coll.delete_many({"updated_at": {"$lt": run_started}})
         coll.create_index([("dimension_key", 1)], unique=True, name="dimension_key_unique")
         coll.create_index([("dimension", 1), ("score", -1)], name="dimension_score_idx")
         written = len(docs)
@@ -426,6 +428,10 @@ def feature_key_parts(
 def get_stock_rise_edge(features: Dict[str, str]) -> Optional[Dict[str, Any]]:
     coll = get_db_collections().get(COLLECTION)
     if coll is None:
+        return None
+    # Missing breadth inputs produce unreliable cells; let the rule card carry
+    # the warning instead of quoting an opportunity from an "unknown" bucket.
+    if features.get("sector_state") == "unknown" or features.get("market_state") == "unknown":
         return None
     keys = _cell_keys(features)
     docs = list(coll.find({"dimension_key": {"$in": list(keys.values())}}))

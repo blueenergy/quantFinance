@@ -132,6 +132,43 @@ def test_get_stock_rise_edge_falls_back_to_coarser_cell(monkeypatch):
 
 
 @pytest.mark.unit
+def test_apply_keeps_rows_written_in_same_build(monkeypatch):
+    class WriteCollection:
+        def __init__(self):
+            self.docs = {}
+            self.deleted = []
+
+        def update_one(self, query, update, upsert=False):
+            self.docs[query["dimension_key"]] = update["$set"]
+
+        def delete_many(self, query):
+            threshold = query["updated_at"]["$lt"]
+            stale = [key for key, doc in self.docs.items() if doc["updated_at"] < threshold]
+            self.deleted.extend(stale)
+            for key in stale:
+                self.docs.pop(key, None)
+
+        def create_index(self, *args, **kwargs):
+            return None
+
+    collection = WriteCollection()
+    collection.docs["old"] = {"dimension_key": "old", "updated_at": 1.0}
+    monkeypatch.setattr(exp, "get_db_collections", lambda: {"market_stock_rise_expectancy": collection})
+    monkeypatch.setattr(exp, "_build_frame", lambda start, end: pd.DataFrame({"x": [1]}))
+    monkeypatch.setattr(
+        exp,
+        "_aggregate",
+        lambda frame: [{"dimension_key": "new", "updated_at": __import__("time").time() + 1}],
+    )
+
+    result = exp.build_stock_rise_expectancy("20260801", "20261231", apply=True)
+
+    assert result["written"] == 1
+    assert "new" in collection.docs
+    assert collection.deleted == ["old"]
+
+
+@pytest.mark.unit
 def test_bucket_helpers():
     assert exp._rise_bucket(None) == "unknown"
     assert exp._rise_bucket(-1) == "<0"
