@@ -30,6 +30,7 @@ from stock_data_access.board_lots import (  # pyright: ignore[reportMissingImpor
 from auth import get_current_user
 from db import get_ml_db_collections
 from services.trading_readiness import require_trading_ready
+from services.trading_calendar import latest_sse_open_day
 from services.live_trade_signals import (
     ACTIVE_SIGNAL_STATUSES,
     active_signal_query_for_order_ids,
@@ -115,6 +116,48 @@ def _plan_live_risk_gate(plan: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if "live_risk_gate" not in plan_params and "live_risk_gate" in override:
         plan_params["live_risk_gate"] = override["live_risk_gate"]
     return _pp._resolve_live_risk_gate(plan_params)
+
+
+def _load_prior_turnover_yuan(
+    data_collections: Dict[str, Any],
+    symbols: List[str],
+    execute_date: Optional[Any],
+) -> Dict[str, float]:
+    """前一交易日成交额（元）—— 流动性分档的唯一输入（见 live_trade_signals.EXECUTION_WINDOW_*）。
+
+    ``volume_price.amount`` 的单位是千元，这里统一换成元。缺日历/缺数据时返回空 dict，
+    调用方按「没有流动性信息」回落到 09:25 开盘竞价（行为不变）。
+    """
+    from datetime import datetime as _dt, timedelta as _td
+
+    wanted = [str(s) for s in {str(s) for s in (symbols or []) if s}]
+    if not wanted:
+        return {}
+    calendar = (data_collections or {}).get("trade_calendar")
+    volume_price = (data_collections or {}).get("volume_price")
+    if calendar is None or volume_price is None:
+        return {}
+    text = str(execute_date or "").replace("-", "")[:8]
+    if len(text) != 8 or not text.isdigit():
+        return {}
+    end = (_dt.strptime(text, "%Y%m%d") - _td(days=1)).strftime("%Y%m%d")
+    prev_day = latest_sse_open_day(calendar, end)
+    if not prev_day:
+        return {}
+    rows = volume_price.find(
+        {"trade_date": prev_day, "symbol": {"$in": wanted}},
+        {"_id": 0, "symbol": 1, "amount": 1},
+    )
+    out: Dict[str, float] = {}
+    for row in rows:
+        symbol = str(row.get("symbol") or "")
+        amount = row.get("amount")
+        if symbol and amount is not None:
+            try:
+                out[symbol] = float(amount) * 1000.0
+            except (TypeError, ValueError):
+                continue
+    return out
 
 
 def _build_live_publish_risk_report(
@@ -978,9 +1021,15 @@ async def live_rebalance_portfolio(
 
     signals: List[Dict[str, Any]] = []
     skipped_items: List[Dict[str, Any]] = list(dropped_targets)
+    _prior_turnover = _load_prior_turnover_yuan(
+        data_collections, [i.get("symbol") for i in items], plan_doc.get("execute_date")
+    )
     for item in items:
         try:
-            signal = build_portfolio_plan_live_signal(plan=plan_doc, item=item, account=account, now=now)
+            signal = build_portfolio_plan_live_signal(
+                plan=plan_doc, item=item, account=account, now=now,
+                prior_amount_yuan=_prior_turnover.get(item.get("symbol")),
+            )
         except Exception as exc:  # noqa: BLE001
             skipped_items.append(
                 {
@@ -1376,9 +1425,15 @@ def publish_portfolio_plan_live_signals(
     items = repriced_items
     signals = []
     skipped_items = []
+    _prior_turnover = _load_prior_turnover_yuan(
+        data_collections, [i.get("symbol") for i in items], plan.get("execute_date")
+    )
     for item in items:
         try:
-            signal = build_portfolio_plan_live_signal(plan=plan, item=item, account=account, now=now)
+            signal = build_portfolio_plan_live_signal(
+                plan=plan, item=item, account=account, now=now,
+                prior_amount_yuan=_prior_turnover.get(item.get("symbol")),
+            )
         except Exception as exc:
             skipped_items.append({"symbol": item.get("symbol"), "reason": str(exc)})
             continue
@@ -1582,7 +1637,8 @@ def publish_portfolio_plan_live_signals(
             for item in updated_items:
                 try:
                     rebuilt = build_portfolio_plan_live_signal(
-                        plan=plan, item=item, account=account, now=now
+                        plan=plan, item=item, account=account, now=now,
+                        prior_amount_yuan=_prior_turnover.get(item.get("symbol")),
                     )
                 except Exception:
                     rebuild_failed = True

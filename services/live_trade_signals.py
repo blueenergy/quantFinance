@@ -139,6 +139,76 @@ def default_valid_until(now: datetime, activate_after: Optional[datetime] = None
     return anchor + timedelta(seconds=ttl)
 
 
+# --- Liquidity-aware execution window (2027-01-02) -------------------------
+#
+# Minute-bar measurement over 2015-2026 (2737 days): for stocks whose daily
+# turnover is below ~2亿, the price 20 minutes after the open sits ~5bp BELOW
+# the 09:25 auction price on average (t ~ -4..-6); above ~5亿 the drift is
+# +12..+18bp (t ~ 11..15).  So a low-liquidity BUY may be delayed from the
+# 09:25 auction to 09:45 to buy cheaper.
+#
+# Default is ``auction_only`` — behaviour unchanged.  A lineage opts in via
+# ``params_snapshot.execution_window`` / ``params_override.execution_window``:
+#   {"mode": "liquidity_aware",
+#    "buy_delay_amount_below_yuan": 200000000,   # 前一日成交额低于此值才延迟
+#    "buy_delay_minutes": 20}                    # 09:25 -> 09:45
+#
+# Only the MORNING-OPEN anchor (09:25 CN) is ever delayed: an intraday
+# activate_after (manual rebalance) is left alone.
+EXECUTION_WINDOW_AUCTION_ONLY = "auction_only"
+EXECUTION_WINDOW_LIQUIDITY_AWARE = "liquidity_aware"
+EXECUTION_WINDOW_MODES = (EXECUTION_WINDOW_AUCTION_ONLY, EXECUTION_WINDOW_LIQUIDITY_AWARE)
+DEFAULT_BUY_DELAY_AMOUNT_BELOW_YUAN = 200_000_000.0
+DEFAULT_BUY_DELAY_MINUTES = 20
+
+
+def resolve_execution_window(params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Merge ``params['execution_window']`` over the safe default (auction_only)."""
+    raw = (params or {}).get("execution_window")
+    raw = raw if isinstance(raw, dict) else {}
+    mode = str(raw.get("mode") or EXECUTION_WINDOW_AUCTION_ONLY).strip().lower()
+    if mode not in EXECUTION_WINDOW_MODES:
+        mode = EXECUTION_WINDOW_AUCTION_ONLY
+    threshold = raw.get("buy_delay_amount_below_yuan", DEFAULT_BUY_DELAY_AMOUNT_BELOW_YUAN)
+    try:
+        threshold = float(threshold)
+    except (TypeError, ValueError):
+        threshold = DEFAULT_BUY_DELAY_AMOUNT_BELOW_YUAN
+    if threshold <= 0:
+        threshold = DEFAULT_BUY_DELAY_AMOUNT_BELOW_YUAN
+    minutes = raw.get("buy_delay_minutes", DEFAULT_BUY_DELAY_MINUTES)
+    try:
+        minutes = int(minutes)
+    except (TypeError, ValueError):
+        minutes = DEFAULT_BUY_DELAY_MINUTES
+    if minutes <= 0:
+        minutes = DEFAULT_BUY_DELAY_MINUTES
+    return {
+        "mode": mode,
+        "buy_delay_amount_below_yuan": threshold,
+        "buy_delay_minutes": minutes,
+    }
+
+
+def plan_execution_window(plan: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Resolve a plan's execution window (snapshot authoritative, override fallback)."""
+    snapshot = dict((plan or {}).get("params_snapshot") or {})
+    override = dict((plan or {}).get("params_override") or {})
+    if "execution_window" not in snapshot and "execution_window" in override:
+        snapshot["execution_window"] = override["execution_window"]
+    return resolve_execution_window(snapshot)
+
+
+def delayed_activate_after(activate_after: Optional[datetime], *, minutes: int) -> Optional[datetime]:
+    """Shift a 09:25-CN morning-open anchor by ``minutes`` (same trading day)."""
+    if activate_after is None or minutes <= 0:
+        return activate_after
+    local = _to_cn_datetime(activate_after)
+    if local.timetz().replace(tzinfo=None) != CN_A_MORNING_OPEN:
+        return activate_after
+    return _from_cn_datetime(local + timedelta(minutes=minutes))
+
+
 class LiveTradeSignal(BaseModel):
     """Minimum executable signal contract consumed by quantTrader."""
 
@@ -348,6 +418,7 @@ def build_portfolio_plan_live_signal(
     item: Dict[str, Any],
     account: Dict[str, Any],
     now: datetime,
+    prior_amount_yuan: Optional[float] = None,
 ) -> Optional[LiveTradeSignal]:
     delta = int(item.get("delta_shares", 0) or 0)
     symbol = str(item.get("symbol") or "").strip()
@@ -374,6 +445,18 @@ def build_portfolio_plan_live_signal(
     if action == "sell":
         execution_priority -= 10000
     activate_after = default_activate_after(now, execute_date=plan.get("execute_date"))
+    # Liquidity-aware execution window: low-liquidity BUYs may be delayed from
+    # the 09:25 auction to 09:45 (see the constants above).  Off by default.
+    execution_window = plan_execution_window(plan)
+    if (
+        action == "buy"
+        and execution_window["mode"] == EXECUTION_WINDOW_LIQUIDITY_AWARE
+        and prior_amount_yuan is not None
+        and prior_amount_yuan < execution_window["buy_delay_amount_below_yuan"]
+    ):
+        activate_after = delayed_activate_after(
+            activate_after, minutes=execution_window["buy_delay_minutes"]
+        ) or activate_after
     # Phase 1: buy signals carry the sell barrier; enforcement lands in Phase 2.
     phase_barrier = (
         build_plan_sells_terminal_barrier(str(plan["plan_id"])) if action == "buy" else None
