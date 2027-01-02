@@ -30,9 +30,10 @@ The default mode is explicit: choose either ``--dry-run`` or ``--apply``.
 - ``--dry-run`` only prints which trade dates would be recomputed. It does not
   write to MongoDB.
 - ``--apply`` writes recalculated reviews and rebuilds global quality stats.
-- The script does not delete old documents. It overwrites matching ``focus_key``
-  reviews. If future code changes the ``focus_key`` format, old reviews may
-  remain alongside newly keyed reviews and should be handled by a migration.
+- Without ``--purge-existing`` the script only overwrites matching ``focus_key``
+  rows. Old reviews for subjects no longer selected by the current coverage
+  rules remain. Use ``--purge-existing`` to delete each recomputed date's
+  reviews first, which is what a full semantics/coverage migration needs.
 
 Typical usage
 -------------
@@ -40,6 +41,12 @@ Run from the ``quantFinance`` project root:
 
   python tools/recompute_market_insight_focus_reviews.py --dry-run
   python tools/recompute_market_insight_focus_reviews.py --apply
+
+After changing review coverage or validation semantics, pass --purge-existing so
+reviews produced by the old logic are removed instead of lingering alongside the
+new ones:
+
+  python tools/recompute_market_insight_focus_reviews.py --apply --purge-existing
 
 Limit the recompute to a date range:
 
@@ -118,6 +125,11 @@ def main() -> int:
     parser.add_argument("--horizon-minutes", type=int, default=60, help="Review horizon in minutes. Default: 60.")
     parser.add_argument("--dry-run", action="store_true", help="Only print dates that would be recomputed.")
     parser.add_argument("--apply", action="store_true", help="Actually recompute reviews and rebuild quality stats.")
+    parser.add_argument(
+        "--purge-existing",
+        action="store_true",
+        help="Delete existing reviews for each recomputed date before writing new ones.",
+    )
     args = parser.parse_args()
 
     if args.dry_run and args.apply:
@@ -146,9 +158,15 @@ def main() -> int:
         )
         return 0
 
+    review_coll = get_db_collections()["market_insight_focus_reviews"]
     per_date = []
     total_written = 0
+    total_deleted = 0
     for trade_date in dates:
+        deleted = 0
+        if args.purge_existing:
+            deleted = int(getattr(review_coll.delete_many({"trade_date": trade_date}), "deleted_count", 0))
+            total_deleted += deleted
         result = review_market_insight_focus(
             trade_date=trade_date,
             horizon_minutes=args.horizon_minutes,
@@ -156,7 +174,15 @@ def main() -> int:
         )
         written = int(result.get("written") or 0)
         total_written += written
-        per_date.append({"trade_date": trade_date, "written": written})
+        per_date.append(
+            {
+                "trade_date": trade_date,
+                "event_count": result.get("event_count"),
+                "reviewed_count": result.get("reviewed_count"),
+                "deleted": deleted,
+                "written": written,
+            }
+        )
         print(json.dumps(per_date[-1], ensure_ascii=False))
 
     quality = rebuild_market_insight_global_quality()
@@ -165,6 +191,7 @@ def main() -> int:
         "dry_run": False,
         "horizon_minutes": args.horizon_minutes,
         "trade_date_count": len(dates),
+        "total_deleted": total_deleted,
         "total_written": total_written,
         "quality_count": quality.get("count"),
     }

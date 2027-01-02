@@ -18,6 +18,22 @@ class FakeCursor(list):
         return FakeCursor(list(self)[:n])
 
 
+def _snapshot_rows(trade_date, level, sector_code, values, relative=None, start_minute=1045):
+    rows = []
+    for offset, value in enumerate(values):
+        row = {
+            "trade_date": trade_date,
+            "snapshot_time": f"{trade_date}{start_minute + offset:04d}",
+            "level": level,
+            "sector_code": sector_code,
+            "positive_ratio": value,
+        }
+        if relative is not None:
+            row["relative_positive_ratio"] = relative
+        rows.append(row)
+    return rows
+
+
 class FakeCollection:
     def __init__(self, rows=None):
         self.rows = rows or []
@@ -690,22 +706,12 @@ def test_review_market_insight_focus_confirms_sector_diffusion(monkeypatch):
     }
     realtime = {
         "realtime_sector_strength": FakeCollection(
-            [
-                {
-                    "trade_date": "20260515",
-                    "snapshot_time": "202605151045",
-                    "level": "L2",
-                    "sector_code": "801011.SI",
-                    "positive_ratio": 0.64,
-                },
-                {
-                    "trade_date": "20260515",
-                    "snapshot_time": "202605151100",
-                    "level": "L2",
-                    "sector_code": "801011.SI",
-                    "positive_ratio": 0.62,
-                },
-            ]
+            _snapshot_rows(
+                "20260515",
+                "L2",
+                "801011.SI",
+                [0.64, 0.62] + [0.62] * 14,
+            )
         )
     }
     monkeypatch.setattr(engine, "get_db_collections", lambda: finance)
@@ -745,22 +751,12 @@ def test_review_sector_diffusion_confirms_when_strength_holds(monkeypatch):
     }
     realtime = {
         "realtime_sector_strength": FakeCollection(
-            [
-                {
-                    "trade_date": "20260515",
-                    "snapshot_time": "202605151045",
-                    "level": "L2",
-                    "sector_code": "801011.SI",
-                    "positive_ratio": 0.60,
-                },
-                {
-                    "trade_date": "20260515",
-                    "snapshot_time": "202605151100",
-                    "level": "L2",
-                    "sector_code": "801011.SI",
-                    "positive_ratio": 0.59,
-                },
-            ]
+            _snapshot_rows(
+                "20260515",
+                "L2",
+                "801011.SI",
+                [0.60, 0.59] + [0.59] * 14,
+            )
         )
     }
     monkeypatch.setattr(engine, "get_db_collections", lambda: finance)
@@ -800,15 +796,14 @@ def test_review_early_diffusion_confirms_when_parent_follows(monkeypatch):
     }
     realtime = {
         "realtime_sector_strength": FakeCollection(
-            [
-                {
-                    "trade_date": "20260515",
-                    "snapshot_time": "202605151045",
-                    "level": "L3",
-                    "sector_code": "851011.SI",
-                    "positive_ratio": 0.60,
-                    "relative_positive_ratio": 0.08,
-                },
+            _snapshot_rows(
+                "20260515",
+                "L3",
+                "851011.SI",
+                [0.60] * 16,
+                relative=0.08,
+            )
+            + [
                 {
                     "trade_date": "20260515",
                     "snapshot_time": "202605151100",
@@ -816,7 +811,7 @@ def test_review_early_diffusion_confirms_when_parent_follows(monkeypatch):
                     "sector_code": "801011.SI",
                     "positive_ratio": 0.56,
                     "relative_positive_ratio": 0.07,
-                },
+                }
             ]
         )
     }
@@ -854,24 +849,13 @@ def test_review_counter_trend_confirms_when_relative_strength_persists(monkeypat
     }
     realtime = {
         "realtime_sector_strength": FakeCollection(
-            [
-                {
-                    "trade_date": "20260515",
-                    "snapshot_time": "202605151045",
-                    "level": "L2",
-                    "sector_code": "801011.SI",
-                    "positive_ratio": 0.56,
-                    "relative_positive_ratio": 0.10,
-                },
-                {
-                    "trade_date": "20260515",
-                    "snapshot_time": "202605151100",
-                    "level": "L2",
-                    "sector_code": "801011.SI",
-                    "positive_ratio": 0.55,
-                    "relative_positive_ratio": 0.09,
-                },
-            ]
+            _snapshot_rows(
+                "20260515",
+                "L2",
+                "801011.SI",
+                [0.56, 0.55] + [0.55] * 14,
+                relative=0.09,
+            )
         )
     }
     monkeypatch.setattr(engine, "get_db_collections", lambda: finance)
@@ -923,15 +907,12 @@ def test_review_market_insight_focus_updates_preferences_for_feedback_users(monk
     }
     realtime = {
         "realtime_sector_strength": FakeCollection(
-            [
-                {
-                    "trade_date": "20260515",
-                    "snapshot_time": "202605151045",
-                    "level": "L2",
-                    "sector_code": "801011.SI",
-                    "positive_ratio": 0.64,
-                }
-            ]
+            _snapshot_rows(
+                "20260515",
+                "L2",
+                "801011.SI",
+                [0.64] + [0.62] * 15,
+            )
         )
     }
     monkeypatch.setattr(engine, "get_db_collections", lambda: finance)
@@ -945,6 +926,287 @@ def test_review_market_insight_focus_updates_preferences_for_feedback_users(monk
     assert first_pref_update["confirmed_count"] == 1
     assert first_pref_update["score"] == 1.0
     assert feedback.upserts[0][1]["$set"]["preference_review_status"] == "confirmed"
+
+
+@pytest.mark.unit
+def test_review_sector_fade_confirms_when_breadth_keeps_falling(monkeypatch):
+    finance = {
+        "market_insight_events": FakeCollection(
+            [
+                {
+                    "_id": "a",
+                    "trade_date": "20260515",
+                    "snapshot_time": "202605151030",
+                    "event_type": "SECTOR_FADE",
+                    "severity": "medium",
+                    "confidence": 80.0,
+                    "subject_type": "sector",
+                    "subject_code": "801011.SI",
+                    "subject_name": "银行",
+                    "level": "L2",
+                    "evidence": {"positive_ratio_now": 0.30, "relative_positive_ratio": 0.0},
+                }
+            ]
+        ),
+        "market_insight_focus_reviews": FakeCollection([]),
+    }
+    realtime = {
+        "realtime_sector_strength": FakeCollection(
+            _snapshot_rows(
+                "20260515",
+                "L2",
+                "801011.SI",
+                [0.28, 0.26, 0.24, 0.22, 0.20] * 4,
+            )
+        )
+    }
+    monkeypatch.setattr(engine, "get_db_collections", lambda: finance)
+    monkeypatch.setattr(engine, "get_data_db", lambda: realtime)
+
+    result = engine.review_market_insight_focus("2026-05-15", horizon_minutes=60)
+
+    assert result["data"][0]["status"] == "confirmed"
+    assert "退潮延续" in result["data"][0]["summary"]
+
+
+@pytest.mark.unit
+def test_review_sector_fade_marks_recovery_as_faded(monkeypatch):
+    finance = {
+        "market_insight_events": FakeCollection(
+            [
+                {
+                    "_id": "a",
+                    "trade_date": "20260515",
+                    "snapshot_time": "202605151030",
+                    "event_type": "SECTOR_FADE",
+                    "severity": "medium",
+                    "confidence": 80.0,
+                    "subject_type": "sector",
+                    "subject_code": "801011.SI",
+                    "subject_name": "银行",
+                    "level": "L2",
+                    "evidence": {"positive_ratio_now": 0.30, "relative_positive_ratio": 0.0},
+                }
+            ]
+        ),
+        "market_insight_focus_reviews": FakeCollection([]),
+    }
+    realtime = {
+        "realtime_sector_strength": FakeCollection(
+            _snapshot_rows("20260515", "L2", "801011.SI", [0.55] * 16)
+        )
+    }
+    monkeypatch.setattr(engine, "get_db_collections", lambda: finance)
+    monkeypatch.setattr(engine, "get_data_db", lambda: realtime)
+
+    result = engine.review_market_insight_focus("2026-05-15", horizon_minutes=60)
+
+    assert result["data"][0]["status"] == "faded"
+    assert "退潮未延续" in result["data"][0]["summary"]
+
+
+@pytest.mark.unit
+def test_review_false_strength_confirms_when_breadth_stays_weak(monkeypatch):
+    finance = {
+        "market_insight_events": FakeCollection(
+            [
+                {
+                    "_id": "a",
+                    "trade_date": "20260515",
+                    "snapshot_time": "202605151030",
+                    "event_type": "SECTOR_FALSE_STRENGTH",
+                    "severity": "medium",
+                    "confidence": 80.0,
+                    "subject_type": "sector",
+                    "subject_code": "801011.SI",
+                    "subject_name": "银行",
+                    "level": "L2",
+                    "evidence": {"positive_ratio_now": 0.40, "relative_positive_ratio": 0.12},
+                }
+            ]
+        ),
+        "market_insight_focus_reviews": FakeCollection([]),
+    }
+    realtime = {
+        "realtime_sector_strength": FakeCollection(
+            _snapshot_rows("20260515", "L2", "801011.SI", [0.40] * 16, relative=0.10)
+        )
+    }
+    monkeypatch.setattr(engine, "get_db_collections", lambda: finance)
+    monkeypatch.setattr(engine, "get_data_db", lambda: realtime)
+
+    result = engine.review_market_insight_focus("2026-05-15", horizon_minutes=60)
+
+    assert result["data"][0]["status"] == "confirmed"
+    assert "假强风险未解除" in result["data"][0]["summary"]
+
+
+@pytest.mark.unit
+def test_review_requires_minimum_snapshot_samples(monkeypatch):
+    finance = {
+        "market_insight_events": FakeCollection(
+            [
+                {
+                    "_id": "a",
+                    "trade_date": "20260515",
+                    "snapshot_time": "202605151030",
+                    "event_type": "SECTOR_DIFFUSION",
+                    "severity": "medium",
+                    "confidence": 80.0,
+                    "subject_type": "sector",
+                    "subject_code": "801011.SI",
+                    "subject_name": "银行",
+                    "level": "L2",
+                    "evidence": {"positive_ratio_now": 0.55},
+                }
+            ]
+        ),
+        "market_insight_focus_reviews": FakeCollection([]),
+    }
+    realtime = {
+        "realtime_sector_strength": FakeCollection(
+            _snapshot_rows("20260515", "L2", "801011.SI", [0.64] * 10)
+        )
+    }
+    monkeypatch.setattr(engine, "get_db_collections", lambda: finance)
+    monkeypatch.setattr(engine, "get_data_db", lambda: realtime)
+
+    result = engine.review_market_insight_focus("2026-05-15", horizon_minutes=60)
+
+    assert result["data"][0]["status"] == "insufficient_data"
+    assert "样本不足" in result["data"][0]["summary"]
+
+
+@pytest.mark.unit
+def test_review_skips_events_without_enough_time_before_close(monkeypatch):
+    finance = {
+        "market_insight_events": FakeCollection(
+            [
+                {
+                    "_id": "a",
+                    "trade_date": "20260515",
+                    "snapshot_time": "202605151450",
+                    "event_type": "SECTOR_DIFFUSION",
+                    "severity": "medium",
+                    "confidence": 80.0,
+                    "subject_type": "sector",
+                    "subject_code": "801011.SI",
+                    "subject_name": "银行",
+                    "level": "L2",
+                    "evidence": {"positive_ratio_now": 0.55},
+                }
+            ]
+        ),
+        "market_insight_focus_reviews": FakeCollection([]),
+    }
+    realtime = {"realtime_sector_strength": FakeCollection([])}
+    monkeypatch.setattr(engine, "get_db_collections", lambda: finance)
+    monkeypatch.setattr(engine, "get_data_db", lambda: realtime)
+
+    result = engine.review_market_insight_focus("2026-05-15", horizon_minutes=60)
+
+    assert result["data"][0]["status"] == "insufficient_data"
+    assert "距收盘不足" in result["data"][0]["summary"]
+
+
+@pytest.mark.unit
+def test_review_window_skips_lunch_break_and_clamps_at_close():
+    end_time, minutes = engine._review_window("202605151120", 60)
+
+    assert end_time == "202605151350"
+    assert minutes == 60
+
+    end_time, minutes = engine._review_window("202605151120", 240)
+
+    assert end_time == "202605151500"
+    assert minutes == 130
+
+    end_time, minutes = engine._review_window("202605151450", 60)
+
+    assert end_time is None
+    assert minutes == 10
+
+
+@pytest.mark.unit
+def test_review_market_breadth_event_uses_spectrum(monkeypatch):
+    finance = {
+        "market_insight_events": FakeCollection(
+            [
+                {
+                    "_id": "a",
+                    "trade_date": "20260515",
+                    "snapshot_time": "202605151030",
+                    "event_type": "MARKET_BREADTH_RECOVERY",
+                    "severity": "medium",
+                    "confidence": 80.0,
+                    "subject_type": "market",
+                    "subject_code": "all",
+                    "subject_name": "全市场",
+                    "evidence": {"yang_spectrum_now": 0.30},
+                }
+            ]
+        ),
+        "market_insight_focus_reviews": FakeCollection([]),
+    }
+    spectrum = FakeCollection(
+        [
+            {
+                "snapshot_trade_date": "20260515",
+                "snapshot_time": f"2026051510{31 + offset:02d}",
+                "ma_period": 5,
+                "granularity": "daily_realtime",
+                "yang_spectrum": 0.34,
+            }
+            for offset in range(16)
+        ]
+    )
+    monkeypatch.setattr(engine, "get_db_collections", lambda: finance)
+    monkeypatch.setattr(engine, "get_data_db", lambda: {"market_spectrum_realtime_daily": spectrum})
+
+    result = engine.review_market_insight_focus("2026-05-15", horizon_minutes=60)
+
+    assert result["data"][0]["status"] == "confirmed"
+    assert result["data"][0]["subject_type"] == "market"
+    assert "广度修复得到验证" in result["data"][0]["summary"]
+
+
+@pytest.mark.unit
+def test_review_selection_is_not_capped_at_latest_500_and_dedupes_subjects():
+    events = []
+    for event_type in ("A", "B", "C", "D", "E"):
+        for hour in ("10", "13"):
+            for subject in range(60):
+                events.append(
+                    {
+                        "trade_date": "20260515",
+                        "snapshot_time": f"20260515{hour}00",
+                        "event_type": event_type,
+                        "subject_type": "sector",
+                        "subject_code": f"{subject:03d}.SI",
+                    }
+                )
+    # Re-fired snapshots for the same subject must collapse to one row.
+    events.append(
+        {
+            "trade_date": "20260515",
+            "snapshot_time": "202605151001",
+            "event_type": "A",
+            "subject_type": "sector",
+            "subject_code": "000.SI",
+        }
+    )
+
+    selected = engine._select_review_events(events)
+
+    assert len(selected) == 5 * 2 * 60
+    assert any(item["snapshot_time"].startswith("2026051510") for item in selected)
+    assert sum(
+        1
+        for item in selected
+        if item["event_type"] == "A"
+        and item["subject_code"] == "000.SI"
+        and item["snapshot_time"].startswith("2026051510")
+    ) == 1
 
 
 @pytest.mark.unit

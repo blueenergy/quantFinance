@@ -155,6 +155,16 @@ QUALITY_DIMENSION_WEIGHTS = {"event_type": 1.0, "category": 0.6, "subject_type":
 MAX_GLOBAL_QUALITY_WEIGHT = 4.0
 GLOBAL_QUALITY_MIN_DECISIVE_COUNT = 3
 
+# Post-market review coverage. Events repeat on every snapshot, so review a
+# balanced sample: one event per subject per event type per hour bucket, capped
+# per bucket instead of taking only the latest N events of the day.
+REVIEW_MAX_PER_TYPE_PER_HOUR = 60
+REVIEW_MIN_SAMPLE_COUNT = 15
+REVIEW_MIN_WINDOW_MINUTES = 15
+REVIEW_CONFIRM_DELTA = 0.08
+REVIEW_FADE_DELTA = 0.08
+REVIEW_TROUGH_DROP = 0.10
+
 
 def get_event_type_metadata() -> Dict[str, Dict[str, Any]]:
     return EVENT_TYPE_METADATA
@@ -1442,15 +1452,84 @@ def review_market_insight_focus(
     rebuild_quality: bool = True,
 ) -> Dict[str, Any]:
     td = _compact_trade_date(trade_date)
-    rows = list_market_insight_events(trade_date=td, limit=500)
+    rows = _load_events_for_review(td)
     reviews = []
-    for event in rows:
+    for event in _select_review_events(rows):
+        subject_type = event.get("subject_type")
+        if subject_type == "sector":
+            reviews.append(_review_sector_focus_event(event, horizon_minutes))
+        elif subject_type == "market":
+            reviews.append(_review_market_focus_event(event, horizon_minutes))
+    written = _upsert_focus_reviews(reviews, rebuild_quality=rebuild_quality)
+    return {
+        "success": True,
+        "trade_date": td,
+        "horizon_minutes": horizon_minutes,
+        "event_count": len(rows),
+        "reviewed_count": len(reviews),
+        "written": written,
+        "data": reviews,
+    }
+
+
+def _load_events_for_review(trade_date: str) -> List[Dict[str, Any]]:
+    cursor = get_db_collections()["market_insight_events"].find({"trade_date": trade_date})
+    return [serialize_doc(doc) for doc in cursor]
+
+
+def _select_review_events(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Keep all market events and one sector event per subject per type-hour bucket.
+
+    The event stream re-fires on every snapshot, so reviewing all rows would
+    spend the whole budget on the same subject. Market-level events are rare and
+    are always reviewed. Sector events are deduplicated by subject inside each
+    (event_type, hour) bucket and then evenly sampled down to the bucket cap.
+    """
+    market_events = [event for event in events if event.get("subject_type") != "sector"]
+    buckets: Dict[Any, Dict[str, Dict[str, Any]]] = {}
+    for event in sorted(events, key=lambda item: str(item.get("snapshot_time") or "")):
         if event.get("subject_type") != "sector":
             continue
-        review = _review_sector_focus_event(event, horizon_minutes)
-        reviews.append(review)
-    written = _upsert_focus_reviews(reviews, rebuild_quality=rebuild_quality)
-    return {"success": True, "trade_date": td, "horizon_minutes": horizon_minutes, "written": written, "data": reviews}
+        event_type = str(event.get("event_type") or "")
+        snapshot_time = str(event.get("snapshot_time") or "")
+        hour = snapshot_time[8:10]
+        subject = str(event.get("subject_code") or event.get("subject_name") or "")
+        buckets.setdefault((event_type, hour), {}).setdefault(subject, event)
+    selected = list(market_events)
+    for bucket_key in sorted(buckets):
+        candidates = list(buckets[bucket_key].values())
+        if len(candidates) > REVIEW_MAX_PER_TYPE_PER_HOUR:
+            step = len(candidates) / REVIEW_MAX_PER_TYPE_PER_HOUR
+            candidates = [candidates[int(index * step)] for index in range(REVIEW_MAX_PER_TYPE_PER_HOUR)]
+        selected.extend(candidates)
+    return selected
+
+
+def _review_window(snapshot_time: str, horizon_minutes: int) -> Any:
+    """Build the review window on trading time.
+
+    Skips the 11:30-13:00 lunch break and clamps at the 15:00 close. Returns
+    ``(end_time, effective_minutes)``. ``end_time`` is ``None`` when the
+    remaining session is too short to judge the event.
+    """
+    try:
+        start = datetime.strptime(str(snapshot_time), "%Y%m%d%H%M")
+    except ValueError:
+        return _snapshot_plus(str(snapshot_time), horizon_minutes), horizon_minutes
+    end = start + timedelta(minutes=int(horizon_minutes))
+    lunch_start = start.replace(hour=11, minute=30, second=0, microsecond=0)
+    lunch_end = start.replace(hour=13, minute=0, second=0, microsecond=0)
+    lunch_gap = timedelta(0)
+    if start < lunch_start < end:
+        lunch_gap = lunch_end - lunch_start
+        end += lunch_gap
+    close = start.replace(hour=15, minute=0, second=0, microsecond=0)
+    if end > close:
+        end = close
+    effective_minutes = int((end - start - lunch_gap).total_seconds() // 60)
+    if effective_minutes < REVIEW_MIN_WINDOW_MINUTES:
+        return None, max(0, effective_minutes)
+    return end.strftime("%Y%m%d%H%M"), effective_minutes
 
 
 def _review_sector_focus_event(event: Dict[str, Any], horizon_minutes: int) -> Dict[str, Any]:
@@ -1459,7 +1538,9 @@ def _review_sector_focus_event(event: Dict[str, Any], horizon_minutes: int) -> D
     snapshot_time = str(event.get("snapshot_time") or "")
     level = str(event.get("level") or "")
     sector_code = str(event.get("subject_code") or "")
-    baseline = _num((event.get("evidence") or {}).get("positive_ratio_now"))
+    evidence = event.get("evidence") or {}
+    baseline = _num(evidence.get("positive_ratio_now"))
+    baseline_rel = _num(evidence.get("relative_positive_ratio"))
     if not all([trade_date, snapshot_time, level, sector_code]) or baseline is None:
         return _focus_review_doc(
             event,
@@ -1470,7 +1551,22 @@ def _review_sector_focus_event(event: Dict[str, Any], horizon_minutes: int) -> D
             {},
         )
 
-    end_time = _snapshot_plus(snapshot_time, horizon_minutes)
+    end_time, effective_minutes = _review_window(snapshot_time, horizon_minutes)
+    if end_time is None:
+        return _focus_review_doc(
+            event,
+            focus_key,
+            "insufficient_data",
+            f"距收盘不足 {REVIEW_MIN_WINDOW_MINUTES} 分钟，无法完成后验窗口。",
+            effective_minutes,
+            {
+                "baseline_positive_ratio": baseline,
+                "baseline_relative_positive_ratio": baseline_rel,
+                "requested_horizon_minutes": horizon_minutes,
+                "sample_count": 0,
+            },
+        )
+
     rows = list(
         get_data_db()["realtime_sector_strength"]
         .find(
@@ -1490,8 +1586,13 @@ def _review_sector_focus_event(event: Dict[str, Any], horizon_minutes: int) -> D
             focus_key,
             "insufficient_data",
             "后续窗口内没有足够的板块快照，暂不判断。",
-            horizon_minutes,
-            {"baseline_positive_ratio": baseline, "sample_count": 0},
+            effective_minutes,
+            {
+                "baseline_positive_ratio": baseline,
+                "baseline_relative_positive_ratio": baseline_rel,
+                "requested_horizon_minutes": horizon_minutes,
+                "sample_count": 0,
+            },
         )
 
     values = [_num(row.get("positive_ratio")) for row in rows]
@@ -1502,8 +1603,13 @@ def _review_sector_focus_event(event: Dict[str, Any], horizon_minutes: int) -> D
             focus_key,
             "insufficient_data",
             "后续快照缺少上涨比例，暂不判断。",
-            horizon_minutes,
-            {"baseline_positive_ratio": baseline, "sample_count": len(rows)},
+            effective_minutes,
+            {
+                "baseline_positive_ratio": baseline,
+                "baseline_relative_positive_ratio": baseline_rel,
+                "requested_horizon_minutes": horizon_minutes,
+                "sample_count": len(rows),
+            },
         )
     latest = values[-1]
     peak = max(values)
@@ -1526,6 +1632,7 @@ def _review_sector_focus_event(event: Dict[str, Any], horizon_minutes: int) -> D
     )
     metrics = {
         "baseline_positive_ratio": baseline,
+        "baseline_relative_positive_ratio": baseline_rel,
         "latest_positive_ratio": latest,
         "peak_positive_ratio": peak,
         "trough_positive_ratio": trough,
@@ -1536,20 +1643,33 @@ def _review_sector_focus_event(event: Dict[str, Any], horizon_minutes: int) -> D
         "relative_positive_ratio_avg": rel_avg,
         **parent_metrics,
         "sample_count": len(values),
+        "requested_horizon_minutes": horizon_minutes,
         "first_snapshot_time": rows[0].get("snapshot_time"),
         "last_snapshot_time": rows[-1].get("snapshot_time"),
     }
 
-    if _review_confirmed_by_event_type(event_type, baseline, latest, peak, delta_latest, delta_peak, metrics):
-        status = "confirmed"
-        summary = _review_confirmed_summary(event_type, horizon_minutes, latest, peak, metrics)
-    elif delta_latest <= -0.08 or trough <= baseline - 0.10:
-        status = "faded"
-        summary = f"后续 {horizon_minutes} 分钟内上涨比例回落至 {latest:.1%}，焦点被反证。"
-    else:
-        status = "unconfirmed"
-        summary = f"后续 {horizon_minutes} 分钟内上涨比例变化有限，暂未验证。"
-    return _focus_review_doc(event, focus_key, status, summary, horizon_minutes, metrics)
+    if len(values) < REVIEW_MIN_SAMPLE_COUNT:
+        return _focus_review_doc(
+            event,
+            focus_key,
+            "insufficient_data",
+            f"后续 {effective_minutes} 分钟内仅 {len(values)} 个有效快照，样本不足，暂不判断。",
+            effective_minutes,
+            metrics,
+        )
+
+    status = _review_outcome_by_event_type(
+        event_type,
+        baseline,
+        latest,
+        peak,
+        trough,
+        delta_latest,
+        delta_peak,
+        metrics,
+    )
+    summary = _review_outcome_summary(event_type, status, effective_minutes, latest, peak, metrics)
+    return _focus_review_doc(event, focus_key, status, summary, effective_minutes, metrics)
 
 
 def _review_parent_sector_follow_through(
@@ -1611,54 +1731,217 @@ def _review_parent_sector_follow_through(
     }
 
 
-def _review_confirmed_by_event_type(
+def _review_outcome_by_event_type(
     event_type: str,
     baseline: float,
     latest: float,
     peak: float,
+    trough: float,
     delta_latest: float,
     delta_peak: float,
     metrics: Dict[str, Any],
-) -> bool:
-    if delta_peak >= 0.08 or delta_latest >= 0.05:
-        return True
+) -> str:
+    """Classify a reviewed event as confirmed / faded / unconfirmed.
+
+    Direction is event-specific: a fade alert is confirmed by further weakness,
+    not by breadth recovering; a false-strength warning is confirmed by breadth
+    staying weak. Applying the diffusion rule to every type inverted those
+    labels.
+    """
+    rel_latest = metrics.get("relative_positive_ratio_latest")
+    rel_min = metrics.get("relative_positive_ratio_min")
+    baseline_rel = metrics.get("baseline_relative_positive_ratio")
+    rel_delta_latest = (
+        rel_latest - baseline_rel
+        if rel_latest is not None and baseline_rel is not None
+        else None
+    )
+
+    if event_type == "SECTOR_FADE":
+        # 退潮事件：继续走弱才是确认，恢复是反证。
+        if delta_latest <= -0.05 or trough <= baseline - REVIEW_TROUGH_DROP:
+            return "confirmed"
+        recovery_holds = latest >= max(baseline + REVIEW_FADE_DELTA, 0.50)
+        sharp_recovery_holds = delta_peak >= 0.20 and latest >= baseline + 0.05
+        if recovery_holds or sharp_recovery_holds:
+            return "faded"
+        return "unconfirmed"
+
+    if event_type == "SECTOR_FALSE_STRENGTH":
+        # 假强是风险提示：广度补升说明风险解除，广度持续偏弱才是兑现。
+        breadth_recovered = latest >= 0.55 or (
+            peak >= max(0.55, baseline + REVIEW_CONFIRM_DELTA) and latest >= 0.50
+        )
+        if breadth_recovered:
+            return "faded"
+        if latest <= 0.50 and (rel_delta_latest is None or rel_delta_latest <= 0.05):
+            return "confirmed"
+        return "unconfirmed"
 
     if event_type == "SECTOR_DIFFUSION":
-        # 扩散类事件触发时已较强，后续维持高位也应视为确认，而非必须继续大幅扩散。
-        return peak >= max(0.58, baseline - 0.02) and latest >= max(0.55, baseline - 0.05)
+        if delta_peak >= REVIEW_CONFIRM_DELTA or delta_latest >= 0.05:
+            return "confirmed"
+        # 扩散类事件触发时已较强，后续维持高位也应视为确认。
+        if peak >= max(0.58, baseline - 0.02) and latest >= max(0.55, baseline - 0.05):
+            return "confirmed"
+        if delta_latest <= -REVIEW_CONFIRM_DELTA or trough <= baseline - REVIEW_TROUGH_DROP:
+            return "faded"
+        return "unconfirmed"
 
     if event_type == "EARLY_SECTOR_DIFFUSION":
-        return bool(metrics.get("parent_follow_through_confirmed")) or (
-            peak >= 0.62 and latest >= max(0.56, baseline - 0.04)
-        )
+        if delta_peak >= REVIEW_CONFIRM_DELTA or delta_latest >= 0.05:
+            return "confirmed"
+        if metrics.get("parent_follow_through_confirmed"):
+            return "confirmed"
+        if peak >= 0.62 and latest >= max(0.56, baseline - 0.04):
+            return "confirmed"
+        if delta_latest <= -0.10 or trough <= baseline - 0.15 or latest < 0.35:
+            return "faded"
+        return "unconfirmed"
 
     if event_type == "COUNTER_TREND_SECTOR_STRENGTH":
-        rel_latest = metrics.get("relative_positive_ratio_latest")
-        rel_min = metrics.get("relative_positive_ratio_min")
-        return (
+        if delta_peak >= REVIEW_CONFIRM_DELTA or delta_latest >= 0.05:
+            return "confirmed"
+        if (
             latest >= max(0.52, baseline - 0.05)
             and rel_latest is not None
             and rel_latest >= 0.08
             and (rel_min is None or rel_min >= 0.0)
-        )
+        ):
+            return "confirmed"
+        if (
+            delta_latest <= -0.10
+            or (rel_latest is not None and rel_latest <= 0.0)
+            or (rel_min is not None and rel_min <= -0.10)
+        ):
+            return "faded"
+        return "unconfirmed"
 
-    return False
+    return "unconfirmed"
 
 
-def _review_confirmed_summary(
+def _review_outcome_summary(
     event_type: str,
+    status: str,
     horizon_minutes: int,
     latest: float,
     peak: float,
     metrics: Dict[str, Any],
 ) -> str:
-    if event_type == "SECTOR_DIFFUSION" and metrics.get("delta_peak", 0) < 0.08:
-        return f"后续 {horizon_minutes} 分钟内上涨比例维持在 {latest:.1%}，扩散状态得到确认。"
-    if event_type == "EARLY_SECTOR_DIFFUSION" and metrics.get("parent_follow_through_confirmed"):
-        return f"后续 {horizon_minutes} 分钟内上级行业跟随扩散，早期扩散得到验证。"
-    if event_type == "COUNTER_TREND_SECTOR_STRENGTH" and metrics.get("delta_peak", 0) < 0.08:
-        return f"后续 {horizon_minutes} 分钟内板块相对强度保持为正，逆势扩散得到验证。"
-    return f"后续 {horizon_minutes} 分钟内上涨比例最高提升至 {peak:.1%}，焦点得到验证。"
+    if status == "confirmed":
+        if event_type == "SECTOR_FADE":
+            return f"后续 {horizon_minutes} 分钟内上涨比例维持在 {latest:.1%}，退潮延续，焦点得到验证。"
+        if event_type == "SECTOR_FALSE_STRENGTH":
+            return f"后续 {horizon_minutes} 分钟内上涨比例仍仅 {latest:.1%}，假强风险未解除。"
+        if event_type == "SECTOR_DIFFUSION" and metrics.get("delta_peak", 0) < REVIEW_CONFIRM_DELTA:
+            return f"后续 {horizon_minutes} 分钟内上涨比例维持在 {latest:.1%}，扩散状态得到确认。"
+        if event_type == "EARLY_SECTOR_DIFFUSION" and metrics.get("parent_follow_through_confirmed"):
+            return f"后续 {horizon_minutes} 分钟内上级行业跟随扩散，早期扩散得到验证。"
+        if event_type == "COUNTER_TREND_SECTOR_STRENGTH" and metrics.get("delta_peak", 0) < REVIEW_CONFIRM_DELTA:
+            return f"后续 {horizon_minutes} 分钟内板块相对强度保持为正，逆势扩散得到验证。"
+        return f"后续 {horizon_minutes} 分钟内上涨比例最高提升至 {peak:.1%}，焦点得到验证。"
+    if status == "faded":
+        if event_type == "SECTOR_FADE":
+            return f"后续 {horizon_minutes} 分钟内上涨比例回升至 {latest:.1%}，退潮未延续，焦点被反证。"
+        if event_type == "SECTOR_FALSE_STRENGTH":
+            return f"后续 {horizon_minutes} 分钟内上涨比例回升至 {latest:.1%}，内部参与度改善，假强风险解除。"
+        return f"后续 {horizon_minutes} 分钟内上涨比例回落至 {latest:.1%}，焦点被反证。"
+    return f"后续 {horizon_minutes} 分钟内上涨比例变化有限，暂未验证。"
+
+
+def _review_market_focus_event(event: Dict[str, Any], horizon_minutes: int) -> Dict[str, Any]:
+    focus_key = _focus_event_key(event)
+    trade_date = str(event.get("trade_date") or "")
+    snapshot_time = str(event.get("snapshot_time") or "")
+    baseline = _num((event.get("evidence") or {}).get("yang_spectrum_now"))
+    if not all([trade_date, snapshot_time]) or baseline is None:
+        return _focus_review_doc(
+            event,
+            focus_key,
+            "insufficient_data",
+            "缺少基准阳谱，暂无法验证。",
+            horizon_minutes,
+            {},
+        )
+
+    end_time, effective_minutes = _review_window(snapshot_time, horizon_minutes)
+    if end_time is None:
+        return _focus_review_doc(
+            event,
+            focus_key,
+            "insufficient_data",
+            f"距收盘不足 {REVIEW_MIN_WINDOW_MINUTES} 分钟，无法完成后验窗口。",
+            effective_minutes,
+            {
+                "baseline_yang_spectrum": baseline,
+                "requested_horizon_minutes": horizon_minutes,
+                "sample_count": 0,
+            },
+        )
+
+    query = _spectrum_query(trade_date, MARKET_INSIGHT_PRIMARY_MA_PERIOD)
+    query["snapshot_time"] = {"$gt": snapshot_time, "$lte": end_time}
+    rows = list(
+        get_data_db()["market_spectrum_realtime_daily"]
+        .find(query, {"_id": 0})
+        .sort("snapshot_time", ASCENDING)
+    )
+    values = [_num(row.get("yang_spectrum")) for row in rows]
+    values = [value for value in values if value is not None]
+    metrics = {
+        "baseline_yang_spectrum": baseline,
+        "latest_yang_spectrum": values[-1] if values else None,
+        "peak_yang_spectrum": max(values) if values else None,
+        "trough_yang_spectrum": min(values) if values else None,
+        "delta_latest": (values[-1] - baseline) if values else None,
+        "delta_peak": (max(values) - baseline) if values else None,
+        "sample_count": len(values),
+        "requested_horizon_minutes": horizon_minutes,
+        "first_snapshot_time": rows[0].get("snapshot_time") if rows else None,
+        "last_snapshot_time": rows[-1].get("snapshot_time") if rows else None,
+    }
+    if len(values) < REVIEW_MIN_SAMPLE_COUNT:
+        return _focus_review_doc(
+            event,
+            focus_key,
+            "insufficient_data",
+            f"后续 {effective_minutes} 分钟内仅 {len(values)} 个有效快照，样本不足，暂不判断。",
+            effective_minutes,
+            metrics,
+        )
+
+    latest = values[-1]
+    peak = max(values)
+    trough = min(values)
+    event_type = str(event.get("event_type") or "")
+    if event_type == "MARKET_BREADTH_RECOVERY":
+        if latest >= baseline + 0.03 or peak >= baseline + 0.05:
+            status = "confirmed"
+        elif latest <= baseline - 0.05 or trough <= baseline - 0.08:
+            status = "faded"
+        else:
+            status = "unconfirmed"
+        summaries = {
+            "confirmed": f"后续 {effective_minutes} 分钟内阳谱回升至 {latest:.1%}，广度修复得到验证。",
+            "faded": f"后续 {effective_minutes} 分钟内阳谱回落至 {latest:.1%}，修复被反证。",
+            "unconfirmed": f"后续 {effective_minutes} 分钟内阳谱变化有限，暂未验证。",
+        }
+    elif event_type == "MARKET_BREADTH_DIVERGENCE":
+        if latest <= baseline - 0.03 or trough <= baseline - 0.05:
+            status = "confirmed"
+        elif latest >= baseline + 0.05 or peak >= baseline + 0.08:
+            status = "faded"
+        else:
+            status = "unconfirmed"
+        summaries = {
+            "confirmed": f"后续 {effective_minutes} 分钟内阳谱降至 {latest:.1%}，广度走弱得到验证。",
+            "faded": f"后续 {effective_minutes} 分钟内阳谱回升至 {latest:.1%}，走弱被反证。",
+            "unconfirmed": f"后续 {effective_minutes} 分钟内阳谱变化有限，暂未验证。",
+        }
+    else:
+        status = "unconfirmed"
+        summaries = {"unconfirmed": "暂不支持该市场事件的盘后验证。"}
+    return _focus_review_doc(event, focus_key, status, summaries[status], effective_minutes, metrics)
 
 
 def _focus_review_doc(
