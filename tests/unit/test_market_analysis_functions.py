@@ -593,6 +593,50 @@ class TestMarketInsightExpectancySchedule:
 
 
 @pytest.mark.unit
+class TestStockRiseExpectancySchedule:
+    def test_task_map_registers_stock_rise_expectancy_job(self):
+        import scheduler as sched_mod
+
+        assert "stock_rise_expectancy_2040" in sched_mod.TASK_MAP
+        config = sched_mod.DEFAULT_SCHEDULES["stock_rise_expectancy_2040"]
+        assert config["type"] == "cron"
+        assert config["hour"] == 20
+        assert config["minute"] == 40
+        assert config["day_of_week"] == "mon-fri"
+        assert config["is_active"] is True
+
+    def test_stock_rise_task_calls_builder(self, monkeypatch):
+        import scheduler as sched_mod
+        from services import stock_rise_expectancy
+
+        captured = {}
+
+        def fake_build(**kwargs):
+            captured.update(kwargs)
+            return {"rows": 1, "cells": 1, "written": 1}
+
+        monkeypatch.setattr(stock_rise_expectancy, "build_stock_rise_expectancy", fake_build)
+        monkeypatch.setattr(sched_mod, "_acquire_scheduler_job_lock", lambda job_id: True)
+        monkeypatch.setattr(sched_mod, "_release_scheduler_job_lock", lambda job_id: None)
+
+        sched_mod.stock_rise_expectancy_task()
+
+        assert captured["apply"] is True
+
+    def test_stock_rise_task_skips_without_lock(self, monkeypatch):
+        import scheduler as sched_mod
+        from services import stock_rise_expectancy
+
+        build = MagicMock()
+        monkeypatch.setattr(stock_rise_expectancy, "build_stock_rise_expectancy", build)
+        monkeypatch.setattr(sched_mod, "_acquire_scheduler_job_lock", lambda job_id: False)
+
+        sched_mod.stock_rise_expectancy_task()
+
+        build.assert_not_called()
+
+
+@pytest.mark.unit
 class TestT0SignalEvaluationSchedule:
     def test_task_map_registers_t0_signal_evaluation_job(self):
         import scheduler as sched_mod

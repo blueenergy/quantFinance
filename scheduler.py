@@ -617,6 +617,28 @@ def market_insight_expectancy_task():
         _release_scheduler_job_lock(job_id)
 
 
+def stock_rise_expectancy_task():
+    """Rebuild conditional 1-5 day expectancy for risen stocks."""
+    from services.stock_rise_expectancy import build_stock_rise_expectancy
+
+    job_id = "stock_rise_expectancy_2040"
+    if not _acquire_scheduler_job_lock(job_id):
+        log.info("[Stock Rise Expectancy] Another scheduler instance owns the lock, skipping.")
+        return
+    try:
+        result = build_stock_rise_expectancy(apply=True)
+        log.info(
+            "[Stock Rise Expectancy] rows=%s cells=%s written=%s",
+            result.get("rows", 0),
+            result.get("cells", 0),
+            result.get("written", 0),
+        )
+    except Exception as e:
+        log.error(f"[Stock Rise Expectancy] failed: {e}", exc_info=True)
+    finally:
+        _release_scheduler_job_lock(job_id)
+
+
 def t0_signal_evaluation_task():
     """盘后评估 T+0 信号（5/15/30/60m、close、t1_open/t1_max，幂等 upsert）。
 
@@ -1307,6 +1329,7 @@ TASK_MAP = {
     ),
     'market_insight_focus_review_1530': market_insight_focus_review_task,
     'market_insight_expectancy_2030': market_insight_expectancy_task,
+    'stock_rise_expectancy_2040': stock_rise_expectancy_task,
     'strategy_lab_loop_tick': strategy_lab_loop_tick_task,
     't0_signal_evaluation': t0_signal_evaluation_task,
     'equity_snapshot_close': equity_snapshot_close_task,
@@ -1458,6 +1481,14 @@ DEFAULT_SCHEDULES = {
         'type': "cron",
         'hour': 20,
         'minute': 30,
+        'day_of_week': 'mon-fri',
+        'is_active': True,
+    },
+    'stock_rise_expectancy_2040': {
+        'name': "个股上涨条件 expectancy 更新 (20:40)",
+        'type': "cron",
+        'hour': 20,
+        'minute': 40,
         'day_of_week': 'mon-fri',
         'is_active': True,
     },

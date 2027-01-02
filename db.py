@@ -127,6 +127,7 @@ def get_db_collections() -> Dict[str, Collection]:
         "market_insight_global_quality": db["market_insight_global_quality"],
         "market_insight_event_returns": db["market_insight_event_returns"],
         "market_insight_expectancy": db["market_insight_expectancy"],
+        "market_stock_rise_expectancy": db["market_stock_rise_expectancy"],
         # 主题补涨验证订阅（物化/通知水位线；见 theme_lag_validation_subscription_task）
         "theme_lag_validation_subscriptions": db["theme_lag_validation_subscriptions"],
         # 热点题材树快照（intraday 每个时点一份 + eod 每天一份；见 services/hot_topic_tree.py）

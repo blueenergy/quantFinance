@@ -19,6 +19,7 @@ from bson import ObjectId
 
 from db import get_data_db, get_db_collections
 from services.market_insight_expectancy import expectancy_for_event
+from services.stock_rise_expectancy import feature_key_parts, get_stock_rise_edge
 from utils.symbol_utils import normalize_symbol
 
 HORIZON = "1-5d"
@@ -576,6 +577,26 @@ def _decide(context: Dict[str, Any]) -> Dict[str, Any]:
     position = context.get("position") or {"holding": False}
     event = context.get("event")
     scores = context.get("scores")
+    edge = context.get("edge")
+    edge_metrics = (edge or {}).get("metrics") or {}
+    edge_1d = edge_metrics.get("1") or {}
+    edge_net_1d = edge_1d.get("net_median_abs")
+    if edge_net_1d is None:
+        edge_net_1d = edge_1d.get("net_median")
+    if edge_net_1d is None:
+        edge_net_1d = edge_1d.get("net_rel")
+    edge_positive = bool(
+        edge
+        and edge_net_1d is not None
+        and edge_net_1d > 0.001
+        and int(edge.get("n") or 0) >= 100
+    )
+    edge_negative = bool(
+        edge
+        and edge_net_1d is not None
+        and edge_net_1d < -0.001
+        and int(edge.get("n") or 0) >= 100
+    )
     close = quote["close"]
     pct_chg = quote.get("pct_chg") or 0.0
 
@@ -693,9 +714,14 @@ def _decide(context: Dict[str, Any]) -> Dict[str, Any]:
             [value for value in (trend.get("ma10"), (avg_price * 0.90 if avg_price else None)) if value],
             default=None,
         )
-        if total_score < 40 or (stop_loss and close < stop_loss) or (sector_risk and not trend_ok):
+        if (
+            total_score < 40
+            or (stop_loss and close < stop_loss)
+            or (sector_risk and not trend_ok)
+            or (edge_negative and (sector_risk or not trend_ok))
+        ):
             action = "sell"
-        elif total_score < 55 or sector_risk or (overheated and (volume_ratio or 1.0) < 1.0):
+        elif total_score < 55 or sector_risk or edge_negative or (overheated and (volume_ratio or 1.0) < 1.0):
             action = "trim"
         else:
             action = "hold"
@@ -709,9 +735,10 @@ def _decide(context: Dict[str, Any]) -> Dict[str, Any]:
             and not overheated
             and trend_ok
             and (volume_ratio or 0) >= 1.0
+            and edge_positive
         ):
             action = "chase"
-        elif role_name == "laggard" and sector_risk:
+        elif (role_name == "laggard" and sector_risk) or (edge_negative and role_name == "laggard"):
             action = "avoid"
         elif total_score >= 50 or (role_name == "leader" and overheated):
             action = "wait"
@@ -769,6 +796,20 @@ def _decide(context: Dict[str, Any]) -> Dict[str, Any]:
         risks.append("板块内涨幅靠后，属于跟风股")
     elif role_name == "mid":
         risks.append("板块内涨幅中位，不是龙头")
+    if edge:
+        net_1d = edge_1d.get("net_median_abs")
+        if net_1d is None:
+            net_1d = edge_1d.get("net_median")
+        if net_1d is None:
+            net_1d = edge_1d.get("net_rel")
+        if net_1d is not None:
+            text = f"历史同类次日净收益中位 {net_1d:+.2%}（n={edge.get('n')}）"
+            if net_1d > 0:
+                reasons.insert(0, text)
+            else:
+                risks.insert(0, text)
+    else:
+        risks.append("历史同类样本不足，edge 未参与")
     if volume_ratio is not None:
         if volume_ratio >= 1.2:
             reasons.append(f"量比 {volume_ratio:.2f}，放量")
@@ -843,7 +884,7 @@ def _decide(context: Dict[str, Any]) -> Dict[str, Any]:
         "confidence": confidence,
         "score": round(total_score, 1),
         "summary": summary,
-        "reasons": reasons[:3],
+        "reasons": reasons[:4],
         "risks": risks[:3],
         "invalidation": invalidation[:3],
         "watch_conditions": watch_conditions,
@@ -906,6 +947,15 @@ def build_swing_decision(symbol: str, user_id: Any = None) -> Dict[str, Any]:
     scores = _load_scores(candidates)
     trend = _trend_metrics(quote, bars)
     volume = _volume_metrics(quote, bars)
+    setup = feature_key_parts(
+        pct_chg=quote.get("pct_chg"),
+        role=role.get("role"),
+        sector_positive_ratio=(sector or {}).get("positive_ratio"),
+        market_yang=(market or {}).get("yang_spectrum"),
+        close=quote.get("close"),
+        ma20=trend.get("ma20"),
+    )
+    edge = get_stock_rise_edge(setup)
     context = {
         "quote": quote,
         "trend": trend,
@@ -916,6 +966,8 @@ def build_swing_decision(symbol: str, user_id: Any = None) -> Dict[str, Any]:
         "position": position,
         "event": event,
         "scores": scores,
+        "edge": edge,
+        "setup": setup,
     }
     decision = _decide(context)
     warnings = []
@@ -927,6 +979,8 @@ def build_swing_decision(symbol: str, user_id: Any = None) -> Dict[str, Any]:
         warnings.append("未找到全市场广度数据")
     if not event:
         warnings.append("当日没有该板块的火眼金睛事件，expectancy 未参与")
+    if not edge:
+        warnings.append("历史同类条件样本不足，edge 未参与决策")
     decision.update(
         {
             "success": True,
@@ -935,6 +989,8 @@ def build_swing_decision(symbol: str, user_id: Any = None) -> Dict[str, Any]:
             "mode": "holding" if position.get("holding") else "empty",
             "trade_date": trade_date,
             "snapshot_time": quote.get("snapshot_time"),
+            "edge": edge,
+            "setup": setup,
             "data_status": {
                 "quote_source": quote.get("source"),
                 "quote_time": quote.get("snapshot_time"),
@@ -942,6 +998,7 @@ def build_swing_decision(symbol: str, user_id: Any = None) -> Dict[str, Any]:
                 "sector_found": bool(sector),
                 "market_found": bool(market),
                 "event_found": bool(event),
+                "edge_found": bool(edge),
                 "warnings": warnings,
             },
             "sector": {

@@ -53,8 +53,10 @@ def _context(**overrides):
 
 
 @pytest.mark.unit
-def test_empty_leader_with_confirmation_chases():
-    result = decision._decide(_context())
+def test_empty_leader_with_confirmation_and_positive_edge_chases():
+    result = decision._decide(
+        _context(edge={"n": 500, "metrics": {"1": {"net_rel": 0.002, "n": 500}}})
+    )
 
     assert result["action"] == "chase"
     assert result["action_label"] == "追入"
@@ -62,6 +64,41 @@ def test_empty_leader_with_confirmation_chases():
     assert result["plan"]["max_position_pct"] == 20
     assert result["plan"]["stop_loss"] is not None
     assert any("龙头" in reason for reason in result["reasons"])
+    assert any("历史同类" in reason for reason in result["reasons"])
+
+
+@pytest.mark.unit
+def test_empty_high_score_without_edge_waits():
+    result = decision._decide(_context())
+
+    assert result["action"] == "wait"
+    assert any("样本不足" in risk for risk in result["risks"])
+
+
+@pytest.mark.unit
+def test_empty_laggard_with_negative_edge_avoids():
+    result = decision._decide(
+        _context(
+            role={"role": "laggard", "pct_rank": 0.1, "amount_rank": 0.2, "member_count": 20},
+            edge={"n": 500, "metrics": {"1": {"net_rel": -0.002, "n": 500}}},
+        )
+    )
+
+    assert result["action"] == "avoid"
+    assert any("历史同类" in risk for risk in result["risks"])
+
+
+@pytest.mark.unit
+def test_holding_with_negative_edge_trims_even_when_trend_holds():
+    result = decision._decide(
+        _context(
+            position={"holding": True, "avg_price": 18.0, "qty": 1000, "pnl_pct": 11.0},
+            edge={"n": 500, "metrics": {"1": {"net_rel": -0.002, "n": 500}}},
+        )
+    )
+
+    assert result["action"] == "trim"
+    assert any("历史同类" in risk for risk in result["risks"])
 
 
 @pytest.mark.unit
